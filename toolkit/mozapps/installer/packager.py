@@ -28,6 +28,7 @@ from mozpack.unify import UnifiedBuildFinder
 import mozpack.path as mozpath
 import buildconfig
 from argparse import ArgumentParser
+from functools import partial
 import os
 from io import StringIO
 import subprocess
@@ -308,6 +309,10 @@ def main():
             minify=args.minify,
             minify_js=args.minify_js,
         )
+        file_finder = FileFinder
+        if buildconfig.substs['OS_TARGET'] == 'MorphOS':
+            root = buildconfig.substs.get('EXTERNAL_SOURCE_DIR') or buildconfig.topsrcdir
+            file_finder = partial(FileFinder, line_source_root=root)
         if args.js_binary:
             finder_args['minify_js_verify_command'] = [
                 args.js_binary,
@@ -315,11 +320,11 @@ def main():
                     'js-compare-ast.js')
             ]
         if args.unify:
-            finder = UnifiedBuildFinder(FileFinder(args.source),
-                                        FileFinder(args.unify),
+            finder = UnifiedBuildFinder(file_finder(args.source),
+                                        file_finder(args.unify),
                                         **finder_args)
         else:
-            finder = FileFinder(args.source, **finder_args)
+            finder = file_finder(args.source, **finder_args)
         if 'NO_PKG_FILES' in os.environ:
             sinkformatter = NoPkgFilesRemover(formatter,
                                               args.manifest is not None)

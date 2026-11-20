@@ -7,6 +7,7 @@ from __future__ import absolute_import
 import errno
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -850,7 +851,7 @@ class FileFinder(BaseFinder):
     Helper to get appropriate BaseFile instances from the file system.
     '''
     def __init__(self, base, find_executables=True, ignore=(),
-                 find_dotfiles=False, **kargs):
+                 find_dotfiles=False, line_source_root=None, **kargs):
         '''
         Create a FileFinder for files under the given base directory.
 
@@ -868,6 +869,11 @@ class FileFinder(BaseFinder):
         self.find_dotfiles = find_dotfiles
         self.find_executables = find_executables
         self.ignore = ignore
+        # Only the packaged source labels change. Build dependencies keep their full paths.
+        self._line_prefix = None
+        if line_source_root:
+            root = os.fsencode(os.path.join(os.path.abspath(line_source_root), ''))
+            self._line_prefix = re.compile(rb'^(//@line [0-9]+ ")' + re.escape(root), re.M)
 
     def _find(self, pattern):
         '''
@@ -918,8 +924,12 @@ class FileFinder(BaseFinder):
 
         if self.find_executables and is_executable(srcpath):
             return ExecutableFile(srcpath)
-        else:
-            return File(srcpath)
+        if self._line_prefix and path.endswith(('.js', '.jsm')):
+            with open(srcpath, 'rb') as source:
+                mapped, count = self._line_prefix.subn(rb'\1', source.read())
+            if count:
+                return GeneratedFile(mapped)
+        return File(srcpath)
 
     def _find_glob(self, base, pattern):
         '''

@@ -146,7 +146,7 @@ class TestDest(TestWithTmpDir):
         dest.write('qux')
         self.assertEqual(dest.read(), 'qux')
 
-rand = ''.join(random.choice(string.letters) for i in range(131597))
+rand = ''.join(random.choice(string.ascii_letters) for i in range(131597))
 samples = [
     '',
     'test',
@@ -565,7 +565,7 @@ class TestDeflatedFile(TestWithTmpDir):
         contents = {}
         with JarWriter(src) as jar:
             for content in samples:
-                name = ''.join(random.choice(string.letters)
+                name = ''.join(random.choice(string.ascii_letters)
                                for i in range(8))
                 jar.add(name, content, compress=True)
                 contents[name] = content
@@ -915,6 +915,30 @@ def do_check(test, finder, pattern, result):
 
 
 class TestFileFinder(MatchTestTemplate, TestWithTmpDir):
+    def test_packaged_line_paths(self):
+        root = os.fsencode(self.tmpdir)
+        sep = os.fsencode(os.sep)
+        relative = b'browser' + sep + b'tab.js'
+        directive = b'//@line 17 "' + root + sep + relative + b'"\n'
+        sibling = b'//@line 18 "' + root + b'-other' + sep + relative + b'"\n'
+        literal = b'const checkout = "' + root + b'";\n'
+        original = directive + sibling + literal
+        for name in ('app.js', 'app.jsm', 'app.txt'):
+            with open(os.path.join(self.tmpdir, name), 'wb') as stream:
+                stream.write(original)
+        plain = FileFinder(self.tmpdir)
+        packaged = FileFinder(self.tmpdir, line_source_root=self.tmpdir)
+        def contents(file):
+            with file.open() as stream:
+                return stream.read()
+
+        expected = b'//@line 17 "' + relative + b'"\n' + sibling + literal
+        for name in ('app.js', 'app.jsm'):
+            self.assertEqual(contents(plain.get(name)), original)
+            self.assertEqual(contents(packaged.get(name)), expected)
+        self.assertEqual(contents(dict(packaged.find('*.js'))['app.js']), expected)
+        self.assertEqual(contents(packaged.get('app.txt')), original)
+
     def add(self, path):
         ensureParentDir(self.tmppath(path))
         open(self.tmppath(path), 'wb').write(path)
