@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="Checking Places WAL" onload="checkWal()">
+  <description id="result"/>
+  <script type="application/javascript"><![CDATA[
+    function checkWal() {
+      try {
+        const { PlacesUtils } = Components.utils.import("resource://gre/modules/PlacesUtils.jsm", {});
+        const db = PlacesUtils.history.DBConnection;
+        function pragma(name) {
+          const stmt = db.createStatement("PRAGMA " + name);
+          try {
+            if (!stmt.executeStep()) throw new Error(name + " returned no value");
+            return stmt.getUTF8String(0);
+          } finally {
+            stmt.finalize();
+          }
+        }
+        const mode = pragma("journal_mode");
+        const limit = Number(pragma("journal_size_limit"));
+        const checkpoint = Number(pragma("wal_autocheckpoint")) * Number(pragma("page_size"));
+        const result = mode + ", limit " + limit + " bytes, checkpoint " + checkpoint + " bytes";
+        if (mode != "wal" || limit != -1 || checkpoint != 512 * 1024) throw new Error(result);
+        document.getElementById("result").textContent = result;
+        document.title = "Places WAL PASS";
+      } catch (error) {
+        document.getElementById("result").textContent = String(error);
+        document.title = "Places WAL FAIL";
+      }
+    }
+  ]]></script>
+</window>

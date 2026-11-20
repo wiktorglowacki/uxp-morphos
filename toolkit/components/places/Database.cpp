@@ -688,6 +688,7 @@ Database::InitSchema(bool* aDatabaseMigrated)
       MOZ_STORAGE_UNIQUIFY_QUERY_STR "PRAGMA temp_store = MEMORY"));
   NS_ENSURE_SUCCESS(rv, rv);
 
+  int32_t journalSizeLimit = DATABASE_MAX_WAL_SIZE_IN_KIBIBYTES * 3;
   if (PR_GetEnv(ENV_ALLOW_CORRUPTION) && Preferences::GetBool(PREF_DISABLE_DURABILITY, false)) {
     // Volatile storage was requested. Use the in-memory journal (no
     // filesystem I/O) and don't sync the filesystem after writing.
@@ -700,10 +701,14 @@ Database::InitSchema(bool* aDatabaseMigrated)
     // Be sure to set journal mode after page_size.  WAL would prevent the change
     // otherwise.
     if (JOURNAL_WAL == SetJournalMode(mMainConn, JOURNAL_WAL)) {
-      // Set the WAL journal size limit.  We want it to be small, since in
-      // synchronous = NORMAL mode a crash could cause loss of all the
-      // transactions in the journal.  For added safety we will also force
-      // checkpointing at strategic moments.
+#ifdef XP_MORPHOS
+      // Reuse WAL extents on SFS while other Places connections have the file open.
+      journalSizeLimit = -1;
+#endif
+      // Checkpoint after a bounded number of pages, even when the file
+      // remains large enough to hold pages from an earlier transaction.
+      // With synchronous = NORMAL, checkpoints sync recent commits to disk.
+      // Places also checkpoints explicitly after certain operations.
       int32_t checkpointPages =
         static_cast<int32_t>(DATABASE_MAX_WAL_SIZE_IN_KIBIBYTES * 1024 / mDBPageSize);
       nsAutoCString checkpointPragma("PRAGMA wal_autocheckpoint = ");
@@ -725,14 +730,14 @@ Database::InitSchema(bool* aDatabaseMigrated)
     }
   }
 
-  // The journal is usually free to grow for performance reasons, but it never
-  // shrinks back.  Since the space taken may be problematic, especially on
-  // mobile devices, limit its size.
-  // Since exceeding the limit will cause a truncate, allow a slightly
-  // larger limit than DATABASE_MAX_WAL_SIZE_IN_KIBIBYTES to reduce the number
-  // of times it is needed.
+  // journal_size_limit is in bytes. A positive value lets SQLite reclaim
+  // space from a rollback journal after commit, or from a WAL on its next
+  // use after a checkpoint. A negative value keeps the space for reuse.
+  //
+  // This setting is local to the connection. mozStorage copies it when
+  // cloning the connection for another writer.
   nsAutoCString journalSizePragma("PRAGMA journal_size_limit = ");
-  journalSizePragma.AppendInt(DATABASE_MAX_WAL_SIZE_IN_KIBIBYTES * 3);
+  journalSizePragma.AppendInt(journalSizeLimit);
   (void)mMainConn->ExecuteSimpleSQL(journalSizePragma);
 
   // Grow places in |growthIncrementKiB| increments to limit fragmentation on disk.
