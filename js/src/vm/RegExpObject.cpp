@@ -1104,15 +1104,26 @@ RegExpShared::compile(JSContext* cx, MutableHandleRegExpShared re, HandleAtom pa
     }
 
     JitCodeTables tables;
-    irregexp::RegExpCode code = irregexp::CompilePattern(cx, re, &data, input,
-                                                         false /* global() */,
-                                                         re->ignoreCase(),
-                                                         input->hasLatin1Chars(),
-                                                         mode == MatchOnly,
-                                                         force == ForceByteCode,
-                                                         re->sticky(),
-                                                         re->unicode(),
-                                                         tables);
+    auto compilePattern = [&](bool forceByteCode) {
+        return irregexp::CompilePattern(cx, re, &data, input,
+                                        false /* global() */,
+                                        re->ignoreCase(),
+                                        input->hasLatin1Chars(),
+                                        mode == MatchOnly,
+                                        forceByteCode,
+                                        re->sticky(),
+                                        re->unicode(),
+                                        tables);
+    };
+    irregexp::RegExpCode code = compilePattern(force == ForceByteCode);
+#if defined(XP_MORPHOS)
+    if (code.empty() && force == DontForceByteCode && cx->isThrowingOutOfMemory()) {
+        // Bytecode is an equivalent target when the arena is exhausted.
+        cx->recoverFromOutOfMemory();
+        tables.clear();
+        code = compilePattern(true /* force_bytecode */);
+    }
+#endif
     if (code.empty())
         return false;
 

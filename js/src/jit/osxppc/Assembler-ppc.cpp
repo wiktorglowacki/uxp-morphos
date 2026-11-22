@@ -1571,6 +1571,11 @@ Assembler::bind(InstImm *inst, uint32_t branch, uint32_t target)
 		return;
 	} else if (inst[0].isOpcode(PPC_bc)) {
 		// Long conditional branch. Sanity check, then patch in place as well.
+		if (!inst[4].isOpcode(PPC_bctr)) {
+			// Already retargeted: bc plus nop padding, not a lis/ori jump.
+			MOZ_RELEASE_ASSERT(inst[4].encode() == PPC_nop);
+			return;
+		}
 #if DEBUG
 		JitSpew(JitSpew_Codegen, "# ::bind long conditional %08x -> %08x offset %i %s",
 			branch, target, offset, (BOffImm16::IsInSignedRange(offset)) ? "SHORT" : "");
@@ -1774,7 +1779,8 @@ Assembler::retarget(Label *label, Label *target)
 
                 // Second word holds a pointer to the next branch in chain.
                 next = inst[1].encode();
-                labelBranchOffset = BufferOffset(next);
+                if (next != LabelBase::INVALID_OFFSET)
+                    labelBranchOffset = BufferOffset(next);
             } while (next != LabelBase::INVALID_OFFSET);
 
             // Then patch the head of label's use chain to the tail of the

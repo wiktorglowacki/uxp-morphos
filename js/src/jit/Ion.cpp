@@ -2473,8 +2473,19 @@ CheckScriptSize(JSContext* cx, JSScript* script)
 
     uint32_t numLocalsAndArgs = NumLocalsAndArgs(script);
 
-    if (script->length() > MAX_MAIN_THREAD_SCRIPT_SIZE ||
-        numLocalsAndArgs > MAX_MAIN_THREAD_LOCALS_AND_ARGS)
+#if defined(XP_MORPHOS)
+    // No off-thread compilation here, so the main-thread cap would exclude
+    // large dispatchers from Ion entirely. MAX_MAIN_THREAD_SCRIPT_SIZE stays
+    // as it is: IonOptimizationLevels scales warm-up by script length.
+    static const uint32_t MaxScriptSize = 128 * 1024;
+    static const uint32_t MaxLocalsAndArgs = 2048;
+#else
+    static const uint32_t MaxScriptSize = MAX_MAIN_THREAD_SCRIPT_SIZE;
+    static const uint32_t MaxLocalsAndArgs = MAX_MAIN_THREAD_LOCALS_AND_ARGS;
+#endif
+
+    if (script->length() > MaxScriptSize ||
+        numLocalsAndArgs > MaxLocalsAndArgs)
     {
         if (!OffThreadCompilationAvailable(cx)) {
             JitSpew(JitSpew_IonAbort, "Script too large (%" PRIuSIZE " bytes) (%u locals/args)",
@@ -2535,6 +2546,10 @@ Compile(JSContext* cx, HandleScript script, BaselineFrame* osrFrame, jsbytecode*
         return Method_Skipped;
 
     if (!CanLikelyAllocateMoreExecutableMemory()) {
+#if defined(XP_MORPHOS)
+        // Falling back to Baseline never produces GC pressure on its own.
+        (void)cx->runtime()->gc.triggerGC(JS::gcreason::TOO_MUCH_MALLOC);
+#endif
         script->resetWarmUpCounter();
         return Method_Skipped;
     }
@@ -2568,6 +2583,19 @@ Compile(JSContext* cx, HandleScript script, BaselineFrame* osrFrame, jsbytecode*
     }
 
     AbortReason reason = IonCompile(cx, script, osrFrame, osrPc, recompile, optimizationLevel);
+#if defined(XP_MORPHOS)
+    if (reason == AbortReason_Alloc ||
+        (reason == AbortReason_Error && cx->isThrowingOutOfMemory()))
+    {
+        // Transient recovery: a failed recompile must not destroy the running
+        // IonScript.
+        cx->recoverFromOutOfMemory();
+        if (recompile && script->hasIonScript())
+            script->ionScript()->clearRecompiling();
+        script->resetWarmUpCounter();
+        return Method_Skipped;
+    }
+#endif
     if (reason == AbortReason_Error)
         return Method_Error;
 

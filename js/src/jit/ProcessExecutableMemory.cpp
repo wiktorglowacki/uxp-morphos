@@ -430,7 +430,8 @@ class PageBitSet
 // attacks.
 #if JS_BITS_PER_WORD == 32
 # if defined(XP_MORPHOS)
-static const size_t MaxCodeBytesPerProcess = 32 * 1024 * 1024;
+// Ceiling for PageBitSet<MaxCodePages>; init() may reserve less.
+static const size_t MaxCodeBytesPerProcess = 96 * 1024 * 1024;
 # else
 static const size_t MaxCodeBytesPerProcess = 128 * 1024 * 1024;
 # endif
@@ -474,6 +475,9 @@ class ProcessExecutableMemory
     // Page where we should try to allocate next.
     size_t cursor_;
 
+    // Pages reserved by init(). May be less than MaxCodePages on MorphOS.
+    size_t maxCodePages_;
+
     mozilla::Maybe<mozilla::non_crypto::Xoroshiro128PlusPlusRNG> rng_;
     PageBitSet<MaxCodePages> pages_;
 
@@ -483,6 +487,7 @@ class ProcessExecutableMemory
         lock_(mutexid::ProcessExecutableRegion),
         pagesAllocated_(0),
         cursor_(0),
+        maxCodePages_(0),
         rng_(),
         pages_()
     {}
@@ -493,11 +498,31 @@ class ProcessExecutableMemory
         MOZ_RELEASE_ASSERT(!initialized());
         MOZ_RELEASE_ASSERT(gc::SystemPageSize() <= ExecutableCodePageSize);
 
+#if defined(XP_MORPHOS)
+        // `MozTaggedAnonymousMmap` on MorphOS is AllocVec-backed contiguous
+        // physical RAM (mfbt/MorphOSCompat.c), so shrink the arena rather than
+        // fail startup.
+        static const size_t CandidateBytes[] = {
+            96 * 1024 * 1024, 64 * 1024 * 1024, 32 * 1024 * 1024
+        };
+        for (size_t bytes : CandidateBytes) {
+            void* p = ReserveProcessExecutableMemory(bytes);
+            if (!p)
+                continue;
+            base_ = static_cast<uint8_t*>(p);
+            maxCodePages_ = bytes / ExecutableCodePageSize;
+            break;
+        }
+        if (!base_)
+            return false;
+#else
         void* p = ReserveProcessExecutableMemory(MaxCodeBytesPerProcess);
         if (!p)
             return false;
 
         base_ = static_cast<uint8_t*>(p);
+        maxCodePages_ = MaxCodePages;
+#endif
 
         mozilla::Array<uint64_t, 2> seed;
         GenerateXoroshiro128PlusPlusSeed(seed);
@@ -510,23 +535,28 @@ class ProcessExecutableMemory
     }
 
     size_t bytesAllocated() const {
-        MOZ_ASSERT(pagesAllocated_ <= MaxCodePages);
+        MOZ_ASSERT(pagesAllocated_ <= maxCodePages_);
         return pagesAllocated_ * ExecutableCodePageSize;
+    }
+
+    size_t maxBytes() const {
+        return maxCodePages_ * ExecutableCodePageSize;
     }
 
     void release() {
         MOZ_ASSERT(initialized());
         MOZ_ASSERT(pages_.empty());
         MOZ_ASSERT(pagesAllocated_ == 0);
-        DeallocateProcessExecutableMemory(base_, MaxCodeBytesPerProcess);
+        DeallocateProcessExecutableMemory(base_, maxBytes());
         base_ = nullptr;
+        maxCodePages_ = 0;
         rng_.reset();
         MOZ_ASSERT(!initialized());
     }
 
     void assertValidAddress(void* p, size_t bytes) const {
         MOZ_RELEASE_ASSERT(p >= base_ &&
-                           uintptr_t(p) + bytes <= uintptr_t(base_) + MaxCodeBytesPerProcess);
+                           uintptr_t(p) + bytes <= uintptr_t(base_) + maxBytes());
     }
 
     void* allocate(size_t bytes, ProtectionSetting protection);
@@ -546,20 +576,25 @@ ProcessExecutableMemory::allocate(size_t bytes, ProtectionSetting protection)
     void* p = nullptr;
     {
         LockGuard<Mutex> guard(lock_);
-        MOZ_ASSERT(pagesAllocated_ <= MaxCodePages);
+        MOZ_ASSERT(pagesAllocated_ <= maxCodePages_);
 
         // Check if we have enough pages available.
-        if (pagesAllocated_ + numPages >= MaxCodePages)
+        if (pagesAllocated_ + numPages >= maxCodePages_)
             return nullptr;
 
-        MOZ_ASSERT(bytes <= MaxCodeBytesPerProcess);
+        MOZ_ASSERT(bytes <= maxBytes());
 
         // Maybe skip a page to make allocations less predictable.
+#if defined(XP_MORPHOS)
+        // No random hole: the arena may be only 32 MB.
+        size_t page = cursor_;
+#else
         size_t page = cursor_ + (rng_.ref().next() % 2);
+#endif
 
-        for (size_t i = 0; i < MaxCodePages; i++) {
+        for (size_t i = 0; i < maxCodePages_; i++) {
             // Make sure page + numPages - 1 is a valid index.
-            if (page + numPages > MaxCodePages)
+            if (page + numPages > maxCodePages_)
                 page = 0;
 
             bool available = true;
@@ -579,13 +614,13 @@ ProcessExecutableMemory::allocate(size_t bytes, ProtectionSetting protection)
                 pages_.insert(page + j);
 
             pagesAllocated_ += numPages;
-            MOZ_ASSERT(pagesAllocated_ <= MaxCodePages);
+            MOZ_ASSERT(pagesAllocated_ <= maxCodePages_);
 
             // If we allocated a small number of pages, move cursor_ to the
             // next page. We don't do this for larger allocations to avoid
             // skipping a large number of small holes.
             if (numPages <= 2)
-                cursor_ = page + numPages;
+                cursor_ = (page + numPages) % maxCodePages_;
 
             p = base_ + page * ExecutableCodePageSize;
             break;
@@ -684,18 +719,14 @@ js::jit::CanLikelyAllocateMoreExecutableMemory()
     return false;
 #else
 #ifdef XP_MORPHOS
-    // The MorphOS process cap is 32 MB; a 16 MB reserve would refuse new
-    // compilation at half the pool. Keep a small reserve so the last pages are
-    // not handed out speculatively.
-    static const size_t BufferSize = 2 * 1024 * 1024;
+    // The arena may be only 32 MB, so reserve proportionally less.
+    static const size_t BufferSize = 4 * 1024 * 1024;
 #else
     // Use a 16 MB buffer.
     static const size_t BufferSize = 16 * 1024 * 1024;
 #endif
 
-    MOZ_ASSERT(execMemory.bytesAllocated() <= MaxCodeBytesPerProcess);
-
-    return execMemory.bytesAllocated() + BufferSize <= MaxCodeBytesPerProcess;
+    return execMemory.bytesAllocated() + BufferSize <= execMemory.maxBytes();
 #endif
 }
 

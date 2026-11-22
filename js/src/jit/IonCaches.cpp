@@ -282,8 +282,20 @@ IonCache::linkCode(JSContext* cx, MacroAssembler& masm, StubAttacher& attacher, 
 {
     Linker linker(masm);
     *code = linker.newCode<CanGC>(cx, ION_CODE);
-    if (!*code)
+    if (!*code) {
+#if defined(XP_MORPHOS)
+        // A failed stub link is a flushed cache, not a script OOM: CACHE_FLUSHED
+        // must mean ion is dead for every IC type, without tripping the
+        // idempotent-invalidation flag.
+        if (cx->isThrowingOutOfMemory()) {
+            cx->recoverFromOutOfMemory();
+            if (!ion->invalidated())
+                ion->invalidate(cx, /* resetUses = */ true, "stub link OOM");
+            return CACHE_FLUSHED;
+        }
+#endif
         return LINK_ERROR;
+    }
 
     if (ion->invalidated())
         return CACHE_FLUSHED;
