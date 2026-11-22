@@ -1987,6 +1987,21 @@ ICCompare_Fallback::Compiler::generateStubCode(MacroAssembler& masm)
 // Compare_String
 //
 
+static bool
+DoCompareStringContents(JSContext* cx, HandleString lhs, HandleString rhs, int32_t negate,
+                        MutableHandleValue result)
+{
+    bool equal;
+    if (!EqualStrings(cx, lhs, rhs, &equal))
+        return false;
+    result.setBoolean(negate ? !equal : equal);
+    return true;
+}
+
+static const VMFunction DoCompareStringContentsInfo =
+    FunctionInfo<decltype(&DoCompareStringContents)>(DoCompareStringContents,
+                                                     "DoCompareStringContents", TailCall);
+
 bool
 ICCompare_String::Compiler::generateStubCode(MacroAssembler& masm)
 {
@@ -2002,9 +2017,20 @@ ICCompare_String::Compiler::generateStubCode(MacroAssembler& masm)
     AllocatableGeneralRegisterSet regs(availableGeneralRegs(2));
     Register scratchReg = regs.takeAny();
 
-    masm.compareStrings(op, left, right, scratchReg, &failure);
+    Label compareContents;
+    masm.compareStrings(op, left, right, scratchReg, &compareContents);
     masm.tagValue(JSVAL_TYPE_BOOLEAN, scratchReg, R0);
     EmitReturnFromIC(masm);
+
+    masm.bind(&compareContents);
+    EmitRestoreTailCallReg(masm);
+    masm.unboxString(R0, R0.scratchReg());
+    masm.unboxString(R1, R1.scratchReg());
+    masm.push(Imm32(op == JSOP_NE || op == JSOP_STRICTNE));
+    masm.push(R1.scratchReg());
+    masm.push(R0.scratchReg());
+    if (!tailCallVM(DoCompareStringContentsInfo, masm))
+        return false;
 
     masm.bind(&failure);
     EmitStubGuardFailure(masm);

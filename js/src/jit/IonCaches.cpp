@@ -3831,6 +3831,13 @@ SetPropertyIC::update(JSContext* cx, HandleScript outerScript, size_t cacheIndex
     IonScript* ion = outerScript->ionScript();
     SetPropertyIC& cache = ion->getCache(cacheIndex).toSetProperty();
 
+    // Ion has no indexed store stub for proxies.
+    if (idval.isInt32() && obj->is<ProxyObject>() &&
+        (*cache.pc() == JSOP_SETELEM || *cache.pc() == JSOP_STRICTSETELEM))
+    {
+        return SetObjectElement(cx, obj, idval, value, cache.strict());
+    }
+
     // Remember the old group and shape if we may attach an add-property stub.
     // Also, some code under tryAttachStub depends on obj having a non-lazy
     // group, see for instance CanInlineSetPropTypeCheck.

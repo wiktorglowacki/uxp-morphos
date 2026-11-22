@@ -2332,6 +2332,17 @@ js::SetFunctionNameIfNoOwnName(JSContext* cx, HandleFunction fun, HandleValue na
     if (!funNameAtom)
         return false;
 
+    if (!fun->isClassConstructor() && !fun->hasResolvedName() && !fun->isBoundFunction() &&
+        !fun->hasCompileTimeName() && !fun->explicitName())
+    {
+        // fun_resolve materializes the same read-only 'name' property lazily;
+        // skip the define and the HasOwnProperty lookup it would cost.
+        if (fun->hasGuessedAtom())
+            fun->clearGuessedAtom();
+        fun->setCompileTimeName(funNameAtom);
+        return true;
+    }
+
     RootedValue funNameVal(cx, StringValue(funNameAtom));
     if (!NativeDefineProperty(cx, fun, cx->names().name, funNameVal, nullptr, nullptr,
                               JSPROP_READONLY))

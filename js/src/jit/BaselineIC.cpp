@@ -2588,6 +2588,17 @@ DoSetElemFallback(JSContext* cx, BaselineFrame* frame, ICSetElem_Fallback* stub_
     if (!obj)
         return false;
 
+    // Integer writes to proxies have no SetElem stub to attach.
+    if (index.isInt32() && obj->is<ProxyObject>() &&
+        (op == JSOP_SETELEM || op == JSOP_STRICTSETELEM))
+    {
+        if (!SetObjectElement(cx, obj, index, rhs, objv, op == JSOP_STRICTSETELEM, script, pc))
+            return false;
+        MOZ_ASSERT(stack[2] == objv);
+        stack[2] = rhs;
+        return true;
+    }
+
     RootedShape oldShape(cx, obj->maybeShape());
     RootedObjectGroup oldGroup(cx, JSObject::getGroup(cx, obj));
     if (!oldGroup)

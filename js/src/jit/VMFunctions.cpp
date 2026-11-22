@@ -1444,7 +1444,9 @@ ProxyGetPropertyByValue(JSContext* cx, HandleObject proxy, HandleValue idVal,
                         MutableHandleValue vp)
 {
     RootedId id(cx);
-    if (!ToPropertyKey(cx, idVal, &id))
+    if (idVal.isInt32() && INT_FITS_IN_JSID(idVal.toInt32()))
+        id = INT_TO_JSID(idVal.toInt32());
+    else if (!ToPropertyKey(cx, idVal, &id))
         return false;
     RootedValue receiver(cx, ObjectValue(*proxy));
     return Proxy::get(cx, proxy, receiver, id, vp);

@@ -4716,15 +4716,64 @@ js::DeleteElementJit(JSContext* cx, HandleValue val, HandleValue index, bool* bp
 template bool js::DeleteElementJit<true> (JSContext*, HandleValue, HandleValue, bool* succeeded);
 template bool js::DeleteElementJit<false>(JSContext*, HandleValue, HandleValue, bool* succeeded);
 
+static MOZ_ALWAYS_INLINE bool
+TryGetPrimitiveElementPure(JSContext* cx, HandleValue lref, HandleValue rref,
+                           MutableHandleValue vp, bool* done)
+{
+    *done = false;
+    if (!lref.isPrimitive() || lref.isNullOrUndefined() || lref.isBigInt() || !rref.isString())
+        return true;
+
+    JSString* str = rref.toString();
+    RootedAtom name(cx, str->isAtom() ? &str->asAtom() : AtomizeString(cx, str));
+    if (!name)
+        return false;
+
+    uint32_t index;
+    if (name->isIndex(&index))
+        return true;
+
+    if (name == cx->names().length && GetLengthProperty(lref, vp)) {
+        *done = true;
+        return true;
+    }
+
+    NativeObject* proto;
+    if (lref.isString())
+        proto = GlobalObject::getOrCreateStringPrototype(cx, cx->global());
+    else if (lref.isNumber())
+        proto = GlobalObject::getOrCreateNumberPrototype(cx, cx->global());
+    else if (lref.isBoolean())
+        proto = GlobalObject::getOrCreateBooleanPrototype(cx, cx->global());
+    else
+        proto = GlobalObject::getOrCreateSymbolPrototype(cx, cx->global());
+    if (!proto)
+        return false;
+
+    if (GetPropertyPure(cx, proto, NameToId(name->asPropertyName()), vp.address()))
+        *done = true;
+    return true;
+}
+
 bool
 js::GetElement(JSContext* cx, MutableHandleValue lref, HandleValue rref, MutableHandleValue vp)
 {
+    bool done;
+    if (!TryGetPrimitiveElementPure(cx, lref, rref, vp, &done))
+        return false;
+    if (done)
+        return true;
     return GetElementOperation(cx, JSOP_GETELEM, lref, rref, vp);
 }
 
 bool
 js::CallElement(JSContext* cx, MutableHandleValue lref, HandleValue rref, MutableHandleValue res)
 {
+    bool done;
+    if (!TryGetPrimitiveElementPure(cx, lref, rref, res, &done))
+        return false;
+    if (done)
+        return true;
     return GetElementOperation(cx, JSOP_CALLELEM, lref, rref, res);
 }
 
@@ -4733,7 +4782,9 @@ js::SetObjectElement(JSContext* cx, HandleObject obj, HandleValue index, HandleV
                      bool strict)
 {
     RootedId id(cx);
-    if (!ToPropertyKey(cx, index, &id))
+    if (index.isInt32() && INT_FITS_IN_JSID(index.toInt32()))
+        id = INT_TO_JSID(index.toInt32());
+    else if (!ToPropertyKey(cx, index, &id))
         return false;
     RootedValue receiver(cx, ObjectValue(*obj));
     return SetObjectElementOperation(cx, obj, id, value, receiver, strict);
@@ -4745,7 +4796,9 @@ js::SetObjectElement(JSContext* cx, HandleObject obj, HandleValue index, HandleV
 {
     MOZ_ASSERT(pc);
     RootedId id(cx);
-    if (!ToPropertyKey(cx, index, &id))
+    if (index.isInt32() && INT_FITS_IN_JSID(index.toInt32()))
+        id = INT_TO_JSID(index.toInt32());
+    else if (!ToPropertyKey(cx, index, &id))
         return false;
     RootedValue receiver(cx, ObjectValue(*obj));
     return SetObjectElementOperation(cx, obj, id, value, receiver, strict, script, pc);
@@ -4757,7 +4810,9 @@ js::SetObjectElement(JSContext* cx, HandleObject obj, HandleValue index, HandleV
 {
     MOZ_ASSERT(pc);
     RootedId id(cx);
-    if (!ToPropertyKey(cx, index, &id))
+    if (index.isInt32() && INT_FITS_IN_JSID(index.toInt32()))
+        id = INT_TO_JSID(index.toInt32());
+    else if (!ToPropertyKey(cx, index, &id))
         return false;
     return SetObjectElementOperation(cx, obj, id, value, receiver, strict, script, pc);
 }

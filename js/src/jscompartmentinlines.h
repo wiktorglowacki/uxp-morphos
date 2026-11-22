@@ -72,7 +72,10 @@ JSCompartment::wrap(JSContext* cx, JS::MutableHandleValue vp)
 
     /* Handle strings. */
     if (vp.isString()) {
-        JS::RootedString str(cx, vp.toString());
+        JSString* s = vp.toString();
+        if (s->zoneFromAnyThread() == zone() || s->isAtom())
+            return true;
+        JS::RootedString str(cx, s);
         if (!wrap(cx, &str))
             return false;
         vp.setString(str);

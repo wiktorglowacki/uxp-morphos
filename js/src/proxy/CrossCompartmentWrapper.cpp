@@ -176,14 +176,15 @@ CrossCompartmentWrapper::hasOwn(JSContext* cx, HandleObject wrapper, HandleId id
 }
 
 static bool
-WrapReceiver(JSContext* cx, HandleObject wrapper, MutableHandleValue receiver)
+WrapReceiver(JSContext* cx, HandleObject wrapper, MutableHandleValue receiver,
+             JSObject* target = nullptr)
 {
     // Usually the receiver is the wrapper and we can just unwrap it. If the
     // wrapped object is also a wrapper, things are more complicated and we
     // fall back to the slow path (it calls UncheckedUnwrap to unwrap all
     // wrappers).
     if (ObjectValue(*wrapper) == receiver) {
-        JSObject* wrapped = Wrapper::wrappedObject(wrapper);
+        JSObject* wrapped = target ? target : Wrapper::wrappedObject(wrapper);
         if (!IsWrapper(wrapped)) {
             MOZ_ASSERT(wrapped->compartment() == cx->compartment());
             MOZ_ASSERT(!IsWindow(wrapped));
@@ -199,10 +200,26 @@ bool
 CrossCompartmentWrapper::get(JSContext* cx, HandleObject wrapper, HandleValue receiver,
                              HandleId id, MutableHandleValue vp) const
 {
+    RootedObject target(cx, wrappedObject(wrapper));
+    if (JSID_IS_INT(id) && ObjectValue(*wrapper) == receiver && target->isNative() &&
+        !target->getOpsGetProperty() && !target->is<TypedArrayObject>() &&
+        !target->is<DataViewObject>())
+    {
+        uint32_t index = uint32_t(JSID_TO_INT(id));
+        NativeObject& nobj = target->as<NativeObject>();
+        if (index < nobj.getDenseInitializedLength()) {
+            const Value& v = nobj.getDenseElement(index);
+            if (!v.isMagic(JS_ELEMENTS_HOLE)) {
+                vp.set(v);
+                return !v.isGCThing() || cx->compartment()->wrap(cx, vp);
+            }
+        }
+    }
+
     RootedValue receiverCopy(cx, receiver);
     {
-        AutoCompartment call(cx, wrappedObject(wrapper));
-        if (!WrapReceiver(cx, wrapper, &receiverCopy))
+        AutoCompartment call(cx, target);
+        if (!WrapReceiver(cx, wrapper, &receiverCopy, target))
             return false;
 
         if (!Wrapper::get(cx, wrapper, receiverCopy, id, vp))
