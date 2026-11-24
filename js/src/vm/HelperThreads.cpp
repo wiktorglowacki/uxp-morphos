@@ -71,6 +71,14 @@ js::EnsureHelperThreadsInitialized()
 static size_t
 ThreadCountForCPUCount(size_t cpuCount)
 {
+#if defined(XP_MORPHOS)
+    // MorphOS is single-core and unpaged; each helper thread reserves a 2 MiB
+    // contiguous stack. Keep 2 threads so checkTaskThreadLimit's
+    // (isMaster && idle <= 1) ParseTask invariant stays deadlock-free while
+    // saving 6 MiB of physical RAM compared to the default 5 threads.
+    if (cpuCount <= 1)
+        return 2;
+#endif
     // Create additional threads on top of the number of cores available, to
     // provide some excess capacity in case threads pause each other and for mixed
     // helper-thread workloads.

@@ -712,6 +712,17 @@ js::Nursery::freeMallocedBuffers()
     if (mallocedBuffers.empty())
         return;
 
+    // On single-core systems (or when extra threads are disabled), freeing
+    // buffers inline avoids per-minor-GC helper thread wakeups, join()s, and
+    // malloc lock contention.
+    if (!CanUseExtraThreads() || HelperThreadState().cpuCount <= 1) {
+        FreeOp* fop = runtime()->defaultFreeOp();
+        for (MallocedBuffersSet::Range r = mallocedBuffers.all(); !r.empty(); r.popFront())
+            fop->free_(r.front());
+        mallocedBuffers.clear();
+        return;
+    }
+
     bool started;
     {
         AutoLockHelperThreadState lock;
