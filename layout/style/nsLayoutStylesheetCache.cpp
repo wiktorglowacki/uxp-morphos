@@ -532,7 +532,7 @@ nsLayoutStylesheetCache::BuildPreferenceSheet(RefPtr<StyleSheet>* aSheet,
                                               nsPresContext* aPresContext)
 {
   *aSheet = new CSSStyleSheet(eAgentSheetFeatures, CORS_NONE,
-                              mozilla::net::RP_Default);
+                              mozilla::net::RP_Unset);
 
   StyleSheet* sheet = *aSheet;
 

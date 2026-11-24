@@ -1,0 +1,125 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="referrer" content="unsafe-url">
+<title>Inline stylesheet cache: independent CSSOM, document URI and import policy</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<div id="fixtures"></div>
+<script>
+SimpleTest.waitForExplicitFinish();
+var fixtures = document.getElementById("fixtures");
+var originalURL = location.href;
+var base = document.createElement("base");
+base.href = originalURL;
+document.head.appendChild(base);
+var padding = "/*" + new Array(300).join("x") + "*/";
+function style(text, media) {
+  var result = document.createElement("style");
+  if (media) result.media = media;
+  result.textContent = text;
+  fixtures.appendChild(result);
+  return result;
+}
+var text = padding + ".r69-copy-probe { color: rgb(0, 128, 0); }";
+// Enough identical loads to make the original R69 statistics report cache hits.
+for (var warmIndex = 0; warmIndex < 40; ++warmIndex) style(text);
+var first = style(text), second = style(text);
+isnot(first.sheet, second.sheet, "each style has an independent sheet object");
+is(first.sheet.ownerNode, first, "first owner remains per sheet");
+is(second.sheet.ownerNode, second, "second owner remains per sheet");
+first.sheet.cssRules[0].style.color = "rgb(1, 2, 3)";
+is(first.sheet.cssRules[0].style.color, "rgb(1, 2, 3)", "CSSOM edit takes effect");
+is(second.sheet.cssRules[0].style.color, "rgb(0, 128, 0)", "CSSOM edit does not leak");
+var third = style(text);
+is(third.sheet.cssRules[0].style.color, "rgb(0, 128, 0)", "late sheet keeps original text");
+first.sheet.disabled = true;
+is(second.sheet.disabled, false, "disabled state remains per sheet");
+first.media = "print";
+isnot(second.sheet.media.mediaText, "print", "media remains per sheet");
+first.textContent = text.replace("0, 128, 0", "4, 5, 6");
+is(first.sheet.cssRules[0].style.color, "rgb(4, 5, 6)", "text replacement takes effect exactly");
+
+function json(url) {
+  return new Promise(function(resolve, reject) {
+    var xhr = new XMLHttpRequest();
+    xhr.open("GET", url, true);
+    xhr.onload = function() {
+      if (xhr.status !== 200) { reject(new Error("HTTP " + xhr.status)); return; }
+      try { resolve(JSON.parse(xhr.responseText)); } catch (error) { reject(error); }
+    };
+    xhr.onerror = function() { reject(new Error("referrer endpoint failed")); };
+    xhr.send();
+  });
+}
+function historyReferrer() {
+  var stamp = Date.now() + "-";
+  var id = stamp + Math.floor(Math.random() * 1000000);
+  var controlId = stamp + (1000000 + Math.floor(Math.random() * 1000000));
+  var endpoint = new URL("inline_sheet_cache_referrer.sjs", originalURL).href;
+  var css = padding + '.r69-history-probe { width:1px; height:1px; background-image:url("' +
+            endpoint + '?mode=image&id=' + id + '"); }';
+  var warm = style(css, "not all");
+  var after = new URL(originalURL);
+  after.searchParams.set("inline-cache-history", id);
+  history.replaceState(null, "", after.href);
+  is(document.baseURI, base.href, "explicit base stays fixed across history change");
+  isnot(location.href, originalURL, "document URI changes for the second sheet");
+  var fresh = style(css);
+  var probe = document.createElement("div");
+  probe.className = "r69-history-probe";
+  fixtures.appendChild(probe);
+  ok(getComputedStyle(probe).backgroundImage.indexOf(id) !== -1,
+     "same-text later sheet starts an actual CSS image request");
+  function observed(identity, tries) {
+    return json(endpoint + "?mode=result&id=" + identity).then(function(result) {
+      if (result.seen) return result;
+      if (tries >= 200) throw new Error("CSS image request was not observed by the server");
+      return new Promise(function(resolve) { setTimeout(resolve, 100); })
+        .then(function() { return observed(identity, tries + 1); });
+    });
+  }
+  return observed(id, 0).then(function(candidate) {
+    // Change both text and image URL to force a separate parse and real request.
+    // Await the candidate first so the control cannot cancel its image load.
+    var uncached = style(css.replace(id, controlId));
+    ok(getComputedStyle(probe).backgroundImage.indexOf(controlId) !== -1,
+       "different-text uncached control starts a distinct CSS image request");
+    return observed(controlId, 0).then(function(control) {
+      isnot(control.referer, null, "uncached control has an actual server-observed header");
+      is(candidate.referer, control.referer,
+         "same-text reuse preserves uncached referrer semantics; control=" + control.referer);
+      warm.remove(); fresh.remove(); uncached.remove(); probe.remove();
+      history.replaceState(null, "", originalURL);
+    });
+  });
+}
+function policyFrame(mode) {
+  return new Promise(function(resolve, reject) {
+    var frame = document.createElement("iframe");
+    function result(event) {
+      if (event.source !== frame.contentWindow || event.origin !== location.origin ||
+          !event.data || event.data.type !== "r69-inline-policy") return;
+      removeEventListener("message", result);
+      is(event.data.mode, mode, "policy frame result belongs to requested mode");
+      ok(event.data.checks.length >= 7, "policy frame completed its checks");
+      event.data.checks.forEach(function(check) { ok(check.pass, mode + ": " + check.message); });
+      frame.remove(); resolve();
+    }
+    addEventListener("message", result);
+    frame.src = "file_inline_sheet_cache_policy.html?mode=" + mode;
+    fixtures.appendChild(frame);
+  });
+}
+// Run after load dispatch so history cannot hide the original load event.
+addEventListener("load", function() {
+setTimeout(function() {
+historyReferrer().then(function() { return policyFrame("warm"); })
+.then(function() { return policyFrame("blocked"); })
+.then(function() { SimpleTest.finish(); })
+.catch(function(error) {
+  history.replaceState(null, "", originalURL);
+  ok(false, String(error)); SimpleTest.finish();
+});
+}, 0);
+}, {once: true});
+</script>

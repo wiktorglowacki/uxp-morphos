@@ -634,7 +634,7 @@ hr {
   margin-inline-end: auto;
   color: gray;
   -moz-float-edge: margin-box;
-  box-sizing: border-box;
+  box-sizing: content-box;
 }
 
 hr[size="1"] {
@@ -770,6 +770,14 @@ audio:not([controls]) {
 video > .caption-box {
   position: relative;
   overflow: hidden;
+}
+
+/* ::cue default settings */
+::cue {
+  color: rgba(255, 255, 255, 1);
+  white-space: pre-line;
+  background-color: rgba(0, 0, 0, 0.8);
+  font: var(--cue-font-size) sans-serif;
 }
 
 /* datetime elements */

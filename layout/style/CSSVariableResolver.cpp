@@ -10,7 +10,6 @@
 
 #include "CSSVariableDeclarations.h"
 #include "CSSVariableValues.h"
-#include "mozilla/PodOperations.h"
 #include "mozilla/UniquePtr.h"
 #include <algorithm>
 
@@ -35,7 +34,10 @@ public:
    */
   void Reset()
   {
-    PodZero(mReferences.get(), mResolver.mVariables.Length());
+    for (size_t id : mReferencedIDs) {
+      mReferences[id] = false;
+    }
+    mReferencedIDs.Clear();
     mReferencesNonExistentVariable = false;
   }
 
@@ -43,7 +45,10 @@ public:
   {
     size_t id;
     if (mResolver.mVariableIDs.Get(aVariableName, &id)) {
-      mReferences[id] = true;
+      if (!mReferences[id]) {
+        mReferences[id] = true;
+        mReferencedIDs.AppendElement(id);
+      }
     } else {
       mReferencesNonExistentVariable = true;
     }
@@ -52,6 +57,12 @@ public:
   bool HasReferenceToVariable(size_t aID) const
   {
     return mReferences[aID];
+  }
+
+  const nsTArray<size_t>& SortedReferences()
+  {
+    mReferencedIDs.Sort();
+    return mReferencedIDs;
   }
 
   bool ReferencesNonExistentVariable() const
@@ -67,6 +78,7 @@ private:
   // EnumerateVariableReferences for has a reference to the variable with
   // that ID.
   const UniquePtr<bool[]> mReferences;
+  nsTArray<size_t> mReferencedIDs;
 
   // Whether the variable we have called EnumerateVariableReferences for
   // references a variable that does not exist in the resolver.
@@ -180,19 +192,13 @@ CSSVariableResolver::Resolve(const CSSVariableValues* aInherited,
   mReferences.SetLength(n);
   EnumerateVariableReferencesData data(*this);
   for (size_t id = 0; id < n; id++) {
-    data.Reset();
     if (!mVariables[id].mWasInherited &&
         !mVariables[id].mValue.IsEmpty()) {
+      data.Reset();
       if (mParser.EnumerateVariableReferences(mVariables[id].mValue,
                                               RecordVariableReference,
                                               &data)) {
-        // Convert the boolean array of dependencies in |data| to a list
-        // of dependencies.
-        for (size_t i = 0; i < n; i++) {
-          if (data.HasReferenceToVariable(i)) {
-            mReferences[id].AppendElement(i);
-          }
-        }
+        mReferences[id].AppendElements(data.SortedReferences());
         // If a variable references itself, it is invalid.  (RemoveCycles
         // does not check for cycles consisting of a single variable, so we
         // check here.)

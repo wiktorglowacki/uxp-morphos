@@ -1163,7 +1163,7 @@ nsCSSScanner::AppendImpliedEOFCharacters(EOFCharacters aEOFCharacters,
  * the special lexical rules for URL tokens in a nonstandard context.
  */
 void
-nsCSSScanner::NextURL(nsCSSToken& aToken)
+nsCSSScanner::NextURL(nsCSSToken& aToken, bool aAllowQuotes)
 {
   SkipWhitespace();
 
@@ -1185,6 +1185,11 @@ nsCSSScanner::NextURL(nsCSSToken& aToken)
     // Otherwise, this is the start of a non-quoted url (which may be empty).
     aToken.mSymbol = char16_t(0);
     GatherText(IS_URL_CHAR, aToken.mIdent);
+    while (aAllowQuotes && ((ch = Peek()) == '"' || ch == '\'')) {
+      aToken.mIdent.Append(char16_t(ch));
+      Advance();
+      GatherText(IS_URL_CHAR, aToken.mIdent);
+    }
   }
 
   // Consume trailing whitespace and then look for a close parenthesis.
@@ -1257,7 +1262,7 @@ nsCSSScanner::Next(nsCSSToken& aToken, nsCSSScannerExclude aSkip)
       }
       continue; // start again at the beginning
     }
-    if (ch == '/' && !IsSVGMode() && Peek(1) == '*') {
+    if (ch == '/' && Peek(1) == '*') {
       SkipComment();
       if (aSkip == eCSSScannerExclude_None) {
         aToken.mType = eCSSToken_Comment;

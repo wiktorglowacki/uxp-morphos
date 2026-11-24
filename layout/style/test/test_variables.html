@@ -103,6 +103,45 @@ var tests = [
     test7.textContent = "p { --0: green; }";
     is(test7.sheet.cssRules[0].style.cssText, "--0:  green;");
   },
+
+  function() {
+    var parent = document.createElement("div");
+    var child = document.createElement("div");
+    parent.style.setProperty("--inherited", "green");
+    parent.style.setProperty("--invalid", "var(--invalid)");
+    child.style.setProperty("--valid", "var(--inherited)");
+    child.style.setProperty("--fallback", "var(--missing, blue)");
+    child.style.setProperty("color", "var(--valid)");
+    child.style.setProperty("background-color", "var(--fallback)");
+    parent.appendChild(child);
+    document.body.appendChild(parent);
+    var cs = getComputedStyle(child);
+    is(cs.color, "rgb(0, 128, 0)", "inherited variables resolve");
+    is(cs.backgroundColor, "rgb(0, 0, 255)", "missing variables use fallback");
+    is(cs.getPropertyValue("--invalid"), "", "cyclic inherited variables stay invalid");
+    parent.remove();
+  },
+
+  function() {
+    var element = document.createElement("div");
+    for (var i = 0; i < 128; ++i) {
+      element.style.setProperty("--unused" + i, "1px");
+    }
+    element.style.setProperty("--blue", "blue");
+    element.style.setProperty("--twice", "var(--blue) var(--blue)");
+    element.style.setProperty("--cycle-a", "var(--cycle-b)");
+    element.style.setProperty("--cycle-b", "var(--cycle-a)");
+    element.style.setProperty("border-color", "var(--twice)");
+    element.style.setProperty("color", "var(--cycle-a, green)");
+    element.style.setProperty("background-color", "var(--missing, red)");
+    document.body.appendChild(element);
+    var cs = getComputedStyle(element);
+    is(cs.borderTopColor, "rgb(0, 0, 255)", "duplicate references resolve");
+    is(cs.borderRightColor, "rgb(0, 0, 255)", "both repeated values resolve");
+    is(cs.color, "rgb(0, 128, 0)", "cycle uses fallback");
+    is(cs.backgroundColor, "rgb(255, 0, 0)", "missing reference uses fallback");
+    element.remove();
+  },
 ];
 
 function prepareTest() {

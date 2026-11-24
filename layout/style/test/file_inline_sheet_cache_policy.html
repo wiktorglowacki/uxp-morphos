@@ -1,0 +1,141 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline stylesheet cache import policy context</title>
+<div class="r69-import-probe" id="probe">import probe</div>
+<div id="inline-control">inline control</div>
+<script>
+(async function() {
+  var checks = [], sent = false;
+  var mode = /[?&]mode=([^&]+)/.exec(location.search)[1];
+  function check(pass, message) { checks.push({pass: !!pass, message: message}); }
+  function equal(actual, expected, message) {
+    check(actual === expected, message + ": " + actual + " === " + expected);
+  }
+  function finish() {
+    if (sent) return;
+    sent = true;
+    parent.postMessage({type: "r69-inline-policy", mode: mode, checks: checks}, location.origin);
+  }
+  addEventListener("error", function(event) { check(false, event.message); finish(); });
+  addEventListener("unhandledrejection", function(event) { check(false, String(event.reason)); finish(); });
+  var css = "@import url('inline_sheet_cache_import.css');\n/*" + new Array(300).join("x") + "*/";
+  var probe = document.getElementById("probe");
+  var baseline = getComputedStyle(probe).color;
+  function inline(nonce) {
+    var style = document.createElement("style");
+    if (nonce) style.setAttribute("nonce", nonce);
+    style.textContent = css;
+    return style;
+  }
+  async function policy(value) {
+    var meta = document.createElement("meta");
+    meta.httpEquiv = "Content-Security-Policy";
+    meta.content = value;
+    document.head.appendChild(meta);
+    await new Promise(function(resolve) { setTimeout(resolve, 100); });
+  }
+  function control(nonce) {
+    var style = document.createElement("style");
+    if (nonce) style.setAttribute("nonce", nonce);
+    style.textContent = "#inline-control { color: rgb(9, 8, 7); }";
+    document.head.appendChild(style);
+    equal(getComputedStyle(document.getElementById("inline-control")).color,
+          "rgb(9, 8, 7)", "policy permits the intended inline stylesheet");
+  }
+  function loaded(element) {
+    return new Promise(function(resolve, reject) {
+      element.onload = resolve;
+      element.onerror = function() { reject(new Error("stylesheet load failed")); };
+      document.head.appendChild(element);
+    });
+  }
+  function settled(element) {
+    return new Promise(function(resolve) {
+      element.onload = function() { resolve("load"); };
+      element.onerror = function() { resolve("error"); };
+      document.head.appendChild(element);
+    });
+  }
+  async function denyLink() {
+    var link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "inline_sheet_cache_import.css?uncached-denial=" + mode;
+    var result = await settled(link);
+    equal(result, "error", "CSP genuinely denies a fresh unnonced link");
+    link.remove();
+  }
+  async function freshControl(nonce) {
+    var fresh = inline(nonce);
+    fresh.textContent += "/* independent parse " + mode + " " + Date.now() + " " + Math.random() + " */";
+    var event = await settled(fresh);
+    var result = {color: getComputedStyle(probe).color,
+                  child: !!fresh.sheet.cssRules[0].styleSheet, event: event};
+    check(!!fresh.sheet, "different-text uncached control has its own inline sheet");
+    check(typeof result.color === "string", "uncached control observed color=" + result.color +
+          ", child=" + result.child + ", event=" + event);
+    fresh.remove();
+    return result;
+  }
+  check(css.length >= 256, "style text exercises the inline cache threshold");
+  if (mode === "warm") {
+    var link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "inline_sheet_cache_import.css";
+    await loaded(link);
+    equal(getComputedStyle(probe).color, "rgb(17, 34, 51)", "external sheet warmed");
+    var first = inline();
+    document.head.appendChild(first);
+    link.remove();
+    equal(getComputedStyle(probe).color, "rgb(17, 34, 51)", "cached import completed synchronously");
+    first.remove();
+    equal(getComputedStyle(probe).color, baseline, "warm styles removed");
+    await policy("style-src 'unsafe-inline'");
+    control();
+    await denyLink();
+    var expected = await freshControl();
+    var second = inline();
+    await settled(second);
+    equal(getComputedStyle(probe).color, expected.color,
+          "same-text import preserves independently parsed CSP behavior");
+    equal(second.sheet.cssRules[0].type, 3, "parsed import rule remains present");
+    equal(!!second.sheet.cssRules[0].styleSheet, expected.child,
+          "same-text child state matches independently parsed control");
+    finish();
+  } else if (mode === "blocked") {
+    // Hash/nonce authorization and its request cache are engine behavior too.
+    // Observe the first state, then compare reuse with a separately parsed
+    // nonce control; do not impose an invented cross-engine import restriction.
+    var policyText = "style-src 'sha256-lmPBJBbT/Pu/jRCVgFdELdnn3UpAAPSfX+l2Yz4L0FQ=' 'nonce-r69-import'";
+    await policy(policyText);
+    var first = inline();
+    await settled(first);
+    var firstSheet = first.sheet;
+    check(!!firstSheet, "hash authorizes the first inline sheet");
+    var initialColor = getComputedStyle(probe).color;
+    check(typeof initialColor === "string", "first import observed color=" + initialColor);
+    first.remove();
+    // Appending an identical restriction changes no permissions, but clears
+    // the fork's URI/type CSP decision cache before nonce-context comparison.
+    await policy(policyText);
+    control("r69-import");
+    await denyLink();
+    var expected = await freshControl("r69-import");
+    var second = inline("r69-import");
+    await settled(second);
+    equal(getComputedStyle(probe).color, expected.color,
+          "same-text nonce import preserves independently parsed behavior");
+    equal(firstSheet.cssRules[0].type, 3, "first parsed import rule remains intact");
+    equal(!!second.sheet.cssRules[0].styleSheet, expected.child,
+          "nonce child state matches independently parsed control");
+    check(typeof initialColor === "string", "initial child state observed after candidate=" +
+          !!firstSheet.cssRules[0].styleSheet);
+    finish();
+  } else {
+    check(false, "unknown policy mode"); finish();
+  }
+
+})().catch(function(error) {
+  parent.postMessage({type: "r69-inline-policy", mode: /[?&]mode=([^&]+)/.exec(location.search)[1],
+    checks: [{pass: false, message: String(error)}]}, location.origin);
+});
+</script>

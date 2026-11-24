@@ -77,7 +77,9 @@ private:
   private:
     ~HTMLColorRule() {}
   public:
-    HTMLColorRule() {}
+    explicit HTMLColorRule(nscolor aColor)
+      : mColor(aColor)
+    {}
 
     NS_DECL_ISUPPORTS
 

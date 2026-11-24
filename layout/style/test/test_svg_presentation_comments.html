@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bug 1339252: comments in SVG presentation attributes</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<svg><rect id="target" width="10" height="10"/></svg>
+<script>
+var target = document.getElementById("target");
+for (var value of ["/* leading */ rgb(12, 34, 56)",
+                   "rgb(12, /* middle */ 34, 56)",
+                   "rgb(12, 34, 56) /* trailing */"]) {
+  target.setAttribute("fill", value);
+  is(getComputedStyle(target).fill, "rgb(12, 34, 56)", value);
+}
+for (var value of ["10", "/* leading */ 10", "10 /* trailing */"]) {
+  target.setAttribute("stroke-width", value);
+  is(getComputedStyle(target).strokeWidth, "10px",
+     "unitless SVG lengths remain accepted: " + value);
+}
+target.setAttribute("opacity", "/* leading */ .25 /* trailing */");
+is(getComputedStyle(target).opacity, "0.25", "comments around numeric attributes");
+target.setAttribute("fill", "r/* comment */ed");
+is(getComputedStyle(target).fill, "rgb(0, 0, 0)", "comments do not join identifiers");
+target.setAttribute("stroke-width", "1/* comment */0");
+is(getComputedStyle(target).strokeWidth, "1px", "comments do not join numbers");
+target.style.fill = "rgb(12, /* middle */ 34, 56)";
+is(getComputedStyle(target).fill, "rgb(12, 34, 56)", "ordinary CSS still accepts comments");
+</script>

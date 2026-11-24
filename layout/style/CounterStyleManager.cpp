@@ -1986,6 +1986,7 @@ CounterStyleManager::CounterStyleManager(nsPresContext* aPresContext)
   // Insert the static styles into cache table
   mCacheTable.Put(NS_LITERAL_STRING("none"), GetNoneStyle());
   mCacheTable.Put(NS_LITERAL_STRING("decimal"), GetDecimalStyle());
+  mCacheTable.Put(NS_LITERAL_STRING("disc"), GetDiscStyle());
 }
 
 CounterStyleManager::~CounterStyleManager()

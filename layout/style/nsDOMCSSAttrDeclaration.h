@@ -28,8 +28,8 @@ public:
   NS_DECL_CYCLE_COLLECTION_SKIPPABLE_SCRIPT_HOLDER_CLASS_AMBIGUOUS(nsDOMCSSAttributeDeclaration,
                                                                    nsICSSDeclaration)
 
-  // If GetCSSDeclaration returns non-null, then the decl it returns
-  // is owned by our current style rule.
+  // The returned declaration is owned by the element's style rule, or by
+  // mPendingDeclaration while preparing the first inline style mutation.
   virtual mozilla::css::Declaration* GetCSSDeclaration(Operation aOperation) override;
   virtual void GetCSSParsingEnvironment(CSSParsingEnvironment& aCSSParseEnv) override;
   NS_IMETHOD GetParentRule(nsIDOMCSSRule **aParent) override;
@@ -48,6 +48,7 @@ protected:
   virtual nsIDocument* DocToUpdate() override;
 
   RefPtr<Element> mElement;
+  RefPtr<mozilla::css::Declaration> mPendingDeclaration;
 
   /* If true, this indicates that this nsDOMCSSAttributeDeclaration
    * should interact with mContent's SMIL override style rule (rather

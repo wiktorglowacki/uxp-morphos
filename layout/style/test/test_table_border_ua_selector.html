@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bug 1341925: internal table selector is restricted to UA sheets</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<table id="bordered" border="2"><tr><td>bordered</td></tr></table>
+<table id="zero" border="0pt"><tr><td>zero</td></tr></table>
+<script>
+var caught = null;
+try { document.querySelector(":-moz-table-border-nonzero"); }
+catch (error) { caught = error; }
+is(caught && caught.name, "SyntaxError", "author selector is rejected");
+is(getComputedStyle(document.getElementById("bordered")).borderTopStyle,
+   "outset", "UA selector still styles a nonzero table border");
+is(getComputedStyle(document.querySelector("#bordered td")).borderTopStyle,
+   "inset", "UA selector still styles cell borders");
+is(getComputedStyle(document.getElementById("zero")).borderTopStyle,
+   "none", "UA selector does not match a zero-like table border");
+</script>

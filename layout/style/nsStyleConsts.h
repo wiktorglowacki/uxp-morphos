@@ -24,6 +24,12 @@ enum class StyleBasicShapeType : uint8_t {
   Inset,
 };
 
+// Keep existing basic-shape keyword integers used by clip-path and CSS parsing.
+enum class StyleShapeRadius : uint8_t {
+  ClosestSide = 1,
+  FarthestSide = 0,
+};
+
 // box-align
 enum class StyleBoxAlign : uint8_t {
   Stretch,
@@ -228,6 +234,10 @@ enum class StyleOrient : uint8_t {
 
 #define NS_RADIUS_FARTHEST_SIDE 0
 #define NS_RADIUS_CLOSEST_SIDE  1
+static_assert(static_cast<int>(mozilla::StyleShapeRadius::ClosestSide) ==
+                NS_RADIUS_CLOSEST_SIDE &&
+              static_cast<int>(mozilla::StyleShapeRadius::FarthestSide) ==
+                NS_RADIUS_FARTHEST_SIDE, "Shape radius keyword values must stay compatible");
 
 // stack-sizing
 #define NS_STYLE_STACK_SIZING_IGNORE         0

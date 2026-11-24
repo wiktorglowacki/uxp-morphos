@@ -552,6 +552,7 @@ void
 Loader::DropDocumentReference(void)
 {
   mDocument = nullptr;
+  mInlineSheets.Clear();
   // Flush out pending datas just so we don't leak by accident.  These
   // loads should short-circuit through the mDocument check in
   // LoadSheet and just end up in SheetComplete immediately
@@ -914,6 +915,10 @@ SheetLoadData::OnStreamComplete(nsIUnicharStreamLoader* aLoader,
   mSheet->GetIntegrity(sriMetadata);
   if (sriMetadata.IsEmpty()) {
     nsCOMPtr<nsILoadInfo> loadInfo = channel->GetLoadInfo();
+    if (!loadInfo) {
+      mLoader->SheetComplete(this, NS_ERROR_UNEXPECTED);
+      return NS_OK;
+    }
     if (loadInfo->GetEnforceSRI()) {
       LOG(("  Load was blocked by SRI"));
       MOZ_LOG(gSriPRLog, mozilla::LogLevel::Debug,
@@ -1903,6 +1908,30 @@ Loader::DoSheetComplete(SheetLoadData* aLoadData, nsresult aStatus,
   NS_RELEASE(aLoadData);  // this will release parents and siblings and all that
 }
 
+// MOZ_MORPHOS_INLINECSS_STATS=1: one line per 32 inline sheets in pf.err.
+static void
+InlineSheetStats(bool aHit, uint32_t aChars)
+{
+  static const bool sOn = !!getenv("MOZ_MORPHOS_INLINECSS_STATS");
+  static uint32_t sLoads, sHits;
+  static uint64_t sParsedChars, sSharedChars;
+  if (!sOn) {
+    return;
+  }
+  ++sLoads;
+  if (aHit) {
+    ++sHits;
+    sSharedChars += aChars;
+  } else {
+    sParsedChars += aChars;
+  }
+  if (sLoads % 32 == 0) {
+    fprintf(stderr, "PFCSS inline sheets=%u shared=%u parsed-chars=%llu "
+            "shared-chars=%llu\n", sLoads, sHits,
+            (unsigned long long)sParsedChars, (unsigned long long)sSharedChars);
+  }
+}
+
 nsresult
 Loader::LoadInlineStyle(nsIContent* aElement,
                         const nsAString& aBuffer,
@@ -1946,6 +1975,41 @@ Loader::LoadInlineStyle(nsIContent* aElement,
   NS_ASSERTION(state == eSheetNeedsParser,
                "Inline sheets should not be cached");
 
+  // Inline sheet cache.  Pages built from components insert the same <style>
+  // text once per component instance; parsing and keeping every copy cost
+  // reddit about 30 MB/s on a machine that cannot page.  The same text in the
+  // same document now gets a clone that shares the parsed inner, exactly as
+  // sheets loaded by URI already do (mCompleteSheets).
+  // MOZ_MORPHOS_INLINECSSCACHE=0 turns it off.
+  static const bool sInlineCache = [] {
+    const char* e = getenv("MOZ_MORPHOS_INLINECSSCACHE");
+    return !(e && e[0] == '0' && !e[1]);
+  }();
+  // Short sheets are not worth a table entry and a copy of their text.
+  const bool useInlineCache = sInlineCache && aBuffer.Length() >= 256;
+  bool inlineCacheHit = false;
+  if (useInlineCache) {
+    CSSStyleSheet* cached = mInlineSheets.GetWeak(aBuffer);
+    nsCOMPtr<nsIURI> base = aElement->GetBaseURI();
+    bool sameBase = false;
+    bool sameSheetURI = false;
+    if (cached && cached->IsComplete() && !cached->IsModified() &&
+        cached->GetReferrerPolicy() == aReferrerPolicy &&
+        cached->Principal() == aElement->NodePrincipal() &&
+        cached->GetBaseURI() && base &&
+        NS_SUCCEEDED(cached->GetBaseURI()->Equals(base, &sameBase)) &&
+        sameBase && cached->GetSheetURI() && sheet->GetSheetURI() &&
+        NS_SUCCEEDED(cached->GetSheetURI()->Equals(sheet->GetSheetURI(), &sameSheetURI)) &&
+        sameSheetURI) {
+      RefPtr<CSSStyleSheet> clone =
+        cached->Clone(nullptr, nullptr, nullptr, nullptr);
+      if (clone) {
+        sheet = clone;
+        inlineCacheHit = true;
+      }
+    }
+  }
+
   LOG(("  Sheet is alternate: %d", *aIsAlternate));
   LOG(("  Sheet is explicitly enabled: %d", *aIsExplicitlyEnabled));
 
@@ -1962,11 +2026,21 @@ Loader::LoadInlineStyle(nsIContent* aElement,
                                           owningElement, *aIsAlternate,
                                           aObserver, nullptr, static_cast<nsINode*>(aElement));
 
+  NS_ADDREF(data);
+  data->mLineNumber = aLineNumber;
+
+  if (inlineCacheHit) {
+    // The shared inner is parsed and already carries this principal; finish
+    // the load the way a completed parse does.
+    InlineSheetStats(true, aBuffer.Length());
+    *aCompleted = true;
+    SheetComplete(data, NS_OK);
+    return NS_OK;
+  }
+
   // We never actually load this, so just set its principal directly
   sheet->SetPrincipal(aElement->NodePrincipal());
 
-  NS_ADDREF(data);
-  data->mLineNumber = aLineNumber;
   // Parse completion releases the load data
   rv = ParseSheet(aBuffer, data, *aCompleted);
   NS_ENSURE_SUCCESS(rv, rv);
@@ -1974,6 +2048,23 @@ Loader::LoadInlineStyle(nsIContent* aElement,
   // If aCompleted is true, |data| may well be deleted by now.
   if (!*aCompleted) {
     data->mMustNotify = true;
+  } else if (useInlineCache) {
+    // Even a synchronously completed or blocked @import must be rechecked
+    // against content policy on the next load. Inspect rules, not child sheets.
+    CSSStyleSheet* cssSheet = sheet->AsConcrete();
+    for (int32_t i = 0, count = cssSheet->StyleRuleCount(); i < count; ++i) {
+      if (cssSheet->GetStyleRuleAt(i)->GetType() == css::Rule::IMPORT_RULE) {
+        return rv;
+      }
+    }
+    // ponytail: the table is emptied when it reaches 512 texts, so a page
+    // that keeps generating new style text cannot grow it without bound;
+    // use an LRU if that ever throws away something worth keeping.
+    if (mInlineSheets.Count() >= 512) {
+      mInlineSheets.Clear();
+    }
+    mInlineSheets.Put(aBuffer, sheet->AsConcrete());
+    InlineSheetStats(false, aBuffer.Length());
   }
   return rv;
 }
@@ -2570,6 +2661,10 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(Loader)
       cb.NoteXPCOMChild(NS_ISUPPORTS_CAST(nsIDOMCSSStyleSheet*, sheet));
     }
   }
+  for (auto iter = tmp->mInlineSheets.Iter(); !iter.Done(); iter.Next()) {
+    NS_CYCLE_COLLECTION_NOTE_EDGE_NAME(cb, "Inline sheet cache nsCSSLoader");
+    cb.NoteXPCOMChild(NS_ISUPPORTS_CAST(nsIDOMCSSStyleSheet*, iter.UserData()));
+  }
   nsTObserverArray<nsCOMPtr<nsICSSLoaderObserver>>::ForwardIterator
     it(tmp->mObservers);
   while (it.HasMore()) {
@@ -2582,6 +2677,7 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(Loader)
   if (tmp->mSheets) {
     tmp->mSheets->mCompleteSheets.Clear();
   }
+  tmp->mInlineSheets.Clear();
   tmp->mObservers.Clear();
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 

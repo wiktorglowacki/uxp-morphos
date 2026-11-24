@@ -715,12 +715,12 @@ if (IsCSSPropertyPrefEnabled("layout.css.prefixes.webkit")) {
 
     // Angled linear-gradients (valid when prefixed or unprefixed):
     "-webkit-linear-gradient(135deg, red, blue)",
+    "-webkit-linear-gradient( 135deg  , red  , blue )",
     "-webkit-linear-gradient(280deg, red 60%, blue)",
 
     // Linear-gradient with unitless-0 <angle> (normally invalid for <angle>
     // but accepted here for better webkit emulation):
     "-webkit-linear-gradient(0, red, blue)",
-    "-webkit-linear-gradient(0 red, blue)",
 
     // Basic radial-gradient syntax (valid when prefixed or unprefixed):
     "-webkit-radial-gradient(circle, white, black)",
@@ -736,6 +736,7 @@ if (IsCSSPropertyPrefEnabled("layout.css.prefixes.webkit")) {
 
     // Initial side/corner/point (valid only for -moz/-webkit prefixed):
     "-webkit-linear-gradient(left, red, blue)",
+    "-webkit-linear-gradient(bottom, red, blue)",
     "-webkit-linear-gradient(right top, red, blue)",
     "-webkit-linear-gradient(top right, red, blue)",
     "-webkit-radial-gradient(right, red, blue)",
@@ -865,6 +866,12 @@ if (IsCSSPropertyPrefEnabled("layout.css.prefixes.webkit")) {
     "-webkit-radial-gradient()",
     "-webkit-repeating-linear-gradient()",
     "-webkit-repeating-radial-gradient()",
+
+    // * missing comma between <legacy-gradient-line> and color list:
+    "-webkit-linear-gradient(0 red, blue)",
+    "-webkit-linear-gradient(30deg red, blue)",
+    "-webkit-linear-gradient(top right red, blue)",
+    "-webkit-linear-gradient(bottom red, blue)",
 
     // Linear syntax that's invalid for both -webkit & unprefixed, but valid
     // for -moz:
@@ -3381,6 +3388,11 @@ var gCSSProperties = {
       "url(404.png) green padding-box padding-box",
       "url(404.png) green padding-box border-box",
       "content-box border-box url(404.png) blue",
+      /* clip and origin separated in the shorthand */
+      "url(404.png) padding-box green border-box",
+      "url(404.png) padding-box green padding-box",
+      "transparent padding-box url(404.png) border-box",
+      "transparent padding-box url(404.png) padding-box",
     ],
     invalid_values: [
       /* mixes with keywords have to be in correct order */
@@ -3409,16 +3421,9 @@ var gCSSProperties = {
       /* bug 513395: old syntax for gradients */
       "-moz-radial-gradient(10% bottom, 30px, 20px 20px, 10px, from(#ffffff), to(black)) scroll no-repeat",
       "-moz-linear-gradient(10px 10px, 20px 20px, from(red), to(blue)) repeat",
-      /* clip and origin separated in the shorthand */
-      "url(404.png) padding-box green border-box",
-      "url(404.png) padding-box green padding-box",
-      "transparent padding-box url(404.png) border-box",
-      "transparent padding-box url(404.png) padding-box",
       /* error inside functions */
       "-moz-image-rect(url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR42u3NQQ0AAAgEoNP+nTWFDzcoQE1udQQCgUAgEAgEAsGTYAGjxAE/G/Q2tQAAAABJRU5ErkJggg==), rubbish, 50%, 30%, 0) transparent",
       "-moz-element(#a rubbish) black",
-      "text",
-      "text border-box",
       "content-box text text",
       "padding-box text url(404.png) text",
     ],
@@ -3462,10 +3467,7 @@ var gCSSProperties = {
     type: CSS_TYPE_LONGHAND,
     initial_values: [
       "transparent",
-      "rgba(255, 127, 15, 0)",
-      "hsla(240, 97%, 50%, 0.0)",
       "rgba(0, 0, 0, 0)",
-      "rgba(255,255,255,-3.7)",
     ],
     other_values: [
       "green",
@@ -3478,6 +3480,9 @@ var gCSSProperties = {
       "rgb(50%, 50%, 50%)",
       "-moz-default-background-color",
       "rgb(100, 100.0, 100)",
+      "rgba(255, 127, 15, 0)",
+      "hsla(240, 97%, 50%, 0.0)",
+      "rgba(255,255,255,-3.7)",
     ],
     invalid_values: [
       "#0",
@@ -4506,6 +4511,7 @@ var gCSSProperties = {
       "hsl(0.5grad 400% 500% / 9.0)",
       "hsl(33rad 100% 90% / 4)",
       "hsl(0.33turn, 40%, 40%, 10%)",
+      "hsl(63e292, 41%, 34%)",
       "lch(70% 50 180deg / 40%)",
       "oklab(100% 0 0)",
       "oklab(60% 0.1 -0.1 / 75%)",
@@ -4789,7 +4795,6 @@ var gCSSProperties = {
       "font-feature-settings",
       "font-language-override",
       "font-kerning",
-      "font-synthesis",
       "font-variant-alternates",
       "font-variant-caps",
       "font-variant-east-asian",
@@ -10805,6 +10810,8 @@ if (SupportsMaskShorthand()) {
       "url(404.png) alpha padding-box padding-box",
       "url(404.png) alpha padding-box border-box",
       "content-box border-box url(404.png)",
+      "alpha padding-box url(404.png) border-box",
+      "alpha padding-box url(404.png) padding-box",
     ],
     invalid_values: [
       /* mixes with keywords have to be in correct order */
@@ -10819,8 +10826,6 @@ if (SupportsMaskShorthand()) {
       /* bug 258080: don't accept background-position separated */
       "left url(404.png) top",
       "top url(404.png) left",
-      "alpha padding-box url(404.png) border-box",
-      "alpha padding-box url(404.png) padding-box",
       "-moz-element(#a rubbish)",
       "left top / match-source",
     ],
@@ -11882,6 +11887,8 @@ if (IsCSSPropertyPrefEnabled("layout.css.background-clip-text.enabled")) {
   gCSSProperties["background"].other_values.push(
     "url(404.png) green padding-box text",
     "content-box text url(404.png) blue",
+    "text",
+    "text border-box",
   );
 } else {
   gCSSProperties["background-clip"].invalid_values.push(
@@ -11893,6 +11900,8 @@ if (IsCSSPropertyPrefEnabled("layout.css.background-clip-text.enabled")) {
   gCSSProperties["background"].invalid_values.push(
     "url(404.png) green padding-box text",
     "content-box text url(404.png) blue",
+    "text",
+    "text border-box",
   );
 }
 

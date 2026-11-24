@@ -21,6 +21,7 @@
 #include "mozilla/EffectSet.h"
 #include "mozilla/EventDispatcher.h"
 #include "mozilla/StyleAnimationValue.h"
+#include "mozilla/AnimValuesStyleRule.h"
 #include "mozilla/dom/DocumentTimeline.h"
 #include "mozilla/dom/Element.h"
 #include "nsIFrame.h"
@@ -713,6 +714,75 @@ nsTransitionManager::UpdateTransitions(
   return startedAny;
 }
 
+// Whether aProperty comes from the animations level (CSS animations, Web
+// Animations) of aStyleContext.
+static bool
+IsSetByAnimationLevel(nsStyleContext* aStyleContext, nsCSSPropertyID aProperty)
+{
+  for (nsRuleNode* n = aStyleContext->RuleNode(); !n->IsRoot();
+       n = n->GetParent()) {
+    if (n->GetLevel() == SheetType::Animation) {
+      return static_cast<AnimValuesStyleRule*>(n->GetRule())->
+        HasValue(aProperty);
+    }
+  }
+  return false;
+}
+
+// nsCSSShadowArray::operator== compares item pointers, so compare items here.
+static bool
+SameShadows(const nsCSSShadowArray* aA, const nsCSSShadowArray* aB)
+{
+  if (aA == aB) {
+    return true;
+  }
+  if (!aA || !aB || aA->Length() != aB->Length()) {
+    return false;
+  }
+  for (uint32_t i = 0; i < aA->Length(); ++i) {
+    if (*aA->ShadowAt(i) != *aB->ShadowAt(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether the computed shadows are unchanged. The animation value of a
+// colourless shadow carries the current 'color', so it differs when only
+// 'color' changes; Firefox 57 keeps currentcolor and starts no transition
+// (bug 726550 follow-up).
+static bool
+ShadowsUnchanged(nsCSSPropertyID aProperty, nsStyleContext* aOld,
+                 nsStyleContext* aNew)
+{
+  switch (aProperty) {
+    case eCSSProperty_text_shadow:
+      return SameShadows(aOld->StyleText()->mTextShadow,
+                         aNew->StyleText()->mTextShadow);
+    case eCSSProperty_box_shadow:
+      return SameShadows(aOld->StyleEffects()->mBoxShadow,
+                         aNew->StyleEffects()->mBoxShadow);
+    case eCSSProperty_filter: {
+      const nsTArray<nsStyleFilter>& a = aOld->StyleEffects()->mFilters;
+      const nsTArray<nsStyleFilter>& b = aNew->StyleEffects()->mFilters;
+      if (a.Length() != b.Length()) {
+        return false;
+      }
+      for (uint32_t i = 0; i < a.Length(); ++i) {
+        if (a[i].GetType() == NS_STYLE_FILTER_DROP_SHADOW &&
+            b[i].GetType() == NS_STYLE_FILTER_DROP_SHADOW
+              ? !SameShadows(a[i].GetDropShadow(), b[i].GetDropShadow())
+              : a[i] != b[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
 void
 nsTransitionManager::ConsiderInitiatingTransition(
   nsCSSPropertyID aProperty,
@@ -746,6 +816,15 @@ nsTransitionManager::ConsiderInitiatingTransition(
   }
 
   if (nsCSSProps::kAnimTypeTable[aProperty] == eStyleAnimType_None) {
+    return;
+  }
+
+  // Adding or removing an animation of a property does not start a
+  // transition of it: Stylo compares the same, still applied animation
+  // value on both sides (bug 1192592, Firefox 57 behaviour).
+  if (IsSetByAnimationLevel(aOldStyleContext, aProperty) ||
+      IsSetByAnimationLevel(aNewStyleContext, aProperty) ||
+      ShadowsUnchanged(aProperty, aOldStyleContext, aNewStyleContext)) {
     return;
   }
 
@@ -1028,6 +1107,9 @@ nsTransitionManager::PruneCompletedTransitions(mozilla::dom::Element* aElement,
                                                CSSPseudoElementType aPseudoType,
                                                nsStyleContext* aNewStyleContext)
 {
+  MOZ_ASSERT(!aElement->IsGeneratedContentContainerForBefore() &&
+             !aElement->IsGeneratedContentContainerForAfter());
+
   CSSTransitionCollection* collection =
     CSSTransitionCollection::GetAnimationCollection(aElement, aPseudoType);
   if (!collection) {

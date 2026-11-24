@@ -306,7 +306,9 @@ ToPrimitive(nsCSSValue::Array* aArray)
 
 static void
 AppendCSSShadowValue(const nsCSSShadowItem *aShadow,
-                     nsCSSValueList **&aResultTail)
+                     nsCSSValueList **&aResultTail,
+                     nsCSSPropertyID aProperty,
+                     nscolor aCurrentColor)
 {
   MOZ_ASSERT(aShadow, "shadow expected");
 
@@ -315,12 +317,13 @@ AppendCSSShadowValue(const nsCSSShadowItem *aShadow,
   arr->Item(0).SetIntegerCoordValue(aShadow->mXOffset);
   arr->Item(1).SetIntegerCoordValue(aShadow->mYOffset);
   arr->Item(2).SetIntegerCoordValue(aShadow->mRadius);
-  // NOTE: This code sometimes stores mSpread: 0 even when
-  // the parser would be required to leave it null.
-  arr->Item(3).SetIntegerCoordValue(aShadow->mSpread);
-  if (aShadow->mHasColor) {
-    arr->Item(4).SetColorValue(aShadow->mColor);
+  if (aProperty == eCSSProperty_box_shadow) {
+    arr->Item(3).SetIntegerCoordValue(aShadow->mSpread);
   }
+  // A missing shadow colour is currentcolor, so a shadow with and one without
+  // a colour interpolate (bug 726550, Firefox 57 behaviour).
+  arr->Item(4).SetColorValue(aShadow->mHasColor ? aShadow->mColor
+                                                : aCurrentColor);
   if (aShadow->mInset) {
     arr->Item(5).SetIntValue(uint8_t(StyleBoxShadowType::Inset),
                              eCSSUnit_Enumerated);
@@ -495,6 +498,34 @@ CalcBackgroundCoord(const nsCSSValue& aCoord)
              array->Item(1).GetUnit() != eCSSUnit_Null,
              "Invalid position value");
   return ExtractCalcValue(array->Item(1));
+}
+
+// Length of two position lists repeated to their least common multiple, as
+// css-backgrounds asks for (bug 1390446, Firefox 57); 0 if a list is empty.
+static uint32_t
+RepeatedListLength(const nsCSSValueList* aList1, const nsCSSValueList* aList2)
+{
+  uint32_t n1 = 0, n2 = 0;
+  for (; aList1; aList1 = aList1->mNext) {
+    ++n1;
+  }
+  for (; aList2; aList2 = aList2->mNext) {
+    ++n2;
+  }
+  if (!n1 || !n2) {
+    return 0;
+  }
+  uint32_t a = n1, b = n2;
+  while (b) {
+    uint32_t t = a % b;
+    a = b;
+    b = t;
+  }
+  // Cap at 4096 entries; longer lists stay non-interpolable.
+  if (n1 / a > 4096u / n2) {
+    return 0;
+  }
+  return (n1 / a) * n2;
 }
 
 double
@@ -1495,6 +1526,11 @@ StyleAnimationValue::ComputeDistance(nsCSSPropertyID aProperty,
         nsCSSValue::Array *array1 = shadow1->mValue.GetArrayValue();
         nsCSSValue::Array *array2 = shadow2->mValue.GetArrayValue();
         for (size_t i = 0; i < 4; ++i) {
+          // Spread value is not necessary on text-shadow,
+          // so we skip the computing distance.
+          if (i == 3 && (aProperty != eCSSProperty_box_shadow)) {
+            continue;
+          }
           MOZ_ASSERT(array1->Item(i).GetUnit() == eCSSUnit_Pixel,
                      "unexpected unit");
           MOZ_ASSERT(array2->Item(i).GetUnit() == eCSSUnit_Pixel,
@@ -1597,21 +1633,20 @@ StyleAnimationValue::ComputeDistance(nsCSSPropertyID aProperty,
       return true;
     }
     case eUnit_BackgroundPositionCoord: {
-      const nsCSSValueList *position1 = aStartValue.GetCSSValueListValue();
-      const nsCSSValueList *position2 = aEndValue.GetCSSValueListValue();
+      const nsCSSValueList *list1 = aStartValue.GetCSSValueListValue();
+      const nsCSSValueList *list2 = aEndValue.GetCSSValueListValue();
+      uint32_t count = RepeatedListLength(list1, list2);
+      if (!count && (list1 || list2)) {
+        return false;
+      }
 
       double squareDistance = 0.0;
-      MOZ_ASSERT(!position1 == !position2, "lists should be same length");
-
-      while (position1 && position2) {
+      const nsCSSValueList *position1 = list1, *position2 = list2;
+      for (uint32_t i = 0; i < count; ++i) {
         squareDistance += CalcPositionCoordSquareDistance(position1->mValue,
                                                           position2->mValue);
-        position1 = position1->mNext;
-        position2 = position2->mNext;
-      }
-      // fail if lists differ in length.
-      if (position1 || position2) {
-        return false;
+        position1 = position1->mNext ? position1->mNext : list1;
+        position2 = position2->mNext ? position2->mNext : list2;
       }
 
       aDistance = sqrt(squareDistance);
@@ -1797,7 +1832,8 @@ AppendToCSSValueList(UniquePtr<nsCSSValueList>& aHead,
 static UniquePtr<nsCSSValueList>
 AddWeightedShadowItems(double aCoeff1, const nsCSSValue &aValue1,
                        double aCoeff2, const nsCSSValue &aValue2,
-                       ColorAdditionType aColorAdditionType)
+                       ColorAdditionType aColorAdditionType,
+                       nsCSSPropertyID aProperty)
 {
   // X, Y, Radius, Spread, Color, Inset
   MOZ_ASSERT(aValue1.GetUnit() == eCSSUnit_Array,
@@ -1809,6 +1845,9 @@ AddWeightedShadowItems(double aCoeff1, const nsCSSValue &aValue1,
   RefPtr<nsCSSValue::Array> resultArray = nsCSSValue::Array::Create(6);
 
   for (size_t i = 0; i < 4; ++i) {
+    // The text-shadow is not need to spread radius,
+    // So we skip this interpolation.
+    if (i == 3 && (aProperty != eCSSProperty_box_shadow)) continue;
     AddCSSValuePixel(aCoeff1, array1->Item(i), aCoeff2, array2->Item(i),
                      resultArray->Item(i),
                      // blur radius must be nonnegative
@@ -2075,7 +2114,8 @@ AddWeightedFilterFunctionImpl(double aCoeff1, const nsCSSValueList* aList1,
                                funcArg1.GetListValue()->mValue,
                                aCoeff2,
                                funcArg2.GetListValue()->mValue,
-                               aColorAdditionType);
+                               aColorAdditionType,
+                               eCSSProperty_filter);
       if (!shadowValue) {
         return nullptr;
       }
@@ -2605,7 +2645,8 @@ AddWeightedShadowList(double aCoeff1,
                       const nsCSSValueList* aShadow1,
                       double aCoeff2,
                       const nsCSSValueList* aShadow2,
-                      ColorAdditionType aColorAdditionType)
+                      ColorAdditionType aColorAdditionType,
+                      nsCSSPropertyID aProperty)
 {
   // This is implemented according to:
   // http://dev.w3.org/csswg/css3-transitions/#animation-of-property-types-
@@ -2617,7 +2658,8 @@ AddWeightedShadowList(double aCoeff1,
     UniquePtr<nsCSSValueList> shadowValue =
       AddWeightedShadowItems(aCoeff1, aShadow1->mValue,
                              aCoeff2, aShadow2->mValue,
-                             aColorAdditionType);
+                             aColorAdditionType,
+                             aProperty);
     if (!shadowValue) {
       return nullptr;
     }
@@ -2643,7 +2685,7 @@ AddWeightedShadowList(double aCoeff1,
       UniquePtr<nsCSSValueList> shadowValue =
         AddWeightedShadowItems(longCoeff, longShadow->mValue,
                                0.0, longShadow->mValue,
-                               aColorAdditionType);
+                               aColorAdditionType, aProperty);
       if (!shadowValue) {
         return nullptr;
       }
@@ -2762,12 +2804,10 @@ StyleAnimationValue::AddWeighted(nsCSSPropertyID aProperty,
                                  aCoeff2 * double(aValue2.GetIntValue());
       int32_t result = floor(interpolatedValue + 0.5);
       if (aProperty == eCSSProperty_font_weight) {
-        if (result < 100) {
-          result = 100;
-        } else if (result > 900) {
-          result = 900;
-        }
+        // https://drafts.csswg.org/css-transitions/#animtype-font-weight
+        result += 50;
         result -= result % 100;
+        result = Clamp(result, 100, 900);
       } else {
         result = RestrictValue(aProperty, result);
       }
@@ -3053,7 +3093,8 @@ StyleAnimationValue::AddWeighted(nsCSSPropertyID aProperty,
                               aValue1.GetCSSValueListValue(),
                               aCoeff2,
                               aValue2.GetCSSValueListValue(),
-                              ColorAdditionType::Clamped);
+                              ColorAdditionType::Clamped,
+                              aProperty);
       if (!result) {
         return false;
       }
@@ -3148,11 +3189,16 @@ StyleAnimationValue::AddWeighted(nsCSSPropertyID aProperty,
       return true;
     }
     case eUnit_BackgroundPositionCoord: {
-      const nsCSSValueList *position1 = aValue1.GetCSSValueListValue();
-      const nsCSSValueList *position2 = aValue2.GetCSSValueListValue();
+      const nsCSSValueList *list1 = aValue1.GetCSSValueListValue();
+      const nsCSSValueList *list2 = aValue2.GetCSSValueListValue();
+      uint32_t count = RepeatedListLength(list1, list2);
+      if (!count && (list1 || list2)) {
+        return false;
+      }
+      const nsCSSValueList *position1 = list1, *position2 = list2;
       nsAutoPtr<nsCSSValueList> result;
       nsCSSValueList **resultTail = getter_Transfers(result);
-      while (position1 && position2) {
+      for (uint32_t i = 0; i < count; ++i) {
         nsCSSValueList *item = new nsCSSValueList;
         *resultTail = item;
         resultTail = &item->mNext;
@@ -3160,13 +3206,8 @@ StyleAnimationValue::AddWeighted(nsCSSPropertyID aProperty,
         AddPositionCoords(aCoeff1, position1->mValue,
                           aCoeff2, position2->mValue, item->mValue);
 
-        position1 = position1->mNext;
-        position2 = position2->mNext;
-      }
-
-      // Check for different lengths
-      if (position1 || position2) {
-        return false;
+        position1 = position1->mNext ? position1->mNext : list1;
+        position2 = position2->mNext ? position2->mNext : list2;
       }
 
       aResultValue.SetAndAdoptCSSValueListValue(result.forget(),
@@ -3215,7 +3256,8 @@ StyleAnimationValue::Accumulate(nsCSSPropertyID aProperty,
       UniquePtr<nsCSSValueList> result =
         AddWeightedShadowList(1.0, aDest.GetCSSValueListValue(),
                               aCount, aValueToAccumulate.GetCSSValueListValue(),
-                              ColorAdditionType::Unclamped);
+                              ColorAdditionType::Unclamped,
+                              aProperty);
       if (!result) {
         return false;
       }
@@ -3961,14 +4003,15 @@ ExtractImageLayerSizePairList(const nsStyleImageLayers& aLayer,
   aComputedValue.SetAndAdoptCSSValuePairListValue(result.forget());
 }
 
+template<typename ReferenceBox>
 static bool
-StyleClipBasicShapeToCSSArray(const StyleClipPath& aClipPath,
-                              nsCSSValue::Array* aResult)
+StyleShapeSourceToCSSArray(const StyleShapeSource<ReferenceBox>& aShapeSource,
+                           nsCSSValue::Array* aResult)
 {
   MOZ_ASSERT(aResult->Count() == 2,
              "Expected array to be presized for a function and the sizing-box");
 
-  const StyleBasicShape* shape = aClipPath.GetBasicShape();
+  const StyleBasicShape* shape = aShapeSource.GetBasicShape();
   nsCSSKeyword functionName = shape->GetShapeTypeName();
   RefPtr<nsCSSValue::Array> functionArray;
   switch (shape->GetShapeType()) {
@@ -4047,8 +4090,39 @@ StyleClipBasicShapeToCSSArray(const StyleClipPath& aClipPath,
       MOZ_ASSERT_UNREACHABLE("Unknown shape type");
       return false;
   }
-  aResult->Item(1).SetIntValue(aClipPath.GetReferenceBox(),
+  aResult->Item(1).SetIntValue(aShapeSource.GetReferenceBox(),
                                eCSSUnit_Enumerated);
+  return true;
+}
+
+template<typename ReferenceBox>
+static bool
+ExtractComputedValueFromShapeSource(const StyleShapeSource<ReferenceBox>& aShapeSource,
+                                    StyleAnimationValue& aComputedValue)
+{
+  const StyleShapeSourceType type = aShapeSource.GetType();
+
+  if (type == StyleShapeSourceType::URL) {
+    auto result = MakeUnique<nsCSSValue>();
+    result->SetURLValue(aShapeSource.GetURL());
+    aComputedValue.SetAndAdoptCSSValueValue(result.release(),
+                                            StyleAnimationValue::eUnit_URL);
+  } else if (type == StyleShapeSourceType::Box) {
+    aComputedValue.SetIntValue(aShapeSource.GetReferenceBox(),
+                               StyleAnimationValue::eUnit_Enumerated);
+  } else if (type == StyleShapeSourceType::Shape) {
+    RefPtr<nsCSSValue::Array> result = nsCSSValue::Array::Create(2);
+    if (!StyleShapeSourceToCSSArray(aShapeSource, result)) {
+      return false;
+    }
+    aComputedValue.SetCSSValueArrayValue(result,
+                                         StyleAnimationValue::eUnit_Shape);
+
+  } else {
+    MOZ_ASSERT(type == StyleShapeSourceType::None, "unknown type");
+    aComputedValue.SetNoneValue();
+  }
+
   return true;
 }
 
@@ -4363,26 +4437,19 @@ StyleAnimationValue::ExtractComputedValue(nsCSSPropertyID aProperty,
         case eCSSProperty_clip_path: {
           const nsStyleSVGReset* svgReset =
             static_cast<const nsStyleSVGReset*>(styleStruct);
-          const StyleClipPath& clipPath = svgReset->mClipPath;
-          const StyleShapeSourceType type = clipPath.GetType();
+          if (!ExtractComputedValueFromShapeSource(svgReset->mClipPath,
+                                                   aComputedValue)) {
+            return false;
+          }
+          break;
+        }
 
-          if (type == StyleShapeSourceType::URL) {
-            auto result = MakeUnique<nsCSSValue>();
-            result->SetURLValue(clipPath.GetURL());
-            aComputedValue.SetAndAdoptCSSValueValue(result.release(), eUnit_URL);
-          } else if (type == StyleShapeSourceType::Box) {
-            aComputedValue.SetIntValue(clipPath.GetReferenceBox(),
-                                       eUnit_Enumerated);
-          } else if (type == StyleShapeSourceType::Shape) {
-            RefPtr<nsCSSValue::Array> result = nsCSSValue::Array::Create(2);
-            if (!StyleClipBasicShapeToCSSArray(clipPath, result)) {
-              return false;
-            }
-            aComputedValue.SetCSSValueArrayValue(result, eUnit_Shape);
-
-          } else {
-            MOZ_ASSERT(type == StyleShapeSourceType::None, "unknown type");
-            aComputedValue.SetNoneValue();
+        case eCSSProperty_shape_outside: {
+          const nsStyleDisplay* styleDisplay =
+            static_cast<const nsStyleDisplay*>(styleStruct);
+          if (!ExtractComputedValueFromShapeSource(styleDisplay->mShapeOutside,
+                                                   aComputedValue)) {
+            return false;
           }
           break;
         }
@@ -4420,7 +4487,9 @@ StyleAnimationValue::ExtractComputedValue(nsCSSPropertyID aProperty,
                 nsCSSShadowArray* shadowArray = filter.GetDropShadow();
                 MOZ_ASSERT(shadowArray->Length() == 1,
                            "expected exactly one shadow");
-                AppendCSSShadowValue(shadowArray->ShadowAt(0), tmpShadowResultTail);
+                AppendCSSShadowValue(shadowArray->ShadowAt(0),
+                                     tmpShadowResultTail, aProperty,
+                                     aStyleContext->StyleColor()->mColor);
                 *shadowResult = *tmpShadowValue;
               } else {
                 // We checked all possible nsStyleFilter types but
@@ -4604,7 +4673,8 @@ StyleAnimationValue::ExtractComputedValue(nsCSSPropertyID aProperty,
       nsAutoPtr<nsCSSValueList> result;
       nsCSSValueList **resultTail = getter_Transfers(result);
       for (uint32_t i = 0, i_end = shadowArray->Length(); i < i_end; ++i) {
-        AppendCSSShadowValue(shadowArray->ShadowAt(i), resultTail);
+        AppendCSSShadowValue(shadowArray->ShadowAt(i), resultTail, aProperty,
+                             aStyleContext->StyleColor()->mColor);
       }
       aComputedValue.SetAndAdoptCSSValueListValue(result.forget(),
                                                   eUnit_Shadow);

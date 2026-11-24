@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bug 1339394: transparent colors retain their numeric serialization</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<div id="target"></div>
+<script>
+var target = document.getElementById("target");
+for (var color of ["transparent", "rgba(0, 0, 0, 0)", "rgba(12, 34, 56, 0)"]) {
+  var expected = color == "transparent" ? "rgba(0, 0, 0, 0)" : color;
+  target.style.backgroundColor = color;
+  is(getComputedStyle(target).backgroundColor, expected, "computed " + color);
+  target.style.boxShadow = "1px 2px " + color;
+  // Firefox 54 retains an author-specified named color as an identifier;
+  // bug 1339394 changes numeric/computed serialization, not this keyword.
+  var specified = target.style.boxShadow;
+  ok(specified.indexOf(color) != -1,
+     "specified shadow " + color + ": " + specified);
+  ok(getComputedStyle(target).boxShadow.indexOf(expected) != -1,
+     "computed shadow " + color);
+}
+target.style.color = "rgba(12, 34, 56, 0)";
+is(getComputedStyle(target).color, "rgba(12, 34, 56, 0)", "zero alpha preserves RGB");
+target.style.color = "rgb(12, 34, 56)";
+is(getComputedStyle(target).color, "rgb(12, 34, 56)", "opaque color remains rgb");
+for (var angle of ["3.4028234663852886e38turn", "-3.4028234663852886e38turn",
+                   "3.4028234663852886e38rad", "-3.4028234663852886e38rad"]) {
+  for (var alpha of ["1", "0.5"]) {
+    target.style.color = "";
+    target.style.color = "hsla(" + angle + ", 100%, 50%, " + alpha + ")";
+    ok(target.style.color, "overflowing angle is accepted: " + angle);
+    is(getComputedStyle(target).color,
+       alpha == "1" ? "rgb(255, 0, 0)" : "rgba(255, 0, 0, 0.5)",
+       "angle conversion stays finite: " + angle + ", alpha=" + alpha);
+  }
+}
+</script>

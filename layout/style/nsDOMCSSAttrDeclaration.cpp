@@ -76,9 +76,11 @@ nsresult
 nsDOMCSSAttributeDeclaration::SetCSSDeclaration(css::Declaration* aDecl)
 {
   NS_ASSERTION(mElement, "Must have Element to set the declaration!");
-  return mIsSMILOverride
+  nsresult rv = mIsSMILOverride
     ? mElement->SetSMILOverrideStyleDeclaration(aDecl, true)
     : mElement->SetInlineStyleDeclaration(aDecl, nullptr, true);
+  mPendingDeclaration = nullptr;
+  return rv;
 }
 
 nsIDocument*
@@ -124,6 +126,13 @@ nsDOMCSSAttributeDeclaration::GetCSSDeclaration(Operation aOperation)
   }
 
   if (declaration) {
+    mPendingDeclaration = nullptr;
+    if (!mIsSMILOverride && aOperation != eOperation_Read &&
+        mElement->GetCustomElementData()) {
+      // Preserve the old style value for attributeChangedCallback. Property
+      // edits must clone this declaration rather than mutate it in place.
+      declaration->SetImmutable();
+    }
     return declaration;
   }
 
@@ -141,7 +150,11 @@ nsDOMCSSAttributeDeclaration::GetCSSDeclaration(Operation aOperation)
   if (mIsSMILOverride) {
     rv = mElement->SetSMILOverrideStyleDeclaration(decl, false);
   } else {
-    rv = mElement->SetInlineStyleDeclaration(decl, nullptr, false);
+    // Preparing an empty declaration is not an attribute mutation. Install it
+    // only after parsing succeeds, so custom elements never observe this
+    // internal empty value before the value requested by the setter.
+    mPendingDeclaration = decl;
+    return decl;
   }
 
   if (NS_FAILED(rv)) {
@@ -158,7 +171,7 @@ nsDOMCSSAttributeDeclaration::GetCSSParsingEnvironment(CSSParsingEnvironment& aC
 
   nsIDocument* doc = mElement->OwnerDoc();
   aCSSParseEnv.mSheetURI = doc->GetDocumentURI();
-  aCSSParseEnv.mBaseURI = mElement->GetBaseURI();
+  aCSSParseEnv.mBaseURI = mElement->GetBaseURIForStyleAttr();
   aCSSParseEnv.mPrincipal = mElement->NodePrincipal();
   aCSSParseEnv.mCSSLoader = doc->CSSLoader();
 }
