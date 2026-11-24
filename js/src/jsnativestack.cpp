@@ -130,6 +130,17 @@ js::GetNativeStackBaseImpl()
 # if defined(XP_DARWIN) || defined(DARWIN)
     return pthread_get_stackaddr_np(thread);
 
+# elif defined(XP_MORPHOS)
+    /* libnix has neither pthread_getattr_np() nor pthread_attr_getstack().
+     * Use the current frame as the stack top: the JS native stack quota is
+     * then measured downwards from here, which can under-estimate the
+     * remaining stack but never over-estimate it.  Returning nullptr made
+     * nativeStackBase 0, so JS_SetNativeStackQuota() computed a wrapped
+     * limit (~0xFFE00000) and every JS_CHECK_RECURSION failed at once --
+     * JS::InitSelfHostedCode() then reported "too much recursion" and
+     * nsXPConnect::InitStatics() aborted (MOZ_CRASH, nsXPConnect.cpp:128). */
+    return __builtin_frame_address(0);
+
 # else
     pthread_attr_t sattr;
     pthread_attr_init(&sattr);

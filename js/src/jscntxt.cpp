@@ -108,6 +108,10 @@ js::NewContext(uint32_t maxBytes, uint32_t maxNurseryBytes, JSRuntime* parentRun
     if (!cx)
         return nullptr;
 
+#ifdef XP_MORPHOS
+    JS::ApplyMorphOSJitOptions(cx->options());
+#endif
+
     if (!cx->init(maxBytes, maxNurseryBytes)) {
         js_delete(cx);
         return nullptr;
@@ -343,6 +347,7 @@ js::ReportErrorVA(JSContext* cx, unsigned flags, const char* format,
 
     report.flags = flags;
     report.errorNumber = JSMSG_USER_DEFINED_ERROR;
+    report.errorMessageName = GetErrorMessage(nullptr, JSMSG_USER_DEFINED_ERROR)->name;
     if (argumentsType == ArgumentsAreASCII || argumentsType == ArgumentsAreUTF8) {
         report.initOwnedMessage(message.release());
     } else {
@@ -660,6 +665,7 @@ ExpandErrorArgumentsHelper(ExclusiveContext* cx, JSErrorCallback callback,
     }
 
     if (efs) {
+        reportp->errorMessageName = efs->name;
         SetExnType(reportp, efs->exnType);
 
         MOZ_ASSERT_IF(argumentsType == ArgumentsAreASCII, JS::StringIsASCII(efs->format));

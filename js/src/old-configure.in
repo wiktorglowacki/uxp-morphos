@@ -466,6 +466,18 @@ if test "$GNU_CC"; then
     WARNINGS_AS_ERRORS='-Werror'
     DSO_CFLAGS=''
     DSO_PIC_CFLAGS='-fPIC'
+    dnl MorphOS port: the js subconfigure rebuilds CFLAGS/CXXFLAGS without the
+    dnl main configure's defines, so repeat them here (see the matching case
+    dnl in the top-level old-configure.in).  Without _NO_PPCINLINE the SDK's
+    dnl ppcinline headers expand identifiers like bind/Allocate/accept.
+    case "$target" in
+    *-morphos*)
+      CFLAGS="$CFLAGS -D_NO_PPCINLINE -DMORPHOS_PORT_NO_LEGACY_MACROS -DMORPHOS_PORT_NO_SELECT_MACRO"
+      CXXFLAGS="$CXXFLAGS -D_NO_PPCINLINE -DMORPHOS_PORT_NO_LEGACY_MACROS -DMORPHOS_PORT_NO_SELECT_MACRO -fpermissive"
+      ac_cv_func_posix_fadvise=no
+      ac_cv_func_posix_fallocate=no
+      ;;
+    esac
     ASFLAGS="$ASFLAGS -fPIC"
     AC_MSG_CHECKING([for --noexecstack option to as])
     _SAVE_CFLAGS=$CFLAGS
@@ -971,7 +983,7 @@ mips*-*)
     ENABLE_ION=1
     AC_DEFINE(JS_CPU_MIPS)
     ;;
-powerpc-apple-darwin*|ppc-apple-darwin*)
+powerpc-apple-darwin*|ppc-apple-darwin*|powerpc-*-morphos*|ppc-*-morphos*)
     ENABLE_ION=1
     AC_DEFINE(JS_CPU_PPC_OSX)
     ;;
@@ -1783,7 +1795,7 @@ elif test "$CPU_ARCH" = "mips" || test "$CPU_ARCH" = "mips32" || test "$CPU_ARCH
         AC_DEFINE(JS_CODEGEN_MIPS64)
         JS_CODEGEN_MIPS64=1
     fi
-elif test "$CPU_ARCH" = "ppc" -a "$OS_ARCH" = "Darwin"; then
+elif test "$CPU_ARCH" = "ppc" -a \( "$OS_ARCH" = "Darwin" -o "$OS_ARCH" = "MorphOS" \); then
     AC_DEFINE(JS_CODEGEN_PPC_OSX)
     JS_CODEGEN_PPC_OSX=1
 fi

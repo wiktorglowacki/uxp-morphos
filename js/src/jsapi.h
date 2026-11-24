@@ -656,7 +656,7 @@ typedef enum JSExnType {
 } JSExnType;
 
 typedef struct JSErrorFormatString {
-     /** The error message name in ASCII. */
+    /** The error message name in ASCII, with static lifetime. */
     const char* name;
 
     /** The error format string in ASCII. */
@@ -1172,6 +1172,11 @@ class JS_PUBLIC_API(ContextOptions) {
 
 JS_PUBLIC_API(ContextOptions&)
 ContextOptionsRef(JSContext* cx);
+
+#ifdef XP_MORPHOS
+JS_PUBLIC_API(void)
+ApplyMorphOSJitOptions(ContextOptions& options);
+#endif
 
 /**
  * Initialize the runtime's self-hosted code. Embeddings should call this
@@ -4798,7 +4803,7 @@ class JSErrorBase
   public:
     JSErrorBase()
       : filename(nullptr), lineno(0), column(0),
-        errorNumber(0),
+        errorNumber(0), errorMessageName(nullptr),
         ownsMessage_(false)
     {}
 
@@ -4817,6 +4822,9 @@ class JSErrorBase
 
     // the error number, e.g. see js.msg.
     unsigned errorNumber;
+
+    // Static name from the originating callback's table, or null.
+    const char* errorMessageName;
 
   private:
     bool ownsMessage_ : 1;

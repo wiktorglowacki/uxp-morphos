@@ -214,6 +214,17 @@ static bool
 GetPropertyIfPresent(JSContext* cx, HandleObject obj, HandleId id, MutableHandleValue vp,
                      bool* foundp)
 {
+    // Own data slots on plain objects have no observable lookup hooks.
+    if (obj->is<PlainObject>()) {
+        if (Shape* shape = obj->as<NativeObject>().lookup(cx, id)) {
+            if (shape->isDataDescriptor() && shape->hasDefaultGetter() && shape->hasSlot()) {
+                *foundp = true;
+                vp.set(obj->as<NativeObject>().getSlot(shape->slot()));
+                return true;
+            }
+        }
+    }
+
     if (!HasProperty(cx, obj, id, foundp))
         return false;
     if (!*foundp) {
@@ -508,15 +519,10 @@ js::SetIntegrityLevel(JSContext* cx, HandleObject obj, IntegrityLevel level)
 
         // Ordinarily ArraySetLength handles this, but we're going behind its back
         // right now, so we must do this manually.
-        //
-        // ArraySetLength also implements the capacity <= length invariant for
-        // arrays with non-writable length.  We don't need to do anything special
-        // for that, because capacity was zeroed out by preventExtensions.  (See
-        // the assertion about getDenseCapacity above.)
         if (level == IntegrityLevel::Frozen && obj->is<ArrayObject>()) {
             if (!obj->as<ArrayObject>().maybeCopyElementsForWrite(cx))
                 return false;
-            obj->as<ArrayObject>().getElementsHeader()->setNonwritableArrayLength();
+            obj->as<ArrayObject>().setNonWritableLength(cx);
         }
     } else {
         RootedId id(cx);
@@ -3011,7 +3017,7 @@ js::ToPrimitiveSlow(JSContext* cx, JSType preferredType, MutableHandleValue vp)
         return false;
 
     // Step 6.
-    if (!method.isUndefined()) {
+    if (!method.isNullOrUndefined()) {
         // Step 6 of GetMethod. js::Call() below would do this check and throw a
         // TypeError anyway, but this produces a better error message.
         if (!IsCallable(method))

@@ -16,6 +16,7 @@
 
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -602,6 +603,20 @@ JS::ContextOptionsRef(JSContext* cx)
 {
     return cx->options();
 }
+
+#ifdef XP_MORPHOS
+JS_PUBLIC_API(void)
+JS::ApplyMorphOSJitOptions(ContextOptions& options)
+{
+    const char* level = getenv("PF_JIT");
+    if (getenv("PF_NOJIT")) {
+        options.setBaseline(false).setIon(false).setNativeRegExp(false);
+    } else if (level && *level) {
+        int tier = atoi(level);
+        options.setBaseline(tier >= 1).setIon(tier >= 2).setNativeRegExp(tier >= 1);
+    }
+}
+#endif
 
 JS_PUBLIC_API(bool)
 JS::InitSelfHostedCode(JSContext* cx)
@@ -3841,6 +3856,7 @@ JS::TransitiveCompileOptions::copyPODTransitiveOptions(const TransitiveCompileOp
     throwOnAsmJSValidationFailureOption = rhs.throwOnAsmJSValidationFailureOption;
     forceAsync = rhs.forceAsync;
     sourceIsLazy = rhs.sourceIsLazy;
+    allowHTMLComments = rhs.allowHTMLComments;
     introductionType = rhs.introductionType;
     introductionLineno = rhs.introductionLineno;
     introductionOffset = rhs.introductionOffset;
@@ -4116,6 +4132,12 @@ JS::CanCompileOffThread(JSContext* cx, const ReadOnlyCompileOptions& options, si
         if (OffThreadParsingMustWaitForGC(cx->runtime()) && length < HUGE_LENGTH)
             return false;
     }
+
+    // Off-thread parsing only pays on a multi-core machine: with one CPU the
+    // helper competes with the main thread, and the XDR bytecode path adds a
+    // throwaway zone, exclusive-access locking and a stop-the-world merge.
+    if (HelperThreadState().cpuCount <= 1)
+        return false;
 
     return cx->runtime()->canUseParallelParsing() && CanUseExtraThreads();
 }
@@ -4565,11 +4587,17 @@ Evaluate(JSContext* cx, ScopeKind scopeKind, HandleObject env,
                                                           scopeKind, options, srcBuf, &sct));
     if (!script)
         return false;
+#if defined(XP_MORPHOS)
+    { static int sEvalN = 0; if (sEvalN < 4) { sEvalN++; MorphOSTrace("sh-eval compiled %u", (unsigned)script->length()); } }
+#endif
 
     MOZ_ASSERT(script->getVersion() == options.version);
 
     bool result = Execute(cx, script, *env,
                           options.noScriptRval ? nullptr : rval.address());
+#if defined(XP_MORPHOS)
+    { static int sExecN = 0; if (sExecN < 4) { sExecN++; MorphOSTrace("sh-eval returned %d", (int)result); } }
+#endif
     if (!sct.complete())
         result = false;
 
@@ -7454,6 +7482,17 @@ JS::DecodeScript(JSContext* cx, TranscodeBuffer& buffer, JS::MutableHandleScript
                  size_t cursorIndex)
 {
     XDRDecoder decoder(cx, buffer, cursorIndex);
+    decoder.codeScript(scriptp);
+    MOZ_ASSERT(bool(scriptp) == (decoder.resultCode() == TranscodeResult_Ok));
+    return decoder.resultCode();
+}
+
+JS_PUBLIC_API(JS::TranscodeResult)
+JS::DecodeScript(JSContext* cx, const ReadOnlyCompileOptions& options,
+                 TranscodeBuffer& buffer, JS::MutableHandleScript scriptp,
+                 size_t cursorIndex)
+{
+    XDRDecoderWithOptions decoder(cx, options, buffer, cursorIndex);
     decoder.codeScript(scriptp);
     MOZ_ASSERT(bool(scriptp) == (decoder.resultCode() == TranscodeResult_Ok));
     return decoder.resultCode();
