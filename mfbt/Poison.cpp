@@ -142,8 +142,18 @@ ProbeRegion(uintptr_t aRegion, uintptr_t aSize)
 static uintptr_t
 GetDesiredRegionSize()
 {
+#if defined(XP_MORPHOS)
+  /* libnix has no sysconf(_SC_PAGESIZE); MorphOS uses 4K pages. */
+  return 4096;
+#else
   return sysconf(_SC_PAGESIZE);
+#endif
 }
+
+#if defined(XP_MORPHOS) && !defined(MAP_FAILED)
+/* libnix has no MAP_FAILED. */
+#define MAP_FAILED ((void *)-1)
+#endif
 
 #define RESERVE_FAILED MAP_FAILED
 

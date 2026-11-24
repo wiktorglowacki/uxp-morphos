@@ -219,6 +219,9 @@ __declspec(noreturn) __inline void MOZ_NoReturn() {}
          MOZ_NoReturn(); \
        } while (0)
 #  endif
+#elif defined(__MORPHOS__)
+/* Low-address writes need not fault; abort() is redirected by mozalloc. */
+#  define MOZ_REALLY_CRASH(line) __builtin_trap()
 #else
 #  ifdef __cplusplus
 #    define MOZ_REALLY_CRASH(line) \
