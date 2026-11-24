@@ -50,6 +50,10 @@ if CONFIG['OS_ARCH'] in ('SunOS', 'NetBSD'):
     ]
     DEFINES['USE_SUN'] = True
 
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    SOURCES += ['cubeb_ahi.c']
+    DEFINES['USE_AHI'] = True
+
 if CONFIG['OS_TARGET'] == 'Darwin':
     SOURCES += [
         'cubeb_audiounit.cpp',

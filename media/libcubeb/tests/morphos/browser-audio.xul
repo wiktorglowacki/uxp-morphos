@@ -1,0 +1,118 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="MorphOS browser audio review" width="800" height="300" onload="run()">
+  <description id="result" value="Testing WebAudio and normal browser exit..."/>
+  <script type="application/javascript"><![CDATA[
+function run() {
+  var Cc = Components.classes, Ci = Components.interfaces, Cu = Components.utils;
+  var Services = Cu.import("resource://gre/modules/Services.jsm", {}).Services;
+  var Task = Cu.import("resource://gre/modules/Task.jsm", {}).Task;
+  var context, oscillator, gain, finished = false, lines = [], phase = "initialization";
+  var autoplayUserValue = Services.prefs.prefHasUserValue("media.autoplay.enabled");
+  var autoplay = Services.prefs.getBoolPref("media.autoplay.enabled");
+  var watchdog;
+
+  function report(text) {
+    var line = "BROWSER-AUDIO-REVIEW " + text;
+    lines.push(line);
+    dump(line + "\n");
+    document.getElementById("result").setAttribute("value", line);
+    var file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    file.initWithPath("XFER:browser-audio-review.txt");
+    var out = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+    out.init(file, 0x02 | 0x08 | 0x20, 0o600, 0);
+    try {
+      var data = lines.join("\n") + "\n";
+      out.write(data, data.length);
+    } finally { out.close(); }
+  }
+  function check(condition, message) { if (!condition) throw new Error(message); }
+  function pause(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); }
+  function finish(result) {
+    if (finished) return;
+    finished = true;
+    clearTimeout(watchdog);
+    document.title = "BROWSER-AUDIO-REVIEW " + result;
+    try { report(result); } catch (error) { dump("BROWSER-AUDIO-REVIEW report failed: " + error + "\n"); }
+    try {
+      if (oscillator) { oscillator.stop(); oscillator.disconnect(); }
+      if (gain) gain.disconnect();
+      if (context && context.state != "closed") context.close().catch(function() {});
+    } catch (error) { dump("BROWSER-AUDIO-REVIEW cleanup: " + error + "\n"); }
+    try {
+      if (autoplayUserValue) Services.prefs.setBoolPref("media.autoplay.enabled", autoplay);
+      else Services.prefs.clearUserPref("media.autoplay.enabled");
+    } catch (error) { dump("BROWSER-AUDIO-REVIEW pref restore: " + error + "\n"); }
+    try { report("REQUEST normal eAttemptQuit"); } catch (error) {}
+    Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit);
+  }
+  var advance = Task.async(function*(name) {
+    var start = context.currentTime, deadline = Date.now() + 10000;
+    phase = name;
+    report(name + " state=" + context.state + " currentTime=" + start.toFixed(4));
+    while (context.currentTime - start < 1.5) {
+      check(!finished, "fixture already timed out");
+      check(context.state == "running", name + " context is " + context.state);
+      check(Date.now() < deadline, name + " audio clock stalled at " + context.currentTime);
+      yield pause(100);
+    }
+    check(!finished, "fixture already timed out");
+    report("PASS " + name + " advanced=" + (context.currentTime - start).toFixed(4) +
+           " state=" + context.state);
+  });
+
+  watchdog = setTimeout(function() {
+    finish("FAIL timeout phase=" + phase + " state=" + (context ? context.state : "none") +
+           " currentTime=" + (context ? context.currentTime : "none"));
+  }, 30000);
+  Task.spawn(function*() {
+    /* This is a private privileged fixture; restore the existing pref at exit. */
+    Services.prefs.setBoolPref("media.autoplay.enabled", true);
+    context = new AudioContext();
+    oscillator = context.createOscillator();
+    gain = context.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.value = 440;
+    gain.gain.value = 0.3;
+    oscillator.connect(gain);
+    gain.connect(context.destination);
+    oscillator.start();
+    phase = "initial resume";
+    report("START sampleRate=" + context.sampleRate + " state=" + context.state);
+    yield context.resume();
+    check(!finished, "fixture already timed out");
+    yield advance("440Hz gain=0.3");
+
+    phase = "suspend";
+    yield context.suspend();
+    check(!finished, "fixture already timed out");
+    check(context.state == "suspended", "suspend resolved in " + context.state);
+    var suspended = context.currentTime;
+    yield pause(250);
+    check(!finished, "fixture already timed out");
+    check(context.state == "suspended" && context.currentTime - suspended < 0.05,
+          "audio clock advanced while suspended");
+    report("PASS suspended currentTime=" + context.currentTime.toFixed(4));
+    oscillator.frequency.value = 880;
+    gain.gain.value = 0.075;
+    phase = "second resume";
+    yield context.resume();
+    check(!finished, "fixture already timed out");
+    yield advance("880Hz gain=0.075");
+
+    phase = "close";
+    oscillator.stop();
+    oscillator.disconnect();
+    oscillator = null;
+    gain.disconnect();
+    yield context.close();
+    check(!finished, "fixture already timed out");
+    check(context.state == "closed", "close resolved in " + context.state);
+    report("PASS closed currentTime=" + context.currentTime.toFixed(4));
+    finish("PASS running advance suspend resume advance close");
+  }).catch(function(error) {
+    finish("FAIL phase=" + phase + " " + error + " " + error.stack);
+  });
+}
+  ]]></script>
+</window>
