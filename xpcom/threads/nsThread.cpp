@@ -38,6 +38,11 @@
 #include "nsThreadSyncDispatch.h"
 #include "LeakRefPtr.h"
 
+#ifdef XP_MORPHOS
+#include "prerror.h"
+#include <stdio.h>
+#endif
+
 #ifdef XP_LINUX
 #include <sys/time.h>
 #include <sys/resource.h>
@@ -573,6 +578,13 @@ nsThread::Init()
   if (!PR_CreateThread(PR_USER_THREAD, ThreadFunc, this,
                        PR_PRIORITY_NORMAL, PR_GLOBAL_THREAD,
                        PR_JOINABLE_THREAD, mStackSize)) {
+#ifdef XP_MORPHOS
+    // Capture the native failure before cleanup can replace NSPR's error.
+    const PRErrorCode error = PR_GetError();
+    const PRInt32 osError = PR_GetOSError();
+    MorphOSTrace("BlueFox: PR_CreateThread failed requestedStack=%u PR=%ld OS=%ld",
+                 unsigned(mStackSize), long(error), long(osError));
+#endif
     NS_RELEASE_THIS();
     return NS_ERROR_OUT_OF_MEMORY;
   }

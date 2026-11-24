@@ -120,12 +120,14 @@ nsTimer::Release(void)
   NS_LOG_RELEASE(this, count, "nsTimer");
 
   if (count == 1) {
-    // Last ref, held by nsTimerImpl. Make sure the cycle is broken.
-    // If there is a nsTimerEvent in a queue for this timer, the nsTimer will
-    // live until that event pops, otherwise the nsTimerImpl will go away and
-    // the nsTimer along with it.
-    mImpl->Cancel();
-    mImpl = nullptr;
+    // Last ref, in nsTimerImpl::mITimer. Make sure the cycle is broken. The
+    // impl drops that ref under its mutex, and not while a callback is in
+    // flight: nsTimerImpl::Fire holds its own ref, and when it lets go we get
+    // here again. This may delete |this| before CancelImpl returns.
+    // Known remaining window: if another thread's Fire took its reference
+    // after our decrement and has already released it, |this| is deleted and
+    // the read of mImpl below is a read of freed memory.
+    mImpl->CancelImpl(true);
   } else if (count == 0) {
     delete this;
   }
@@ -185,10 +187,9 @@ nsTimerImpl::Shutdown()
 
 
 nsresult
-nsTimerImpl::InitCommon(uint32_t aDelay, uint32_t aType)
+nsTimerImpl::InitCommon(uint32_t aDelay, uint32_t aType, Callback&& newCallback)
 {
   mMutex.AssertCurrentThreadOwns();
-  nsresult rv;
 
   if (NS_WARN_IF(!gThread)) {
     return NS_ERROR_NOT_INITIALIZED;
@@ -198,12 +199,8 @@ nsTimerImpl::InitCommon(uint32_t aDelay, uint32_t aType)
     return NS_ERROR_NOT_INITIALIZED;
   }
 
-  rv = gThread->Init();
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return rv;
-  }
-
   gThread->RemoveTimer(this);
+  mCallback.swap(newCallback);
   ++mGeneration;
 
   mType = (uint8_t)aType;
@@ -231,9 +228,7 @@ nsTimerImpl::InitWithFuncCallbackCommon(nsTimerCallbackFunc aFunc,
   cb.mName = aName;
 
   MutexAutoLock lock(mMutex);
-  cb.swap(mCallback);
-
-  return InitCommon(aDelay, aType);
+  return InitCommon(aDelay, aType, mozilla::Move(cb));
 }
 
 NS_IMETHODIMP
@@ -283,9 +278,7 @@ nsTimerImpl::InitWithCallback(nsITimerCallback* aCallback,
   NS_ADDREF(cb.mCallback.i);
 
   MutexAutoLock lock(mMutex);
-  cb.swap(mCallback);
-
-  return InitCommon(aDelay, aType);
+  return InitCommon(aDelay, aType, mozilla::Move(cb));
 }
 
 NS_IMETHODIMP
@@ -301,26 +294,47 @@ nsTimerImpl::Init(nsIObserver* aObserver, uint32_t aDelay, uint32_t aType)
   NS_ADDREF(cb.mCallback.o);
 
   MutexAutoLock lock(mMutex);
-  cb.swap(mCallback);
-
-  return InitCommon(aDelay, aType);
+  return InitCommon(aDelay, aType, mozilla::Move(cb));
 }
 
 NS_IMETHODIMP
 nsTimerImpl::Cancel()
 {
-  Callback cb;
-
-  MutexAutoLock lock(mMutex);
-
-  if (gThread) {
-    gThread->RemoveTimer(this);
-  }
-
-  cb.swap(mCallback);
-  ++mGeneration;
-
+  CancelImpl(false);
   return NS_OK;
+}
+
+void
+nsTimerImpl::CancelImpl(bool aClearITimer)
+{
+  // Both go out of scope after the unlock: releasing a callback or the
+  // nsTimer can run arbitrary code, and the nsTimer's release re-enters
+  // nsTimer::Release (refcount 0), which may drop the last ref to |this|.
+  Callback cbTrash;
+  RefPtr<nsITimer> timerTrash;
+
+  {
+    MutexAutoLock lock(mMutex);
+    if (gThread) {
+      gThread->RemoveTimer(this);
+    }
+
+    cbTrash.swap(mCallback);
+    ++mGeneration;
+
+    // Don't clear this if we're firing; once Fire returns, we'll get this call
+    // again.
+    if (aClearITimer &&
+        (mCallbackDuringFire.mType == Callback::Type::Unknown)) {
+      // Correct callers can reach this assertion too: when the owner's last
+      // Release is delayed past the tail of a Fire on another thread, both
+      // threads get here and the second one finds mITimer null. A trap with
+      // this text is that race, not necessarily a caller's refcount bug.
+      MOZ_RELEASE_ASSERT(mITimer, "mITimer was nulled already! "
+          "This indicates that someone has messed up the refcount on nsTimer!");
+      timerTrash.swap(mITimer);
+    }
+  }
 }
 
 NS_IMETHODIMP

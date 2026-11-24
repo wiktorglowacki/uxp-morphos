@@ -102,7 +102,7 @@ struct DeferredFinalizeFunctionHolder
   void* data;
 };
 
-class IncrementalFinalizeRunnable : public Runnable
+class IncrementalFinalizeRunnable : public CancelableRunnable
 {
   typedef AutoTArray<DeferredFinalizeFunctionHolder, 16> DeferredFinalizeArray;
   typedef CycleCollectedJSContext::DeferredFinalizerTable DeferredFinalizerTable;
@@ -499,7 +499,6 @@ CycleCollectedJSContext::Initialize(JSContext* aParentContext,
 {
   MOZ_ASSERT(!mJSContext);
 
-  mOwningThread->SetScriptObserver(this);
   // The main thread has a base recursion depth of 0, workers of 1.
   mBaseRecursionDepth = RecursionDepth();
 
@@ -508,6 +507,11 @@ CycleCollectedJSContext::Initialize(JSContext* aParentContext,
   if (!mJSContext) {
     return NS_ERROR_OUT_OF_MEMORY;
   }
+
+  // Only a context that exists may be the thread's script observer: a worker
+  // whose JS_NewContext fails (out of memory) returns its thread to the pool,
+  // and the thread would keep calling AfterProcessTask() on this dead object.
+  mOwningThread->SetScriptObserver(this);
 
   NS_GetCurrentThread()->SetCanInvokeJS(true);
 
@@ -1719,9 +1723,18 @@ CycleCollectedJSContext::OnGC(JSGCStatus aStatus)
       break;
     case JSGC_END: {
 
-      // Do any deferred finalization of native objects.
-      FinalizeDeferredThings(JS::WasIncrementalGC(mJSContext) ? FinalizeIncrementally :
-                                                                FinalizeNow);
+      // Do any deferred finalization of native objects. Normally we do this
+      // incrementally for an incremental GC, and immediately for a
+      // non-incremental GC, on the basis that the type of GC reflects how
+      // urgently resources should be destroyed. However under some circumstances
+      // (such as in js::InternalCallOrConstruct) we can end up running a
+      // non-incremental GC when there is a pending exception, and the finalizers
+      // are not set up to handle that. In that case, just run them later, after
+      // we've returned to the event loop.
+      bool finalizeIncrementally = JS::WasIncrementalGC(mJSContext) ||
+                                   JS_IsExceptionPending(mJSContext);
+      FinalizeDeferredThings(finalizeIncrementally ? FinalizeIncrementally :
+                                                     FinalizeNow);
       break;
     }
     default:

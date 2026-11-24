@@ -277,17 +277,9 @@ public:
     return CharAt(aIndex);
   }
 
-  char_type First() const
-  {
-    NS_ASSERTION(mLength > 0, "|First()| called on an empty string");
-    return mData[0];
-  }
+  char_type First() const;
 
-  inline   char_type Last() const
-  {
-    NS_ASSERTION(mLength > 0, "|Last()| called on an empty string");
-    return mData[mLength - 1];
-  }
+  char_type Last() const;
 
   size_type NS_FASTCALL CountChar(char_type) const;
   int32_t NS_FASTCALL FindChar(char_type, index_type aOffset = 0) const;
@@ -605,6 +597,33 @@ public:
     AppendPrintf(fmt, aInteger);
   }
 #endif  
+
+#if defined(XP_MORPHOS)
+  /* libnix implements getpid() as ((ULONG) FindTask(NULL)), so callers pass
+   * unsigned long -- a distinct type from both int32_t and uint32_t here,
+   * which makes those calls ambiguous without an exact overload.  long is
+   * covered as well, since libnix's LONG-based stat() results reach the
+   * same call sites. */
+  void AppendInt(long aInteger)
+  {
+    AppendPrintf("%ld", aInteger);
+  }
+  void AppendInt(long aInteger, int aRadix)
+  {
+    const char* fmt = aRadix == 10 ? "%ld" : aRadix == 8 ? "%lo" : "%lx";
+    AppendPrintf(fmt, aInteger);
+  }
+  void AppendInt(unsigned long aInteger)
+  {
+    AppendPrintf("%lu", aInteger);
+  }
+  void AppendInt(unsigned long aInteger, int aRadix)
+  {
+    const char* fmt = aRadix == 10 ? "%lu" : aRadix == 8 ? "%lo" : "%lx";
+    AppendPrintf(fmt, aInteger);
+  }
+#endif
+
   void AppendInt(uint32_t aInteger)
   {
     AppendPrintf("%u", aInteger);

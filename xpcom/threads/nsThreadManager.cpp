@@ -19,6 +19,30 @@
 
 using namespace mozilla;
 
+#if defined(XP_MORPHOS)
+#include <proto/exec.h>
+
+// The main-thread token is an Exec Task pointer: one libnix pthread is one
+// task, so this is one FindTask(NULL) call (an ExecBase->ThisTask load behind
+// its LVO) instead of a TLS lookup (__emutls_get_address on the e5500 lane,
+// pthread_getspecific on G4) behind every one of the ~3,200 callers.  sMainTask is written by
+// NS_SetMainThread() before any other thread exists, the same ordering the
+// TLS version relied on; MorphOS has no SMP, so no barrier is needed.
+static struct Task* sMainTask;
+
+bool
+NS_IsMainThread()
+{
+  return FindTask(NULL) == sMainTask;
+}
+
+void
+NS_SetMainThread()
+{
+  sMainTask = FindTask(NULL);
+  MOZ_ASSERT(NS_IsMainThread());
+}
+#else
 static MOZ_THREAD_LOCAL(bool) sTLSIsMainThread;
 
 bool
@@ -36,6 +60,7 @@ NS_SetMainThread()
   sTLSIsMainThread.set(true);
   MOZ_ASSERT(NS_IsMainThread());
 }
+#endif
 
 typedef nsTArray<NotNull<RefPtr<nsThread>>> nsThreadArray;
 

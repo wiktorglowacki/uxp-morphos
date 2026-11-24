@@ -134,7 +134,9 @@ if CONFIG['OS_ARCH'] in ('Linux', 'FreeBSD', 'NetBSD', 'OpenBSD'):
             ]
 
 if CONFIG['OS_TEST'] == 'powerpc':
-    if CONFIG['OS_ARCH'] in ('Linux', 'FreeBSD', 'NetBSD'):
+    if CONFIG['OS_ARCH'] in ('Linux', 'FreeBSD', 'NetBSD', 'MorphOS'):
+        # MorphOS uses the same SysV PPC32 calling convention as Linux/PPC;
+        # the assembly is register-level only, so the sources are shared.
         SOURCES += [
             'xptcinvoke_asm_ppc_linux.S',
             'xptcinvoke_ppc_linux.cpp',

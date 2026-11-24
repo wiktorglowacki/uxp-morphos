@@ -172,6 +172,9 @@ extern nsresult nsStringInputStreamConstructor(nsISupports*, REFNSIID, void**);
 #include "gfxPlatform.h"
 
 #include "unicode/putil.h"
+#if defined(XP_MORPHOS)
+#include "unicode/udata.h"
+#endif
 
 using namespace mozilla;
 using base::AtExitManager;
@@ -681,20 +684,91 @@ NS_InitXPCOM2(nsIServiceManager** aResult,
                         memmove);
 #endif
 
-#if defined(MOZ_ICU_DATA_ARCHIVE)
+#if defined(MOZ_ICU_DATA_ARCHIVE) || defined(XP_MORPHOS)
+  /* MorphOS builds ICU statically and ships icudt<ver>.dat next to the
+   * executable, but configure only substitutes MOZ_ICU_DATA_ARCHIVE (it is
+   * never a C define), so this block would be compiled out and u_init()
+   * would search ICU's compile-time default directory -- which does not
+   * exist here.  JS_InitWithFailureDiagnostic() then aborts the app with
+   * "u_init() failed" inside NS_InitXPCOM2.
+   *
+   * NS_GRE_DIR is not populated this early in a static build; XRE_mainInit
+   * has already stored the executable's directory in gAppData->xreDirectory,
+   * which is where the data file lives.  Fall back to NS_GRE_DIR if the app
+   * data is missing. */
+  nsAutoCString nativeGREPath;
+#if defined(XP_MORPHOS)
+  {
+    extern const nsXREAppData* gAppData; /* toolkit/xre/nsAppRunner.cpp */
+    if (gAppData && gAppData->xreDirectory) {
+      gAppData->xreDirectory->GetNativePath(nativeGREPath);
+    }
+    if (nativeGREPath.IsEmpty()) {
+      nsCOMPtr<nsIFile> greDir;
+      nsDirectoryService::gService->Get(NS_GRE_DIR,
+                                        NS_GET_IID(nsIFile),
+                                        getter_AddRefs(greDir));
+      if (greDir) {
+        greDir->GetNativePath(nativeGREPath);
+      }
+    }
+    MorphOSTrace("icu-datadir=[%s]", nativeGREPath.get());
+  }
+#else
   nsCOMPtr<nsIFile> greDir;
   nsDirectoryService::gService->Get(NS_GRE_DIR,
                                     NS_GET_IID(nsIFile),
                                     getter_AddRefs(greDir));
   MOZ_ASSERT(greDir);
-  nsAutoCString nativeGREPath;
   greDir->GetNativePath(nativeGREPath);
+#endif
+#if defined(XP_MORPHOS)
+  {
+    /* ICU 78's common-data *file* lookup does not consult the data directory
+     * for the U_ICUDATA_NAME package: openCommonData() is entered with an
+     * empty path, findBasename() returns "", and u_init() fails with
+     * U_FILE_ACCESS_ERROR (guest: err=4).  Read the data file ourselves and
+     * hand ICU the buffer with udata_setCommonData(); the allocation lives
+     * for the process lifetime, as ICU requires. */
+    char dataPath[1024];
+    snprintf(dataPath, sizeof(dataPath), "%s/%s.dat",
+             nativeGREPath.get(), U_ICUDATA_NAME);
+    FILE* icuFile = fopen(dataPath, "rb");
+    if (!icuFile) {
+      MorphOSTrace("icu data missing: %s", dataPath);
+    } else {
+      long size = 0;
+      if (fseek(icuFile, 0, SEEK_END) == 0) {
+        size = ftell(icuFile);
+      }
+      if (size > 0 && fseek(icuFile, 0, SEEK_SET) == 0) {
+        void* icuData = malloc((size_t)size);
+        if (icuData && fread(icuData, 1, (size_t)size, icuFile) == (size_t)size) {
+          UErrorCode icuErr = U_ZERO_ERROR;
+          udata_setCommonData(icuData, &icuErr);
+          MorphOSTrace("icu data %s size=%ld err=%d", dataPath, size,
+                       (int)icuErr);
+        } else {
+          MorphOSTrace("icu data read failed: %s size=%ld", dataPath, size);
+        }
+      } else {
+        MorphOSTrace("icu data seek failed: %s", dataPath);
+      }
+      fclose(icuFile);
+    }
+  }
+#else
   u_setDataDirectory(nativeGREPath.get());
+#endif
 #endif
 
   // Initialize the JS engine.
   const char* jsInitFailureReason = JS_InitWithFailureDiagnostic();
   if (jsInitFailureReason) {
+#ifdef XP_MORPHOS
+    fprintf(stderr, "JS initialization failed: %s\n", jsInitFailureReason);
+    fflush(stderr);
+#endif
     NS_RUNTIMEABORT(jsInitFailureReason);
   }
   sInitializedJS = true;
@@ -730,14 +804,20 @@ NS_InitXPCOM2(nsIServiceManager** aResult,
   // beyond this point.
   nsCOMPtr<nsISupports> componentLoader =
     do_GetService("@mozilla.org/moz/jsloader;1");
+  MorphOSTrace("xpcom-jsloader=%p", (void*)componentLoader.get());
 
+  MorphOSTrace("xpcom-startupcache");
   mozilla::scache::StartupCache::GetSingleton();
+  MorphOSTrace("xpcom-startupcache done");
   mozilla::AvailableMemoryTracker::Activate();
+  MorphOSTrace("xpcom-availmem done");
 
   // Notify observers of xpcom autoregistration start
+  MorphOSTrace("xpcom-startup-category");
   NS_CreateServicesFromCategory(NS_XPCOM_STARTUP_CATEGORY,
                                 nullptr,
                                 NS_XPCOM_STARTUP_OBSERVER_ID);
+  MorphOSTrace("xpcom-startup-category done");
 #ifdef XP_WIN
   CreateAnonTempFileRemover();
 #endif
@@ -756,8 +836,10 @@ NS_InitXPCOM2(nsIServiceManager** aResult,
   RegisterStrongMemoryReporter(new VPXReporter());
 #endif
 
+  MorphOSTrace("xpcom-hangmonitor");
   mozilla::HangMonitor::Startup();
   mozilla::BackgroundHangMonitor::Startup();
+  MorphOSTrace("xpcom-hangmonitor done");
 
   const MessageLoop* const loop = MessageLoop::current();
   sMainHangMonitor = new mozilla::BackgroundHangMonitor(
@@ -765,6 +847,10 @@ NS_InitXPCOM2(nsIServiceManager** aResult,
     loop->transient_hang_timeout(),
     loop->permanent_hang_timeout());
 
+  MorphOSTrace("xpcom-jsloader-release");
+  componentLoader = nullptr;
+  MorphOSTrace("xpcom-jsloader-released");
+  MorphOSTrace("xpcom-init-done");
   return NS_OK;
 }
 

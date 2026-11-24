@@ -18,6 +18,10 @@
 #include "prerr.h"
 #include "prenv.h"
 
+#ifdef __MORPHOS__
+#include "mozilla/mozalloc_oom.h"
+#endif
+
 #ifdef _WIN32
 /* for getenv() */
 #include <stdlib.h>
@@ -572,5 +576,13 @@ NS_ErrorAccordingToNSPR()
 void
 NS_ABORT_OOM(size_t aSize)
 {
+#ifdef __MORPHOS__
+  // Infallible string / size-too-big OOMs have no retry loop, so route them
+  // through the abort-only requester (never returns) rather than the retryable
+  // mozalloc_handle_oom, which could return into a caller using an
+  // unallocated buffer.
+  mozalloc_handle_oom_abort(aSize);
+#else
   MOZ_CRASH("OOM");
+#endif
 }

@@ -12,6 +12,8 @@
 #include <windows.h>
 #elif defined(XP_MACOSX)
 #include <CoreFoundation/CoreFoundation.h>
+#elif defined(XP_MORPHOS)
+#include <proto/dos.h>
 #elif defined(XP_UNIX)
 #include <sys/stat.h>
 #include <string.h>
@@ -82,6 +84,27 @@ private:
 
     CFRelease(executableURL);
     return rv;
+  }
+
+#elif defined(XP_MORPHOS)
+  static nsresult Get(const char* aArgv0, char aResult[MAXPATHLEN])
+  {
+    aResult[0] = '\0';
+    if (!aArgv0 || !*aArgv0) {
+      return NS_ERROR_FAILURE;
+    }
+
+    // GetProgramDir returns a borrowed lock for this executable, independent
+    // of the Shell's current directory and its non-POSIX search path.
+    BPTR directory = GetProgramDir();
+    const char* leaf = FilePart(aArgv0);
+    if (!directory || !leaf || !*leaf ||
+        !NameFromLock(directory, aResult, MAXPATHLEN) ||
+        !AddPart(aResult, leaf, MAXPATHLEN)) {
+      aResult[0] = '\0';
+      return NS_ERROR_FAILURE;
+    }
+    return NS_OK;
   }
 
 #elif defined(XP_UNIX)

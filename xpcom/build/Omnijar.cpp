@@ -55,8 +55,14 @@ Omnijar::InitOne(nsIFile* aPath, Type aType)
       return;
     }
   }
+  {
+    nsAutoCString omniPath;
+    file->GetNativePath(omniPath);
+    MorphOSTrace("omnijar-init type=%d file=[%s]", (int)aType, omniPath.get());
+  }
   bool isFile;
   if (NS_FAILED(file->IsFile(&isFile)) || !isFile) {
+    MorphOSTrace("omnijar-notfile type=%d", (int)aType);
     // If we're not using an omni.jar for GRE, and we don't have an
     // omni.jar for APP, check if both directories are the same.
     if ((aType == APP) && (!sPath[GRE])) {
@@ -83,7 +89,9 @@ Omnijar::InitOne(nsIFile* aPath, Type aType)
   }
 
   RefPtr<nsZipArchive> zipReader = new nsZipArchive();
-  if (NS_FAILED(zipReader->OpenArchive(file))) {
+  nsresult openRv = zipReader->OpenArchive(file);
+  MorphOSTrace("omnijar-open type=%d rv=%d", (int)aType, (int)openRv);
+  if (NS_FAILED(openRv)) {
     return;
   }
 
@@ -102,6 +110,7 @@ Omnijar::InitOne(nsIFile* aPath, Type aType)
   sReader[aType] = zipReader;
   sOuterReader[aType] = outerReader;
   sPath[aType] = file;
+  MorphOSTrace("omnijar-ok type=%d", (int)aType);
 }
 
 void

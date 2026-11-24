@@ -6,6 +6,7 @@
 #include "mozilla/CheckedInt.h"
 #include "mozilla/double-conversion.h"
 #include "mozilla/MemoryReporting.h"
+#include "mozilla/MorphOSChar16.h"
 #include "plmemsearch.h"
 
 using double_conversion::DoubleToStringConverter;
@@ -40,6 +41,20 @@ AsFixedString(const nsTSubstring_CharT* aStr)
   return static_cast<const nsTFixedString_CharT*>(aStr);
 }
 
+
+nsTSubstring_CharT::char_type
+nsTSubstring_CharT::First() const
+{
+  MOZ_RELEASE_ASSERT(mLength > 0, "|First()| called on an empty string");
+  return mData[0];
+}
+
+nsTSubstring_CharT::char_type
+nsTSubstring_CharT::Last() const
+{
+  MOZ_RELEASE_ASSERT(mLength > 0, "|Last()| called on an empty string");
+  return mData[mLength - 1];
+}
 
 /**
  * this function is called to prepare mData for writing.  the given capacity
@@ -757,7 +772,9 @@ bool
 nsTSubstring_CharT::Equals(const self_type& aStr) const
 {
   return mLength == aStr.mLength &&
-         char_traits::compare(mData, aStr.mData, mLength) == 0;
+         (mLength == 0 ||
+          mData == aStr.mData ||
+          mozilla::PodEqualUnits(mData, aStr.mData, mLength));
 }
 
 bool
@@ -780,7 +797,8 @@ nsTSubstring_CharT::Equals(const char_type* aData) const
   // XXX avoid length calculation?
   size_type length = char_traits::length(aData);
   return mLength == length &&
-         char_traits::compare(mData, aData, mLength) == 0;
+         (mLength == 0 ||
+          mozilla::PodEqualUnits(mData, aData, mLength));
 }
 
 bool

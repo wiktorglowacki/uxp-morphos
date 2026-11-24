@@ -155,7 +155,7 @@ nsCRT::memmem(const char* aHaystack, uint32_t aHaystackLen,
   // No memmem means we need to roll our own.  This isn't really optimized
   // for performance ... if that becomes an issue we can take some inspiration
   // from the js string compare code in jsstr.cpp
-  for (uint32_t i = 0; i < aHaystackLen - aNeedleLen; i++) {
+  for (uint32_t i = 0; i <= aHaystackLen - aNeedleLen; i++) {
     if (!memcmp(aHaystack + i, aNeedle, aNeedleLen)) {
       return aHaystack + i;
     }

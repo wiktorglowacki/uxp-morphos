@@ -367,7 +367,10 @@ nsTArray_base<Alloc, Copy>::InsertSlotsAt(index_type aIndex, size_type aCount,
                                           size_type aElemSize,
                                           size_t aElemAlign)
 {
-  MOZ_ASSERT(aIndex <= Length(), "Bogus insertion index");
+  if (MOZ_UNLIKELY(aIndex > Length())) {
+    InvalidArrayIndex_CRASH(aIndex, Length());
+  }
+
   if (!ActualAlloc::Successful(this->ExtendCapacity<ActualAlloc>(Length(), aCount, aElemSize))) {
     return ActualAlloc::FailureResult();
   }

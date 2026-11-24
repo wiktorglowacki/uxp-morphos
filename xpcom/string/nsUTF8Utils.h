@@ -657,8 +657,10 @@ public:
     }
 #endif
 #ifdef HAVE_ALTIVEC
-    write_vmx(aSource, aSourceLength);
-    return;
+    if (mozilla::supports_vmx()) {
+      write_vmx(aSource, aSourceLength);
+      return;
+    }
 #endif
     const char* done_writing = aSource + aSourceLength;
     while (aSource < done_writing) {
@@ -710,8 +712,10 @@ public:
     }
 #endif
 #ifdef HAVE_ALTIVEC
-    write_vmx(aSource, aSourceLength);
-    return;
+    if (mozilla::supports_vmx()) {
+      write_vmx(aSource, aSourceLength);
+      return;
+    }
 #endif
     const char16_t* done_writing = aSource + aSourceLength;
     while (aSource < done_writing) {

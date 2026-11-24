@@ -48,6 +48,11 @@ public:
   static nsresult Startup();
   static void Shutdown();
 
+  // Cancels the timer. With aClearITimer (only from nsTimer::Release, when the
+  // last outside reference went away) also drops mITimer under mMutex, unless
+  // a callback is in flight; Fire's own reference then gets us here again.
+  void CancelImpl(bool aClearITimer);
+
   void Fire(int32_t aGeneration);
 
 #ifdef MOZ_TASK_TRACER
@@ -59,8 +64,6 @@ public:
   {
     return mGeneration;
   }
-
-  nsresult InitCommon(uint32_t aDelay, uint32_t aType);
 
   struct Callback {
     Callback() :
@@ -121,6 +124,8 @@ public:
     void*                 mClosure;
   };
 
+  nsresult InitCommon(uint32_t aDelay, uint32_t aType, Callback&& newCallback);
+
   Callback& GetCallback()
   {
     mMutex.AssertCurrentThreadOwns();
@@ -179,7 +184,8 @@ public:
   static double         sDeltaSum;
   static double         sDeltaSumSquared;
   static double         sDeltaNum;
-  const RefPtr<nsITimer>      mITimer;
+  // Cleared only by CancelImpl(true), with mMutex held.
+  RefPtr<nsITimer>      mITimer;
   mozilla::Mutex mMutex;
   Callback              mCallback;
   Callback              mCallbackDuringFire;
@@ -201,9 +207,15 @@ public:
   virtual size_t SizeOfIncludingThis(mozilla::MallocSizeOf aMallocSizeOf) const override;
 
 private:
-  // nsTimerImpl holds a strong ref to us. When our refcount goes to 1, we will
-  // null this to break the cycle.
-  RefPtr<nsTimerImpl> mImpl;
+  // nsTimerImpl holds a strong ref to us. When our refcount goes to 1, we
+  // tell it to drop that ref (nsTimerImpl::CancelImpl(true)) to break the
+  // cycle. mImpl itself is never cleared before the destructor, so two
+  // threads that are in Release at once no longer write it. One window is
+  // left (bug 1383019 does not close it): Release decrements first and reads
+  // mImpl afterwards, so an owner whose last Release is delayed until another
+  // thread's Fire has finished and released its own reference reads mImpl
+  // from an nsTimer that thread already deleted.
+  const RefPtr<nsTimerImpl> mImpl;
 };
 
 #endif /* nsTimerImpl_h___ */

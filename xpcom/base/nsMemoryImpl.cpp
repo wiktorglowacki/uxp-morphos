@@ -61,6 +61,10 @@ nsMemoryImpl::FlushMemory(const char16_t* aReason, bool aImmediate)
   }
 
   PRIntervalTime now = PR_IntervalNow();
+  PRIntervalTime interval = now - sLastFlushTime;
+  // Publish this before RunFlushers (or a dispatched event) can release
+  // sIsFlushing and allow another request to update the timestamp.
+  sLastFlushTime = now;
 
   // Run the flushers immediately if we can; otherwise, proxy to the
   // UI thread an run 'em asynchronously.
@@ -68,13 +72,17 @@ nsMemoryImpl::FlushMemory(const char16_t* aReason, bool aImmediate)
     rv = RunFlushers(aReason);
   } else {
     // Don't broadcast more than once every 1000ms to avoid being noisy
-    if (PR_IntervalToMicroseconds(now - sLastFlushTime) > 1000) {
+    if (PR_IntervalToMicroseconds(interval) > 1000) {
       sFlushEvent.mReason = aReason;
       rv = NS_DispatchToMainThread(&sFlushEvent);
+      if (NS_FAILED(rv)) {
+        sIsFlushing = false;
+      }
+    } else {
+      sIsFlushing = false;
     }
   }
 
-  sLastFlushTime = now;
   return rv;
 }
 
