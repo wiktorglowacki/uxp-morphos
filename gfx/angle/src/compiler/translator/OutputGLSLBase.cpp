@@ -711,12 +711,121 @@ bool TOutputGLSLBase::visitUnary(Visit visit, TIntermUnary *node)
     return true;
 }
 
+#ifdef XP_MORPHOS
+static void writeBoolAsFloat(TIntermTraverser *traverser, TInfoSinkBase &out, TIntermNode *cond)
+{
+    if (TIntermBinary *bin = cond->getAsBinaryNode())
+    {
+        TIntermTyped *left = bin->getLeft();
+        TIntermTyped *right = bin->getRight();
+        bool floatScalars = (left->getBasicType() == EbtFloat &&
+                             right->getBasicType() == EbtFloat &&
+                             left->isScalar() &&
+                             right->isScalar());
+        switch (bin->getOp())
+        {
+          case EOpGreaterThan:
+            if (floatScalars)
+            {
+                out << "(1.0 - step((";
+                left->traverse(traverser);
+                out << "), (";
+                right->traverse(traverser);
+                out << ")))";
+                return;
+            }
+            break;
+          case EOpLessThan:
+            if (floatScalars)
+            {
+                out << "(1.0 - step((";
+                right->traverse(traverser);
+                out << "), (";
+                left->traverse(traverser);
+                out << ")))";
+                return;
+            }
+            break;
+          case EOpGreaterThanEqual:
+            if (floatScalars)
+            {
+                out << "step((";
+                right->traverse(traverser);
+                out << "), (";
+                left->traverse(traverser);
+                out << "))";
+                return;
+            }
+            break;
+          case EOpLessThanEqual:
+            if (floatScalars)
+            {
+                out << "step((";
+                left->traverse(traverser);
+                out << "), (";
+                right->traverse(traverser);
+                out << "))";
+                return;
+            }
+            break;
+          case EOpLogicalOr:
+            out << "max(";
+            writeBoolAsFloat(traverser, out, left);
+            out << ", ";
+            writeBoolAsFloat(traverser, out, right);
+            out << ")";
+            return;
+          case EOpLogicalAnd:
+            out << "(";
+            writeBoolAsFloat(traverser, out, left);
+            out << " * ";
+            writeBoolAsFloat(traverser, out, right);
+            out << ")";
+            return;
+          default:
+            break;
+        }
+    }
+    else if (TIntermUnary *un = cond->getAsUnaryNode())
+    {
+        if (un->getOp() == EOpLogicalNot)
+        {
+            out << "(1.0 - ";
+            writeBoolAsFloat(traverser, out, un->getOperand());
+            out << ")";
+            return;
+        }
+    }
+    out << "float(";
+    cond->traverse(traverser);
+    out << ")";
+}
+#endif
+
 bool TOutputGLSLBase::visitSelection(Visit visit, TIntermSelection *node)
 {
     TInfoSinkBase &out = objSink();
 
     if (node->usesTernaryOperator())
     {
+#ifdef XP_MORPHOS
+        if (node->getBasicType() == EbtFloat && !node->isMatrix() && !node->isArray())
+        {
+            // MorphOS TinyGL/r300.library's vertex compiler lacks Mesa opcode 75
+            // (OPCODE_SGT) and rejects ternary expressions / '>' comparisons.
+            // Lower float/vecN ternaries to mix(falseExpr, trueExpr, condFloat),
+            // expressing scalar float comparisons via step() (which lowers to
+            // supported SGE) and boolean ops via max/mul/sub.
+            out << "mix((";
+            node->getFalseBlock()->traverse(this);
+            out << "), (";
+            node->getTrueBlock()->traverse(this);
+            out << "), ";
+            writeBoolAsFloat(this, out, node->getCondition());
+            out << ")";
+            return false;
+        }
+#endif
         // Notice two brackets at the beginning and end. The outer ones
         // encapsulate the whole ternary expression. This preserves the
         // order of precedence when ternary expressions are used in a

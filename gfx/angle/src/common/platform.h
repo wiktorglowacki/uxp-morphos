@@ -27,6 +27,7 @@
       defined(__sun) || \
       defined(__GLIBC__) || \
       defined(__GNU__) || \
+      defined(__MORPHOS__) || \
       defined(__QNX__)
 #   define ANGLE_PLATFORM_POSIX 1
 #else

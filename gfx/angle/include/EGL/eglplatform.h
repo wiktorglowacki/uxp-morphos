@@ -127,6 +127,14 @@ typedef void *EGLNativeDisplayType;
 typedef void *EGLNativePixmapType;
 typedef CALayer *EGLNativeWindowType;
 
+#elif defined(__MORPHOS__)
+
+/* No native display system yet; the MorphOS widget layer will provide
+ * its handle types when it lands. */
+typedef void *EGLNativeDisplayType;
+typedef void *EGLNativePixmapType;
+typedef void *EGLNativeWindowType;
+
 #else
 #error "Platform not recognized"
 #endif
