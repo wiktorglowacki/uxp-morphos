@@ -277,6 +277,12 @@ FRAME_STATE_BIT(Generic, 59, NS_FRAME_IS_IN_SINGLE_CHAR_MI)
 
 // NOTE: Bits 20-31 and 60-63 of the frame state are reserved for specific
 // frame classes.
+//
+// NOTE: Bit 55 is taken by the Text group
+// (TEXT_REFLOW_REQUESTED_FOR_CHAR_DATA_CHANGE, bug 1393098). Upstream uses
+// Generic 55-57 (NS_FRAME_OWNS_ANON_BOXES, NS_FRAME_HAS_CSS_COUNTER_STYLE,
+// NS_FRAME_SIMPLE_DISPLAYLIST); a port that adds a Generic bit uses 56/57
+// first and moves the Text bit before taking 55.
 
 
 // == Frame state bits that apply to box frames ===============================
@@ -442,6 +448,13 @@ FRAME_STATE_BIT(Text, 31, TEXT_HAS_NONCOLLAPSED_CHARACTERS)
 // NOTE: TEXT_IS_IN_TOKEN_MATHML has a global state bit value that is shared
 //       with NS_FRAME_IS_PUSHED_FLOAT.
 FRAME_STATE_BIT(Text, 32, TEXT_IS_IN_TOKEN_MATHML)
+
+// Set by nsTextFrame::CharacterDataChanged when it has asked for a reflow of
+// this frame (NS_FRAME_IS_DIRTY is then also set); cleared when the frame is
+// reflowed. Repeated character data changes before that reflow skip the
+// request. (Upstream keeps this as a bool on nsIFrame; this tree has no free
+// bitfield there, and bit 55 is unused by the generic group.)
+FRAME_STATE_BIT(Text, 55, TEXT_REFLOW_REQUESTED_FOR_CHAR_DATA_CHANGE)
 
 // Set when this text frame is mentioned in the userdata for the
 // uninflated textrun property

@@ -339,11 +339,22 @@ nsHTMLCanvasFrame::BuildLayer(nsDisplayListBuilder* aBuilder,
 
   gfxRect destGFXRect = presContext->AppUnitsToGfxUnits(dest);
 
-  // Transform the canvas into the right place
+  // Transform the canvas into the right place. A canvas layer draws its
+  // content at its own size (mBounds), which is smaller than the canvas when
+  // WebGL had to make a smaller drawing buffer (BlueFox: TinyGL's limit, QEMU
+  // laptop-p8 showed 475x301 in the corner of a 950x603 canvas): scale that
+  // over the whole dest rect.
+  nsIntSize contentSize = canvasSizeInPx;
+  if (layer->GetType() == layers::Layer::TYPE_CANVAS) {
+    const nsIntRect& bounds = static_cast<CanvasLayer*>(layer.get())->GetBounds();
+    if (bounds.width > 0 && bounds.height > 0) {
+      contentSize = bounds.Size();
+    }
+  }
   gfxPoint p = destGFXRect.TopLeft() + aContainerParameters.mOffset;
   Matrix transform = Matrix::Translation(p.x, p.y);
-  transform.PreScale(destGFXRect.Width() / canvasSizeInPx.width,
-                     destGFXRect.Height() / canvasSizeInPx.height);
+  transform.PreScale(destGFXRect.Width() / contentSize.width,
+                     destGFXRect.Height() / contentSize.height);
   layer->SetBaseTransform(gfx::Matrix4x4::From2D(transform));
   if (layer->GetType() == layers::Layer::TYPE_CANVAS) {
     RefPtr<CanvasLayer> canvasLayer = static_cast<CanvasLayer*>(layer.get());

@@ -3789,6 +3789,8 @@ MeasuringReflow(nsIFrame*           aChild,
     aChild->DeleteProperty(nsIFrame::BClampMarginBoxMinSizeProperty());
   }
   ReflowInput childRI(pc, *rs, aChild, aAvailableSize, &aCBSize, riFlags);
+  // Measuring and final reflows can use different auto block-size rules.
+  childRI.SetBResize(true);
   ReflowOutput childSize(childRI);
   nsReflowStatus childStatus;
   const nsIFrame::ReflowChildFlags flags =
@@ -5334,6 +5336,8 @@ nsGridContainerFrame::ReflowInFlowChild(nsIFrame*              aChild,
   ReflowInput childRI(pc, *aState.mReflowInput, aChild, childCBSize,
                       &percentBasis, flags);
   childRI.mFlags.mIsTopOfPage = aFragmentainer ? aFragmentainer->mIsTopOfPage : false;
+  // A preceding measuring reflow may have used auto block-size rules.
+  childRI.SetBResize(true);
 
   // A table-wrapper needs to propagate the CB size we give it to its
   // inner table frame later.  @see nsTableWrapperFrame::InitChildReflowInput.

@@ -134,7 +134,10 @@ protected:
     }
   };
 
-  explicit nsInlineFrame(nsStyleContext* aContext) : nsContainerFrame(aContext) {}
+  explicit nsInlineFrame(nsStyleContext* aContext)
+    : nsContainerFrame(aContext)
+    , mBaseline(NS_INTRINSIC_WIDTH_UNKNOWN)
+  {}
 
   virtual LogicalSides GetLogicalSkipSides(const ReflowInput* aReflowInput = nullptr) const override;
 

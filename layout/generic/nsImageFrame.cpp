@@ -807,11 +807,18 @@ bool nsImageFrame::ShouldShowBrokenImageIcon() const
     nsCOMPtr<imgIRequest> currentRequest;
     imageLoader->GetRequest(nsIImageLoadingContent::CURRENT_REQUEST,
                             getter_AddRefs(currentRequest));
-    uint32_t imageStatus;
-    imageBroken =
-      currentRequest &&
-      NS_SUCCEEDED(currentRequest->GetImageStatus(&imageStatus)) &&
-      (imageStatus & imgIRequest::STATUS_ERROR);
+    if (currentRequest) {
+      uint32_t imageStatus;
+      imageBroken =
+        NS_SUCCEEDED(currentRequest->GetImageStatus(&imageStatus)) &&
+        (imageStatus & imgIRequest::STATUS_ERROR);
+    } else {
+      // check if images are user-disabled (or blocked for other
+      // reasons)
+      int16_t imageBlockingStatus;
+      imageLoader->GetImageBlockingStatus(&imageBlockingStatus);
+      imageBroken = imageBlockingStatus != nsIContentPolicy::ACCEPT;
+    }
   }
   return imageBroken;
 }
@@ -2224,7 +2231,7 @@ nsImageFrame::LoadIcon(const nsAString& aSpec,
                                        relevant for cookies, so does not
                                        apply to icons. */
                        nullptr,      /* referrer (not relevant for icons) */
-                       mozilla::net::RP_Default,
+                       mozilla::net::RP_Unset,
                        nullptr,      /* principal (not relevant for icons) */
                        loadGroup,
                        gIconLoad,

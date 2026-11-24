@@ -1335,7 +1335,8 @@ nsMathMLContainerFrame::SetIncrementScriptLevel(int32_t aChildIndex, bool aIncre
   if (!child)
     return;
   nsIContent* content = child->GetContent();
-  if (!content->IsMathMLElement())
+  if (!content->IsMathMLElement() ||
+      content->GetPrimaryFrame() != child)
     return;
   mozilla::dom::MathMLElement* element = static_cast<mozilla::dom::MathMLElement*>(content);
 

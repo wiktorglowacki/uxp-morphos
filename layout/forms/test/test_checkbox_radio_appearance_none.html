@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bug 605985: custom checkbox and radio frames follow display</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<style>
+.custom { appearance: none; -moz-appearance: none; border: 0; padding: 0;
+          margin: 0; width: auto; height: auto; background: transparent; }
+.row { width: 120px; }
+.fill { display: block; }
+.generated::before { content: ''; display: block; width: 37px; height: 23px; }
+</style>
+<div id="fixtures"></div>
+<script>
+for (var type of ["checkbox", "radio"]) {
+  var row = document.createElement("div");
+  row.className = "row";
+  var control = document.createElement("input");
+  control.type = type;
+  control.className = "custom fill";
+  row.appendChild(control);
+  document.getElementById("fixtures").appendChild(row);
+  is(control.getBoundingClientRect().width, 120, type + " block fills parent");
+  is(control.getBoundingClientRect().height, 0, type + " no replaced intrinsic height");
+  control.className = "custom generated";
+  is(control.getBoundingClientRect().width, 37, type + " generated content width");
+  is(control.getBoundingClientRect().height, 23, type + " generated content height");
+  control.style.width = "41px";
+  control.style.height = "29px";
+  is(control.getBoundingClientRect().width, 41, type + " explicit custom width");
+  is(control.getBoundingClientRect().height, 29, type + " explicit custom height");
+  var ordinary = document.createElement("input");
+  ordinary.type = type;
+  row.appendChild(ordinary);
+  ok(ordinary.getBoundingClientRect().width > 0, type + " default fallback remains visible");
+  ok(ordinary.getBoundingClientRect().height > 0, type + " default fallback remains sized");
+}
+</script>

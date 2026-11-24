@@ -1214,8 +1214,10 @@ public:
                               nscoord aRadii[8]) const;
   bool GetBorderRadii(nscoord aRadii[8]) const;
 
+  bool GetMarginBoxBorderRadii(nscoord aRadii[8]) const;
   bool GetPaddingBoxBorderRadii(nscoord aRadii[8]) const;
   bool GetContentBoxBorderRadii(nscoord aRadii[8]) const;
+  bool GetShapeBoxBorderRadii(nscoord aRadii[8]) const;
 
   /**
    * XXX: this method will likely be replaced by GetVerticalAlignBaseline
@@ -1548,6 +1550,12 @@ public:
    * the frame has transform animations.
    */
   bool IsTransformed() const;
+
+  /**
+   * Same as IsTransformed, except that it doesn't take SVG transforms
+   * into account.
+   */
+  bool IsCSSTransformed() const;
 
   /**
    * Returns true if the frame is translucent or the frame has opacity
@@ -2377,6 +2385,13 @@ public:
    * for all other frame types.
    */
   virtual bool HasAnyNoncollapsedCharacters()
+  { return false; }
+
+  /**
+   * Returns true if events of the given type targeted at this frame
+   * should only be dispatched to the system group.
+   */
+  virtual bool OnlySystemGroupDispatch(mozilla::EventMessage aMessage) const
   { return false; }
 
   /**

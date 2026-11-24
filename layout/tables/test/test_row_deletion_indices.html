@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Table row indices after deletion and reinsertion</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<style>
+table { border-collapse: collapse; table-layout: fixed; width: 240px; }
+td { border: 1px solid black; padding: 0; height: 8px; }
+</style>
+<div id="fixture"></div>
+<script>
+var fixture = document.getElementById("fixture");
+function check(table, label) {
+  var reference = table.cloneNode(true);
+  fixture.appendChild(reference);
+  var rect = table.getBoundingClientRect();
+  var refRect = reference.getBoundingClientRect();
+  is(rect.height, refRect.height, label + " height matches freshly built table");
+  var actual = table.querySelectorAll("tr,td");
+  var expected = reference.querySelectorAll("tr,td");
+  is(actual.length, expected.length, label + " frame count");
+  for (var i = 0; i < actual.length; ++i) {
+    var a = actual[i].getBoundingClientRect();
+    var e = expected[i].getBoundingClientRect();
+    is(a.top - rect.top, e.top - refRect.top, label + " top " + i);
+    is(a.left - rect.left, e.left - refRect.left, label + " left " + i);
+    is(a.width, e.width, label + " width " + i);
+    is(a.height, e.height, label + " height " + i);
+  }
+  reference.remove();
+}
+for (var collapse of ["collapse", "separate"]) {
+  var table = document.createElement("table");
+  table.style.borderCollapse = collapse;
+  for (var group = 0; group < 2; ++group) {
+    var body = table.createTBody();
+    for (var row = 0; row < 12; ++row) {
+      var tr = body.insertRow();
+      tr.insertCell().textContent = group + ":" + row;
+      tr.insertCell().textContent = "cell";
+    }
+  }
+  fixture.appendChild(table);
+  table.offsetHeight;
+  for (var index of [3, 2, 7, 0, 11, 6]) table.deleteRow(index);
+  check(table, collapse + " disjoint and adjacent deletions");
+  for (var index of [0, 5, -1]) {
+    var row = table.insertRow(index);
+    row.insertCell().textContent = "new";
+    row.insertCell().textContent = "row";
+  }
+  check(table, collapse + " insert after pending deletions");
+  table.tBodies[0].rows[0].cells[0].rowSpan = 2;
+  table.deleteRow(1);
+  check(table, collapse + " row span across deletion");
+  table.tBodies[0].remove();
+  check(table, collapse + " remove whole row group");
+  table.remove();
+}
+</script>

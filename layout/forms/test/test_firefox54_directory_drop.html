@@ -1,0 +1,125 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox 54 directory drops preserve Directory objects and Unicode paths</title>
+<script src="chrome://mochikit/content/tests/SimpleTest/SimpleTest.js"></script>
+<script src="chrome://mochikit/content/tests/SimpleTest/EventUtils.js"></script>
+<link rel="stylesheet" href="chrome://mochikit/content/tests/SimpleTest/test.css">
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+addEventListener("load", async function() {
+  const Cc = Components.classes;
+  const Ci = Components.interfaces;
+  let temporary;
+  let input;
+  let dragSource;
+  let prefsPushed = false;
+  let bindingPrefsPushed = false;
+  let assertions = 0;
+  try {
+    // Pref-gated descriptors are installed once per global. Resolve the real
+    // input prototype with both APIs enabled before varying runtime routes.
+    await new Promise(resolve => SpecialPowers.pushPrefEnv({set: [
+      ["dom.webkitBlink.filesystem.enabled", true],
+      ["dom.input.dirpicker", true]
+    ]}, resolve));
+    bindingPrefsPushed = true;
+    const prototype = HTMLInputElement.prototype;
+    if (!Object.getOwnPropertyDescriptor(prototype, "webkitEntries") ||
+        !("getFilesAndDirectories" in prototype)) {
+      throw new Error("Directory API prototype must initialize with both preferences enabled");
+    }
+    temporary = Cc["@mozilla.org/file/directory_service;1"]
+                  .getService(Ci.nsIProperties).get("TmpD", Ci.nsIFile);
+    temporary.append("bluefox54-drop-é");
+    temporary.createUnique(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+    let file = temporary.clone();
+    file.append("file-é.txt");
+    file.create(Ci.nsIFile.NORMAL_FILE_TYPE, 0o600);
+    let directory = temporary.clone();
+    directory.append("directory-é");
+    directory.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+
+    dragSource = document.createElement("div");
+    dragSource.draggable = true;
+    dragSource.textContent = "Drag native files";
+    dragSource.style.cssText = "width:160px;height:40px";
+    document.body.appendChild(dragSource);
+    window.focus();
+
+    for (let config of [[false, true], [false, false], [true, false], [true, true]]) {
+      let [entries, picker] = config;
+      await new Promise(resolve => SpecialPowers.pushPrefEnv({set: [
+        ["dom.webkitBlink.filesystem.enabled", entries],
+        ["dom.input.dirpicker", picker]
+      ]}, resolve));
+      prefsPushed = true;
+      input = document.createElement("input");
+      input.type = "file";
+      input.multiple = true;
+      document.body.appendChild(input);
+      input.getBoundingClientRect();
+      let inputEvents = 0;
+      let changeEvents = 0;
+      let trusted = true;
+      input.addEventListener("input", event => { inputEvents++; trusted = trusted && event.isTrusted; });
+      input.addEventListener("change", event => { changeEvents++; trusted = trusted && event.isTrusted; });
+      // The public constructor creates clipboard data in this engine and
+      // permits only item zero. Get a real dragstart transfer for two files.
+      let [, transfer] = synthesizeDragOver(dragSource, input, [
+        [{type: "application/x-moz-file", data: file}],
+        [{type: "application/x-moz-file", data: directory}]
+      ], "copy", window);
+      if (!transfer) {
+        throw new Error("Trusted dragstart did not provide a DataTransfer");
+      }
+      is(transfer.files.length, 2, "Native file and Unicode directory enter the drag payload");
+      sendDragEvent({type: "drop", dataTransfer: transfer}, input, window);
+      synthesizeMouseAtCenter(dragSource, {type: "mouseup"}, window);
+      is(inputEvents, 1, "Drop dispatches one input event: " + config);
+      is(changeEvents, 1, "Drop dispatches one change event: " + config);
+      ok(trusted, "Drop notifications remain trusted: " + config);
+      is(input.files.length, picker && !entries ? 1 : 2,
+         "Directory Upload keeps directories separate from FileList: " + config);
+      assertions += 5;
+      if (entries) {
+        is(input.webkitEntries.length, 2, "Entries API receives both items");
+        ok(input.webkitEntries[0].isFile, "First entry remains a file");
+        ok(input.webkitEntries[1].isDirectory, "Second entry is a directory");
+        is(input.webkitEntries[1].name, directory.leafName, "Entry preserves Unicode name");
+        assertions += 4;
+      } else if (picker) {
+        let values = await input.getFilesAndDirectories();
+        is(values.length, 2, "Directory Upload receives both items");
+        ok(values[0] instanceof File, "First item remains a file");
+        ok(values[1] instanceof Directory, "Dropped directory retains Directory type");
+        is(values[1].name, directory.leafName, "Directory preserves Unicode name");
+        assertions += 4;
+      } else {
+        is(input.files[1].name, directory.leafName, "Ordinary drop retains legacy File representation");
+        assertions++;
+      }
+      input.remove();
+      input = null;
+      await new Promise(resolve => SpecialPowers.popPrefEnv(resolve));
+      prefsPushed = false;
+    }
+    is(assertions, 33, "All preference combinations and API routes ran");
+  } catch (error) {
+    ok(false, "Directory drop failed: " + error);
+  } finally {
+    if (dragSource) {
+      synthesizeMouseAtCenter(dragSource, {type: "mouseup"}, window);
+      dragSource.remove();
+    }
+    if (input) input.remove();
+    try {
+      if (prefsPushed) await new Promise(resolve => SpecialPowers.popPrefEnv(resolve));
+    } finally {
+      if (bindingPrefsPushed) await new Promise(resolve => SpecialPowers.popPrefEnv(resolve));
+    }
+    if (temporary && temporary.exists()) temporary.remove(true);
+    SimpleTest.finish();
+  }
+});
+</script>

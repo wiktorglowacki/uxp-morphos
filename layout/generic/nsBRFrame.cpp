@@ -61,7 +61,10 @@ public:
 #endif
 
 protected:
-  explicit BRFrame(nsStyleContext* aContext) : nsFrame(aContext) {}
+  explicit BRFrame(nsStyleContext* aContext)
+    : nsFrame(aContext)
+    , mAscent(NS_INTRINSIC_WIDTH_UNKNOWN)
+  {}
   virtual ~BRFrame();
 
   nscoord mAscent;

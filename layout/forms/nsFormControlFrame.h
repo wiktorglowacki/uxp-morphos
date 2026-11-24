@@ -46,14 +46,14 @@ public:
   }
 
   /**
-   * Both GetMinISize and GetPrefISize will return whatever GetIntrinsicISize
-   * returns.
+   * Return the themed default size, or zero for plain CSS controls.
    */
   virtual nscoord GetMinISize(nsRenderingContext *aRenderingContext) override;
   virtual nscoord GetPrefISize(nsRenderingContext *aRenderingContext) override;
 
   /**
-   * Our auto size is just intrinsic width and intrinsic height.
+   * Plain CSS controls have no intrinsic size; themed controls keep their
+   * default block size and the normal shrink-to-fit inline size.
    */
   virtual mozilla::LogicalSize
   ComputeAutoSize(nsRenderingContext*         aRenderingContext,
@@ -107,8 +107,11 @@ protected:
 
   virtual ~nsFormControlFrame();
 
-  nscoord GetIntrinsicISize();
-  nscoord GetIntrinsicBSize();
+  static nscoord DefaultSize()
+  {
+    // Preserve the traditional themed checkbox/radio content size.
+    return nsPresContext::CSSPixelsToAppUnits(9);
+  }
 
 //
 //-------------------------------------------------------------------------------------

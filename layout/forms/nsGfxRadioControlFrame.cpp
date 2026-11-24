@@ -78,7 +78,12 @@ nsGfxRadioControlFrame::BuildDisplayList(nsDisplayListBuilder*   aBuilder,
     return;
   
   if (IsThemed())
-    return; // The theme will paint the check, if any.
+    return; // The theme paints the mark.
+
+#if !defined(MOZ_WIDGET_ANDROID) && !defined(MOZ_WIDGET_GONK)
+  if (StyleDisplay()->mAppearance == NS_THEME_NONE)
+    return; // Plain CSS controls have no checkbox/radio mark.
+#endif
 
   bool checked = true;
   GetCurrentCheckState(&checked); // Get check state from the content model
