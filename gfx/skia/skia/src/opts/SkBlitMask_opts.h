@@ -140,8 +140,12 @@ namespace SK_OPTS_NS {
         const SkPMColor s = SkPreMultiplyColor(color);
         while (h --> 0) {
             for (int i = 0; i < w; i++) {
+                unsigned aa = mask[i];
+                if (!aa) {
+                    continue;
+                }
                 //  = s*aa + d(1-sa*aa)
-                SkPMColor left = SkAlphaMulQ(s, mask[i] + 1);
+                SkPMColor left = SkAlphaMulQ(s, aa + 1);
                 // Channels never carry into each other: left <= left alpha, right <= 255 - it.
                 dst[i] = left + SkAlphaMulQ(dst[i], 256 - SkGetPackedA32(left));
             }
@@ -160,6 +164,13 @@ namespace SK_OPTS_NS {
             for (int i = 0; i < w; i++) {
                 //  = s*aa + d(1-aa)
                 unsigned aa = mask[i];
+                if (!aa) {
+                    continue;
+                }
+                if (aa == 255) {
+                    dst[i] = s;
+                    continue;
+                }
                 dst[i] = SkAlphaMulQ(s, aa + 1) + SkAlphaMulQ(dst[i], 256 - aa);
             }
             dst  = (SkPMColor*)((char*)dst + dstRB);
@@ -175,6 +186,13 @@ namespace SK_OPTS_NS {
             for (int i = 0; i < w; i++) {
                 // a = aa + d(1-aa),  c = d(1-aa)
                 unsigned aa = mask[i];
+                if (!aa) {
+                    continue;
+                }
+                if (aa == 255) {
+                    dst[i] = (0xFFu << SK_A32_SHIFT);
+                    continue;
+                }
                 dst[i] = (aa << SK_A32_SHIFT) + SkAlphaMulQ(dst[i], 256 - aa);
             }
             dst  = (SkPMColor*)((char*)dst + dstRB);

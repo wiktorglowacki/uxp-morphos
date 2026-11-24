@@ -228,6 +228,30 @@ void blit_row_s32a_opaque(SkPMColor* dst, const SkPMColor* src, int len, U8CPU a
         dst += 4;
         len -= 4;
     }
+#elif defined(__powerpc__) || defined(__PPC__)
+    static_assert(SK_A32_SHIFT == 24, "blit_row_s32a_opaque assumes alpha in high byte");
+    if (len >= 32) {
+        while (len >= 4) {
+            const SkPMColor s0 = src[0];
+            const SkPMColor s1 = src[1];
+            const SkPMColor s2 = src[2];
+            const SkPMColor s3 = src[3];
+
+            if (((s0 | s1 | s2 | s3) & 0xFF000000u) == 0) {
+                // Skip a transparent quad without touching the destination.
+            } else if ((s0 & s1 & s2 & s3) >= 0xFF000000u) {
+                dst[0] = s0;
+                dst[1] = s1;
+                dst[2] = s2;
+                dst[3] = s3;
+            } else {
+                break;
+            }
+            src += 4;
+            dst += 4;
+            len -= 4;
+        }
+    }
 #endif
 
     while (len-- > 0) {
