@@ -18,7 +18,7 @@ interface HTMLStyleElement : HTMLElement {
            attribute DOMString nonce;
            [CEReactions, SetterThrows, Pure]
            attribute DOMString type;
-           [SetterThrows, Pure]
+           [SetterThrows, Pure, Pref="layout.css.scoped-style.enabled"]
            attribute boolean scoped;
 };
 HTMLStyleElement includes LinkStyle;

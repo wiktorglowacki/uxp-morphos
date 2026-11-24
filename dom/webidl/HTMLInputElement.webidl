@@ -278,6 +278,10 @@ partial interface HTMLInputElement {
   [Pref="dom.forms.datetime", Func="IsChromeOrXBL"]
   void closeDateTimePicker();
 
+  // Present only with the pref: the datetime box binding tests for it.
+  [Pref="dom.forms.datetime.bad-input", Func="IsChromeOrXBL"]
+  void updateValidityState();
+
   [Pref="dom.forms.datetime", Func="IsChromeOrXBL",
    BinaryName="getStepAsDouble"]
   double getStep();

@@ -10,12 +10,16 @@
  * liability, trademark and document use rules apply.
  */
 
+dictionary PeriodicWaveConstraints {
+  boolean disableNormalization = false;
+};
+
 dictionary PeriodicWaveOptions : PeriodicWaveConstraints {
              sequence<float> real;
              sequence<float> imag;
 };
 
 [Pref="dom.webaudio.enabled",
- Constructor(AudioContext context, PeriodicWaveOptions options)]
+ Constructor(BaseAudioContext context, PeriodicWaveOptions options)]
 interface PeriodicWave {
 };

@@ -13,3 +13,10 @@ WorkerNavigator includes NavigatorOnLine;
 WorkerNavigator includes NavigatorConcurrentHardware;
 WorkerNavigator includes NavigatorStorage;
 WorkerNavigator includes NavigatorGlobalPrivacyControl;
+
+// https://wicg.github.io/netinfo/#extensions-to-the-navigator-interface
+[Exposed=Worker]
+partial interface WorkerNavigator {
+  [Func="mozilla::dom::network::Connection::IsEnabled", Throws]
+  readonly attribute NetworkInformation connection;
+};

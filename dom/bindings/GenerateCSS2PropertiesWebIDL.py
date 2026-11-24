@@ -30,7 +30,7 @@ def generate(output, idlFilename, preprocessorHeader):
             continue
         # Unfortunately, even some of the getters here are fallible
         # (e.g. on nsComputedDOMStyle).
-        extendedAttrs = ["Throws"]
+        extendedAttrs = ["CEReactions", "Throws"]
         if pref != "":
             extendedAttrs.append('Pref="%s"' % pref)
 

@@ -27,6 +27,7 @@ dictionary FilePropertyBag {
 dictionary ChromeFilePropertyBag : FilePropertyBag {
   DOMString name = "";
   boolean temporary = false;
+  boolean existenceCheck = true;
 };
 
 // Mozilla extensions
@@ -39,12 +40,16 @@ partial interface File {
 
   [GetterThrows, ChromeOnly]
   readonly attribute DOMString mozFullPath;
+};
 
-  [ChromeOnly, Throws]
-  static File createFromNsIFile(nsIFile file,
-                                optional ChromeFilePropertyBag options);
+// Parent-process chrome methods; unsupported content processes reject.
+[Exposed=(Window)]
+partial interface File {
+  [ChromeOnly, Throws, NeedsCallerType]
+  static Promise<File> createFromNsIFile(nsIFile file,
+                                                  optional ChromeFilePropertyBag options);
 
-  [ChromeOnly, Throws]
-  static File createFromFileName(USVString fileName,
-                                 optional ChromeFilePropertyBag options);
+  [ChromeOnly, Throws, NeedsCallerType]
+  static Promise<File> createFromFileName(USVString fileName,
+                                                   optional ChromeFilePropertyBag options);
 };

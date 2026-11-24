@@ -2885,6 +2885,18 @@ ToSupportsIsOnPrimaryInheritanceChain(T* aObject, nsWrapperCache* aCache)
                                                                      aCache);
 }
 
+// Get the size of allocated memory to associate with a binding JSObject for a
+// native object. This is supplied to the JS engine to allow it to schedule GC
+// when necessary.
+//
+// This function supplies a default value and is overloaded for specific native
+// object types.
+inline uint64_t
+BindingJSObjectMallocBytes(void *aNativePtr)
+{
+  return 0;
+}
+
 // The BindingJSObjectCreator class is supposed to be used by a caller that
 // wants to create and initialise a binding JSObject. After initialisation has
 // been successfully completed it should call ForgetObject().
@@ -2927,6 +2939,13 @@ public:
       mNative = aNative;
       mReflector = aReflector;
     }
+
+    if (uint64_t mallocBytes = BindingJSObjectMallocBytes(aNative)) {
+      // The GC counter is a ptrdiff_t (32-bit here); 2 GB or more
+      // would wrap negative and suppress malloc-triggered GCs instead.
+      JS_updateMallocCounter(aCx, size_t(mallocBytes > INT32_MAX ? INT32_MAX
+                                                                 : mallocBytes));
+    }
   }
 
   void
@@ -2939,6 +2958,13 @@ public:
       js::SetReservedSlot(aReflector, DOM_OBJECT_SLOT, JS::PrivateValue(aNative));
       mNative = aNative;
       mReflector = aReflector;
+    }
+
+    if (uint64_t mallocBytes = BindingJSObjectMallocBytes(aNative)) {
+      // The GC counter is a ptrdiff_t (32-bit here); 2 GB or more
+      // would wrap negative and suppress malloc-triggered GCs instead.
+      JS_updateMallocCounter(aCx, size_t(mallocBytes > INT32_MAX ? INT32_MAX
+                                                                 : mallocBytes));
     }
   }
 

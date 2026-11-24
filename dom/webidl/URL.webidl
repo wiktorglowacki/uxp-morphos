@@ -12,7 +12,7 @@
  * liability, trademark and document use rules apply.
  */
 
-[Constructor(DOMString url, optional DOMString base),
+[Constructor(USVString url, optional USVString base),
  NamedConstructor=webkitURL(DOMString url, optional DOMString base),
  Exposed=(Window,Worker,WorkerDebugger)]
 interface URL {

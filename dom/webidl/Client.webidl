@@ -12,6 +12,7 @@
 interface Client {
   readonly attribute USVString url;
   readonly attribute FrameType frameType;
+  readonly attribute ClientType type;
   readonly attribute DOMString id;
 
   [Throws]

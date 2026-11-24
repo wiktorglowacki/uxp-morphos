@@ -148,7 +148,7 @@ public:
 protected:
   virtual ~CallbackObject()
   {
-    DropJSObjects();
+    mozilla::DropJSObjects(this);
   }
 
   explicit CallbackObject(CallbackObject* aCallbackObject)
@@ -199,15 +199,6 @@ private:
   CallbackObject& operator =(const CallbackObject&) = delete;
 
 protected:
-  void DropJSObjects()
-  {
-    MOZ_ASSERT_IF(mIncumbentJSGlobal, mCallback);
-    if (mCallback) {
-      ClearJSReferences();
-      mozilla::DropJSObjects(this);
-    }
-  }
-
   // For use from subclasses that want to be usable with Rooted.
   void Trace(JSTracer* aTracer);
 

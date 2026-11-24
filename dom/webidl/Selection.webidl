@@ -18,14 +18,16 @@ interface Selection {
 
   readonly attribute boolean isCollapsed;
   [Throws, BinaryName="collapseJS"]
-  void               collapse(Node node, unsigned long offset);
+  void               collapse(Node? node, optional unsigned long offset = 0);
+  [Throws, BinaryName="collapseJS"]
+  void               setPosition(Node? node, optional unsigned long offset = 0);
   [Throws, BinaryName="collapseToStartJS"]
   void               collapseToStart();
   [Throws, BinaryName="collapseToEndJS"]
   void               collapseToEnd();
 
   [Throws, BinaryName="extendJS"]
-  void               extend(Node node, unsigned long offset);
+  void               extend(Node node, optional unsigned long offset = 0);
 
   [Throws, BinaryName="selectAllChildrenJS"]
   void               selectAllChildren(Node node);
@@ -42,9 +44,12 @@ interface Selection {
   void               removeRange(Range range);
   [Throws]
   void               removeAllRanges();
+  [Throws, BinaryName="RemoveAllRanges"]
+  void               empty();
 
   [Throws]
-  boolean            containsNode(Node node, boolean allowPartialContainment);
+  boolean            containsNode(Node node,
+                                  optional boolean allowPartialContainment = false);
 
   [Throws, BinaryName="setBaseAndExtentJS"]
   void               setBaseAndExtent(Node anchorNode,
