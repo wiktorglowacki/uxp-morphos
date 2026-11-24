@@ -56,6 +56,9 @@ if 'gtk' in CONFIG['MOZ_WIDGET_TOOLKIT']:
             CONFIG['MOZ_ENABLE_NPAPI_GTK2']):
         DIRS += ['gtkxtbin']
 
+if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'morphos':
+    DIRS += ['morphos']
+
 XPIDL_SOURCES += [
     'nsIAppShell.idl',
     'nsIBaseWindow.idl',
@@ -233,6 +236,16 @@ if toolkit in {'gtk2', 'gtk3', 'cocoa', 'windows'}:
     UNIFIED_SOURCES += [
         'nsBaseFilePicker.cpp',
         'nsNativeTheme.cpp',
+    ]
+
+if toolkit == 'morphos':
+    # nsFilePickerProxy needs the generic base; the native picker is a later
+    # milestone (it reports an empty selection until then).  nsClipboard
+    # derives from nsBaseClipboard, which is otherwise only built for the
+    # platforms that ship a native clipboard.
+    UNIFIED_SOURCES += [
+        'nsBaseClipboard.cpp',
+        'nsBaseFilePicker.cpp',
     ]
 
 if toolkit == 'gtk3':

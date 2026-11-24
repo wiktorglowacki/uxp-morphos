@@ -1291,6 +1291,7 @@ nsBaseWidget::GetCompositorVsyncDispatcher()
 
 void nsBaseWidget::CreateCompositor(int aWidth, int aHeight)
 {
+  MorphOSTrace("widget: CreateCompositor (OMTC) %dx%d", aWidth, aHeight);
   // This makes sure that gfxPlatforms gets initialized if it hasn't by now.
   gfxPlatform::GetPlatform();
 
@@ -1433,6 +1434,7 @@ LayerManager* nsBaseWidget::GetLayerManager(PLayerTransactionChild* aShadowManag
 
 LayerManager* nsBaseWidget::CreateBasicLayerManager()
 {
+  MorphOSTrace("widget: CreateBasicLayerManager");
   return new BasicLayerManager(this);
 }
 

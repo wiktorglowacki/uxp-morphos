@@ -130,6 +130,9 @@ public:
   // process the key event after content side, parent side may drop the key
   // event if it was suppressed or delayed in content side.
   bool mIsSuppressedOrDelayed : 1;
+  // Certain mouse events can be marked as positionless to return 0 from
+  // coordinate related getters.
+  bool mIsPositionless : 1;
 
   // If the event is being handled in target phase, returns true.
   inline bool InTargetPhase() const
