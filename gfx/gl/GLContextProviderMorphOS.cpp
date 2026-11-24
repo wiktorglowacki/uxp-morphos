@@ -1090,9 +1090,20 @@ TraceText(const char* aTitle, unsigned aName, const char* aText)
 // ---------------------------------------------------------------------------
 // Per-context state the wrappers keep. GL object names are per context.
 
+// Scratch kept between draws (CPU copy and GPU buffer each), and the
+// per-context VRAM budget for cached widened element VBOs.
+static const size_t kKeepScratchBytes = size_t(1) << 20;
+static const size_t kMaxWideCacheBytes = size_t(8) << 20;
+
 struct Shadow {          // CPU copy of one buffer object's data
-    uint8_t* data;
-    size_t size;
+    uint8_t* data = nullptr;
+    size_t size = 0;
+    GLuint wideVBO = 0;
+    uint32_t wideCount = 0;
+    uint32_t wideMin = 0;
+    uint32_t wideMax = 0;
+    bool wideDirty = true;
+    uint8_t drawsSinceWrite = 0;
 };
 
 struct Attrib {
@@ -1179,6 +1190,7 @@ struct TinyGLShim {
     // glFinish before the NEXT draw, so the program in use at that moment
     // is not the one to blame.
     std::shared_ptr<const Fragment> currentFragment;
+    bool currentFragmentNoted = false;
     std::vector<std::shared_ptr<const Fragment>> drawn;
     bool drawnOverflow = false;   // more than kMaxDrawn different ones
     static const size_t kMaxDrawn = 16;
@@ -1214,6 +1226,7 @@ struct TinyGLShim {
     GLuint tex2D[kMaxUnits];
     GLuint texCube[kMaxUnits];
     GLuint renderbuffer = 0;
+    GLint boundFBHeight = -1;
 
     GLint Height(const Attachment& aAt) const
     {
@@ -1228,9 +1241,7 @@ struct TinyGLShim {
         return h != texHeight.end() ? h->second : -1;
     }
 
-    // The bound framebuffer's height: its colour attachment's, else its
-    // depth attachment's; -1 for the default framebuffer or when unknown.
-    GLint FBHeight() const
+    GLint ComputeFBHeight() const
     {
         const auto fb = drawFB ? fbAttach.find(drawFB) : fbAttach.end();
         if (fb == fbAttach.end()) {
@@ -1238,6 +1249,18 @@ struct TinyGLShim {
         }
         const GLint color = Height(fb->second.color);
         return color >= 0 ? color : Height(fb->second.depth);
+    }
+
+    void RefreshFBHeight()
+    {
+        boundFBHeight = ComputeFBHeight();
+    }
+
+    // The bound framebuffer's height: its colour attachment's, else its
+    // depth attachment's; -1 for the default framebuffer or when unknown.
+    GLint FBHeight() const
+    {
+        return boundFBHeight;
     }
 
     // GL detaches a deleted texture or renderbuffer from the bound
@@ -1259,8 +1282,22 @@ struct TinyGLShim {
 
     GLuint arrayBuffer = 0;
     GLuint elementBuffer = 0;
+    Shadow* boundElementShadow = nullptr;
     std::map<GLuint, Shadow> buffers;
+    size_t wideCacheBytes = 0;
     Attrib attribs[kMaxAttribs];
+
+    void ReleaseWideVBO(Shadow& aShadow)
+    {
+        if (aShadow.wideVBO) {
+            sDeleteBuffers(1, &aShadow.wideVBO);
+            const size_t bytes = size_t(aShadow.wideCount) * 4;
+            wideCacheBytes = wideCacheBytes >= bytes ? wideCacheBytes - bytes : 0;
+            aShadow.wideVBO = 0;
+            aShadow.wideCount = 0;
+            aShadow.wideDirty = true;
+        }
+    }
     uint16_t enabledMask = 0;
     uint16_t short16Mask = 0;
     uint16_t heldMask = 0;
@@ -1376,6 +1413,7 @@ SyncReturnedInTime()
     if (sShim) {
         sShim->drawn.clear();
         sShim->drawnOverflow = false;
+        sShim->currentFragmentNoted = false;
     }
 }
 
@@ -1383,15 +1421,20 @@ SyncReturnedInTime()
 static void
 NoteDraw(TinyGLShim& s)
 {
-    if (!sStallMs || !s.currentFragment ||
-        std::find(s.drawn.begin(), s.drawn.end(), s.currentFragment) != s.drawn.end()) {
+    if (!sStallMs || !s.currentFragment || (s.currentFragmentNoted && !s.drawn.empty())) {
+        return;
+    }
+    if (std::find(s.drawn.begin(), s.drawn.end(), s.currentFragment) != s.drawn.end()) {
+        s.currentFragmentNoted = true;
         return;
     }
     if (s.drawn.size() >= TinyGLShim::kMaxDrawn) {
         s.drawnOverflow = true;
+        s.currentFragmentNoted = true;
         return;
     }
     s.drawn.push_back(s.currentFragment);
+    s.currentFragmentNoted = true;
 }
 
 static void
@@ -2239,6 +2282,7 @@ BindFramebufferMorphOS(GLenum aTarget, GLuint aFB)
     TinyGLShim* s = sShim;
     if (s && (aTarget == LOCAL_GL_FRAMEBUFFER || aTarget == LOCAL_GL_DRAW_FRAMEBUFFER)) {
         s->drawFB = aFB;
+        s->RefreshFBHeight();
         ApplyScissor(*s);
     }
 }
@@ -2266,6 +2310,7 @@ Attached(TinyGLShim* s, GLenum aAttachment, GLenum aTarget, GLuint aName)
     }
     sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
     sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, s->drawFB);
+    s->RefreshFBHeight();
     ApplyScissor(*s);
     if (Tracing(kTraceAttach)) {
         MorphOSTraceFile(kLog, "webgl-trace: attach %#x %#x name %u to fb %u (height %d), "
@@ -2356,6 +2401,7 @@ Respecified(TinyGLShim& s, GLenum aTarget, GLuint aName)
         sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
         sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, s.drawFB);
         DrainErrors();
+        s.RefreshFBHeight();
         ApplyScissor(s);
     }
 }
@@ -2397,6 +2443,7 @@ DeleteFramebuffersMorphOS(GLsizei aCount, const GLuint* aNames)
         s->fbAttach.erase(aNames[i]);
         if (s->drawFB == aNames[i]) {  // GL binds 0 in its place
             s->drawFB = 0;
+            s->boundFBHeight = -1;
             ApplyScissor(*s);
         }
     }
@@ -2431,6 +2478,7 @@ DeleteTexturesMorphOS(GLsizei aCount, const GLuint* aNames)
         detached |= s->DetachFromBoundFB(false, name);
     }
     if (detached) {
+        s->RefreshFBHeight();
         ApplyScissor(*s);
     }
 }
@@ -2455,6 +2503,7 @@ DeleteRenderbuffersMorphOS(GLsizei aCount, const GLuint* aNames)
         detached |= s->DetachFromBoundFB(true, name);
     }
     if (detached) {
+        s->RefreshFBHeight();
         ApplyScissor(*s);
     }
 }
@@ -2909,6 +2958,8 @@ BindBufferMorphOS(GLenum aTarget, GLuint aBuffer)
         s->arrayBuffer = aBuffer;
     } else if (aTarget == LOCAL_GL_ELEMENT_ARRAY_BUFFER) {
         s->elementBuffer = aBuffer;
+        const auto it = aBuffer ? s->buffers.find(aBuffer) : s->buffers.end();
+        s->boundElementShadow = it != s->buffers.end() ? &it->second : nullptr;
     }
 }
 
@@ -2923,20 +2974,33 @@ BufferDataMorphOS(GLenum aTarget, GLsizeiptr aSize, const GLvoid* aData, GLenum 
         return;
     }
     Shadow& shadow = s->buffers[buffer];
+    shadow.wideDirty = true;
+    shadow.drawsSinceWrite = 0;
     free(shadow.data);
     // Fallible: without a copy this buffer has no entry and is drawn
     // unconverted (Convert16BitAttribs).
     shadow.data = static_cast<uint8_t*>(aSize ? malloc(size_t(aSize)) : nullptr);
     shadow.size = shadow.data ? size_t(aSize) : 0;
+    if (shadow.wideVBO && (aSize < 2 || uint64_t(aSize) * 2 > kKeepScratchBytes || !shadow.data)) {
+        s->ReleaseWideVBO(shadow);
+    }
     if (shadow.data) {
         if (aData) {
             memcpy(shadow.data, aData, shadow.size);
         } else {
             memset(shadow.data, 0, shadow.size);
         }
+        if (buffer == s->elementBuffer) {
+            s->boundElementShadow = &shadow;
+        }
     } else if (aSize) {
+        if (buffer == s->elementBuffer) {
+            s->boundElementShadow = nullptr;
+        }
         s->buffers.erase(buffer);
         MorphOSTraceFile(kLog, "webgl: no memory for a %ld-byte buffer copy", (long)aSize);
+    } else if (buffer == s->elementBuffer) {
+        s->boundElementShadow = &shadow;
     }
 }
 
@@ -2951,10 +3015,22 @@ BufferSubDataMorphOS(GLenum aTarget, GLintptr aOffset, GLsizeiptr aSize, const G
         return;
     }
     const GLuint buffer = s->BoundBuffer(aTarget);
-    const auto shadow = buffer ? s->buffers.find(buffer) : s->buffers.end();
-    if (buffer && shadow != s->buffers.end() && aData && aOffset >= 0 && aSize >= 0 &&
-        uint64_t(aOffset) + uint64_t(aSize) <= shadow->second.size) {
-        memcpy(shadow->second.data + aOffset, aData, size_t(aSize));
+    Shadow* shadow = nullptr;
+    if (buffer) {
+        if (aTarget == LOCAL_GL_ELEMENT_ARRAY_BUFFER && buffer == s->elementBuffer) {
+            shadow = s->boundElementShadow;
+        } else {
+            const auto it = s->buffers.find(buffer);
+            if (it != s->buffers.end()) {
+                shadow = &it->second;
+            }
+        }
+    }
+    if (shadow && aData && aOffset >= 0 && aSize >= 0 &&
+        uint64_t(aOffset) + uint64_t(aSize) <= shadow->size) {
+        memcpy(shadow->data + aOffset, aData, size_t(aSize));
+        shadow->wideDirty = true;
+        shadow->drawsSinceWrite = 0;
     }
 }
 
@@ -2967,6 +3043,10 @@ DeleteBuffersMorphOS(GLsizei aCount, const GLuint* aBuffers)
     for (GLsizei i = 0; s && i < aCount; ++i) {
         const auto shadow = s->buffers.find(aBuffers[i]);
         if (shadow != s->buffers.end()) {
+            if (&shadow->second == s->boundElementShadow) {
+                s->boundElementShadow = nullptr;
+            }
+            s->ReleaseWideVBO(shadow->second);
             free(shadow->second.data);
             s->buffers.erase(shadow);
         }
@@ -2975,6 +3055,7 @@ DeleteBuffersMorphOS(GLsizei aCount, const GLuint* aBuffers)
         }
         if (s->elementBuffer == aBuffers[i]) {
             s->elementBuffer = 0;
+            s->boundElementShadow = nullptr;
         }
         for (GLuint idx = 0; idx < kMaxAttribs; ++idx) {
             if (s->attribs[idx].buffer == aBuffers[i]) {
@@ -3251,11 +3332,13 @@ static const uint8_t kLatchAfter = 3;
 static bool
 DrawAllowed(TinyGLShim& s, TracedCall& aTraced)
 {
-    const auto errors = s.program ? s.drawErrors.find(s.program) : s.drawErrors.end();
-    if (errors != s.drawErrors.end() && errors->second >= kLatchAfter) {
-        s.Defer(LOCAL_GL_INVALID_OPERATION);
-        aTraced.Skipped("program latched");
-        return false;
+    if (s.program && !s.drawErrors.empty()) {
+        const auto errors = s.drawErrors.find(s.program);
+        if (errors != s.drawErrors.end() && errors->second >= kLatchAfter) {
+            s.Defer(LOCAL_GL_INVALID_OPERATION);
+            aTraced.Skipped("program latched");
+            return false;
+        }
     }
     if (sMaxDrawsPerFrame > 0 && ++s.drawsSinceRead > unsigned(sMaxDrawsPerFrame)) {
         aTraced.Skipped("draw limit");
@@ -3395,7 +3478,7 @@ RunDraw(TinyGLShim& s, TracedCall& aTraced, uint64_t aVertices, uint64_t aUpper,
         DrainErrors();
     }
     if (error == LOCAL_GL_NO_ERROR) {
-        if (aLast && s.program) {
+        if (aLast && s.program && !s.drawErrors.empty()) {
             s.drawErrors.erase(s.program);
         }
         return true;
@@ -3483,8 +3566,6 @@ ClearMorphOS(GLbitfield aMask)
 // One draw converts at most this much (floats x 4 bytes); a draw that would
 // need more fails with GL_OUT_OF_MEMORY. 32 MiB is 2.8M vec3 vertices.
 static const uint64_t kMaxConvertBytes = uint64_t(32) << 20;
-// Scratch kept between draws (CPU copy and GPU buffer each).
-static const size_t kKeepScratchBytes = size_t(1) << 20;
 
 void
 TinyGLShim::ShrinkScratch()
@@ -3990,14 +4071,14 @@ DrawElementsMorphOS(GLenum aMode, GLsizei aCount, GLenum aType, const GLvoid* aI
     }
     NoteDraw(*s);
     const size_t offset = reinterpret_cast<uintptr_t>(aIndices);
-    const auto shadow = s->elementBuffer ? s->buffers.find(s->elementBuffer) : s->buffers.end();
+    Shadow* shadow = s->boundElementShadow;
     const size_t indexSize = aType == LOCAL_GL_UNSIGNED_BYTE ? 1
                            : aType == LOCAL_GL_UNSIGNED_SHORT ? 2 : 4;
     // The indices, when the CPU copy holds them (WebGL has validated the
     // range, so only a missing copy lacks them).
-    const uint8_t* src = shadow != s->buffers.end() && aCount > 0 &&
-                         uint64_t(offset) + uint64_t(aCount) * indexSize <= shadow->second.size
-                         ? shadow->second.data + offset : nullptr;
+    const uint8_t* src = shadow && aCount > 0 &&
+                         uint64_t(offset) + uint64_t(aCount) * indexSize <= shadow->size
+                         ? shadow->data + offset : nullptr;
     const auto indexAt = [&](GLsizei i) -> uint32_t {
         if (indexSize == 1) {
             return src[i];
@@ -4027,6 +4108,82 @@ DrawElementsMorphOS(GLenum aMode, GLsizei aCount, GLenum aType, const GLvoid* aI
         s->Defer(LOCAL_GL_INVALID_OPERATION);
         traced.Skipped("more than 65535 indices");
         return;
+    }
+    // Static UNSIGNED_SHORT element VBO widening cache: after one draw without
+    // a write, promote the full buffer once into a static UNSIGNED_INT VBO so
+    // repeated draws skip CPU widening, ScratchUpload and upload-budget syncs.
+    if (aType == LOCAL_GL_UNSIGNED_SHORT && offset == 0 && chunk >= aCount && src && aCount > 0 &&
+        !(s->short16Mask & s->enabledMask) && !s->heldMask) {
+        if (!shadow->wideDirty && uint32_t(aCount) <= shadow->wideCount && shadow->wideVBO) {
+            CallLine("  ^ as glDrawElements(%#x, %d, UNSIGNED_INT, 0) from cached wide VBO %u",
+                     (unsigned)aMode, (int)aCount, (unsigned)shadow->wideVBO);
+            sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, shadow->wideVBO);
+            const uint64_t cachedVerts =
+                std::max<uint64_t>(uint64_t(aCount),
+                                   uint64_t(shadow->wideMax - shadow->wideMin) + 1);
+            RunDraw(*s, traced, cachedVerts, uint64_t(shadow->wideMax) + 1, true,
+                    [&] { sDrawElements(aMode, aCount, LOCAL_GL_UNSIGNED_INT, nullptr); });
+            sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, s->elementBuffer);
+            return;
+        }
+        const size_t fullCount = shadow->size / 2;
+        const size_t wideBytes = fullCount * 4;
+        const size_t oldBytes = shadow->wideVBO ? size_t(shadow->wideCount) * 4 : 0;
+        if (shadow->drawsSinceWrite >= 1 && fullCount > 0 &&
+            uint64_t(shadow->size) * 2 <= kKeepScratchBytes &&
+            wideBytes <= kMaxWideCacheBytes &&
+            s->wideCacheBytes - oldBytes <= kMaxWideCacheBytes - wideBytes) {
+            uint32_t* wideBuf = s->IndexScratch(fullCount);
+            if (wideBuf) {
+                uint32_t wMin = UINT32_MAX, wMax = 0;
+                const uint8_t* raw = shadow->data;
+                for (size_t i = 0; i < fullCount; ++i) {
+                    uint16_t u16;
+                    memcpy(&u16, raw + i * 2, 2);  // native order
+                    const uint32_t index = u16;
+                    wideBuf[i] = index;
+                    wMin = std::min(wMin, index);
+                    wMax = std::max(wMax, index);
+                }
+                s->DeferPending("a cached index upload");
+                if (!shadow->wideVBO) {
+                    sGenBuffers(1, &shadow->wideVBO);
+                }
+                GLenum error = LOCAL_GL_NO_ERROR;
+                if (shadow->wideVBO) {
+                    sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, shadow->wideVBO);
+                    Staged(uint64_t(wideBytes), [&] {
+                        sBufferData(LOCAL_GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(wideBytes), wideBuf,
+                                    LOCAL_GL_STATIC_DRAW);
+                    });
+                    error = sGetError();
+                }
+                if (shadow->wideVBO && error == LOCAL_GL_NO_ERROR) {
+                    s->wideCacheBytes = s->wideCacheBytes - oldBytes + wideBytes;
+                    shadow->wideCount = uint32_t(fullCount);
+                    shadow->wideMin = wMin;
+                    shadow->wideMax = wMax;
+                    shadow->wideDirty = false;
+                    CallLine("  ^ as glDrawElements(%#x, %d, UNSIGNED_INT, 0) promoting wide VBO %u",
+                             (unsigned)aMode, (int)aCount, (unsigned)shadow->wideVBO);
+                    const uint64_t cachedVerts =
+                        std::max<uint64_t>(uint64_t(aCount), uint64_t(wMax - wMin) + 1);
+                    RunDraw(*s, traced, cachedVerts, uint64_t(wMax) + 1, true,
+                            [&] { sDrawElements(aMode, aCount, LOCAL_GL_UNSIGNED_INT, nullptr); });
+                    sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, s->elementBuffer);
+                    return;
+                }
+                DrainErrors();
+                s->ReleaseWideVBO(*shadow);
+                sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, s->elementBuffer);
+                s->Defer(LOCAL_GL_OUT_OF_MEMORY);
+                traced.Skipped("cached index upload failed");
+                return;
+            }
+        }
+        if (shadow->drawsSinceWrite < 2) {
+            ++shadow->drawsSinceWrite;
+        }
     }
     const bool copyIndices = chunk < aCount || aType == LOCAL_GL_UNSIGNED_SHORT ||
                              (aType == LOCAL_GL_UNSIGNED_INT && offset != 0 && sEmulateDrawOffsets);
@@ -4177,6 +4334,9 @@ ReadPixelsMorphOS(GLint aX, GLint aY, GLsizei aWidth, GLsizei aHeight, GLenum aF
                              (double)s->clearedColor[2], (unsigned long long)(sUnsyncedBytes >> 10),
                              (unsigned long long)(sUnsyncedUploads >> 10));
         }
+    }
+    if (aWidth > 0 && aHeight > 0 && !gMorphOSWebGLStalled) {
+        sUnsyncedBytes = 0;
     }
 }
 
@@ -4619,13 +4779,16 @@ LinkProgram(GLuint aProgram, bool aRetry = false)
         MorphOSTraceFile(kLog, "webgl: driver error %#x from glLinkProgram(%u)",
                          (unsigned)error, (unsigned)aProgram);
     }
-    sShim->drawErrors.erase(aProgram);
+    if (!sShim->drawErrors.empty()) {
+        sShim->drawErrors.erase(aProgram);
+    }
     GLint linkStatus = 0;
     sGetProgramiv(aProgram, LOCAL_GL_LINK_STATUS, &linkStatus);
     if (linkStatus) {
         sShim->linkedFragment[aProgram] = linked;
         if (aProgram == sShim->program) {
             sShim->currentFragment = linked;
+            sShim->currentFragmentNoted = false;
         }
     }
     if (!sTrace) {
@@ -4659,10 +4822,15 @@ UseProgramMorphOS(GLuint aProgram)
     CallLine("glUseProgram(%u)", (unsigned)aProgram);
     sUseProgram(aProgram);
     if (sShim) {
-        sShim->program = aProgram;
-        const auto linked = sShim->linkedFragment.find(aProgram);
-        sShim->currentFragment = linked != sShim->linkedFragment.end() ? linked->second : nullptr;
-        if (sShim->zeroPending.count(aProgram)) {   // linked with the term since its last bind
+        if (aProgram != sShim->program) {
+            sShim->program = aProgram;
+            sShim->currentFragmentNoted = false;
+            const auto linked = sShim->linkedFragment.find(aProgram);
+            sShim->currentFragment =
+                linked != sShim->linkedFragment.end() ? linked->second : nullptr;
+        }
+        if (!sShim->zeroPending.empty() && sShim->zeroPending.count(aProgram)) {
+            // linked with the term since its last bind
             sShim->DeferPending("the keep-alive uniform");   // the page's, this bind's included
             SetKeepUniform(aProgram);
             DrainErrors();
@@ -4676,7 +4844,9 @@ DeleteProgramMorphOS(GLuint aProgram)
     CallLine("glDeleteProgram(%u)", (unsigned)aProgram);
     sDeleteProgram(aProgram);
     if (sShim) {
-        sShim->drawErrors.erase(aProgram);
+        if (!sShim->drawErrors.empty()) {
+            sShim->drawErrors.erase(aProgram);
+        }
         const auto attached = sShim->attached.find(aProgram);
         if (attached != sShim->attached.end()) {
             const std::set<GLuint> shaders = attached->second;
@@ -4688,7 +4858,9 @@ DeleteProgramMorphOS(GLuint aProgram)
         sShim->linkedFragment.erase(aProgram);
         sShim->refused.erase(aProgram);
         sShim->hiddenUniform.erase(aProgram);
-        sShim->zeroPending.erase(aProgram);
+        if (!sShim->zeroPending.empty()) {
+            sShim->zeroPending.erase(aProgram);
+        }
     }
 }
 
@@ -4724,6 +4896,9 @@ public:
             return;
         }
         if (MakeCurrent()) {
+            for (auto& entry : mShim.buffers) {
+                mShim.ReleaseWideVBO(entry.second);
+            }
             GLuint scratch[] = { mShim.scratchVertices, mShim.scratchIndices,
                                  mShim.scratchConstants };
             sDeleteBuffers(3, scratch);
