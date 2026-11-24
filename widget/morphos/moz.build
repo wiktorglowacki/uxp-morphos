@@ -1,0 +1,49 @@
+# -*- Mode: python; indent-tabs-mode: nil; tab-width: 40 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+# MorphOS widget layer (M4): one Intuition window, the app shell, the screen
+# manager, the LookAndFeel shim and the idle/sound stubs.  M6 adds the
+# native text/HTML clipboard. DnD, bidi keyboard and a native file picker are still
+# absent (see NOTES-WIDGET-PLAN.md).
+#
+# moz.build lists are order-checked (case-insensitive), and files cannot be
+# reordered to keep the SDK's exec/types.h macros (NULL/TRUE/FALSE) away from
+# earlier files in a unified blob.  So every source that includes the MorphOS
+# SDK headers is compiled on its own in SOURCES and never shares a unified
+# translation unit with anything else.
+
+LOCAL_INCLUDES += [
+    '!/ipc/ipdl/_ipdlheaders',
+    '/ipc/chromium/src',
+    '/ipc/glue',
+    '/widget',
+    '/widget/morphos',
+]
+
+SOURCES += [
+    'nsAppShell.cpp',
+    'nsClipboard.cpp',
+    'nsLookAndFeel.cpp',
+    'nsScreenManagerMorphOS.cpp',
+    'nsScreenMorphOS.cpp',
+    'nsWindow.cpp',
+    'WindowGPUMorphOS.cpp',
+    'WindowSurfaceMorphOS.cpp',
+]
+
+# Only this file wraps a TinyGL framebuffer in DrawTargetSkia; gfx/2d headers
+# (Types.h, Logging.h) must not shadow anything else here.
+SOURCES['WindowGPUMorphOS.cpp'].flags += [
+    '-I%s%s' % (TOPSRCDIR, d) for d in ['/gfx/2d'] + CONFIG['SKIA_INCLUDES']
+]
+
+UNIFIED_SOURCES += [
+    'nsDragServiceMorphOS.cpp',
+    'nsIdleServiceMorphOS.cpp',
+    'nsSound.cpp',
+    'nsWidgetFactory.cpp',
+]
+
+FINAL_LIBRARY = 'xul'
