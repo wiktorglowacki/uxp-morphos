@@ -61,7 +61,7 @@
 #else
 #define HAVE_ALTIVEC 0
 #endif
-#define HAVE_DCBZL 1
+#define HAVE_DCBZL 0
 #define HAVE_LDBRX 0
 #define HAVE_POWER8 0
 #define HAVE_PPC4XX 0
@@ -204,7 +204,11 @@
 #define HAVE_LSX_INLINE 0
 #define HAVE_LASX_INLINE 0
 #define HAVE_ALIGNED_STACK 1
+#ifdef __powerpc64__
 #define HAVE_FAST_64BIT 1
+#else
+#define HAVE_FAST_64BIT 0
+#endif
 #define HAVE_FAST_CLZ 1
 #define HAVE_FAST_CMOV 0
 #define HAVE_FAST_FLOAT16 0

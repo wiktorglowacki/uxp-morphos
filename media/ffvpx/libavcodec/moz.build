@@ -123,6 +123,11 @@ USE_LIBS += [
      'mozavutil'
 ]
 
+if CONFIG['OS_TARGET'] == 'MorphOS' and CONFIG['GNU_CC']:
+    # Override global -fno-unroll-loops for H.264/VP8/VP9 DSP inner loops
+    # (4x4/8x8/16x16 qpel, chroma MC, IDCT, intra-pred, deblock).
+    CFLAGS += ['-funroll-loops']
+
 include("../ffvpxcommon.mozbuild")
 
 # libavcodec is also shipped with copies of two libavutil tables.  In the
