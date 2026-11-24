@@ -186,6 +186,43 @@ class LModPowTwoI : public LInstructionHelper<1, 1, 0>
     }
 };
 
+// Division or remainder by a constant that is neither zero nor +/- a power of
+// two: a reciprocal multiply. See CodeGeneratorShared::computeDivisionConstants.
+class LDivOrModConstantI : public LInstructionHelper<1, 1, 2>
+{
+    const int32_t denominator_;
+
+  public:
+    LIR_HEADER(DivOrModConstantI)
+
+    LDivOrModConstantI(const LAllocation &lhs, int32_t denominator,
+                       const LDefinition &mult, const LDefinition &dividend)
+      : denominator_(denominator)
+    {
+        setOperand(0, lhs);
+        setTemp(0, mult);
+        setTemp(1, dividend);
+    }
+
+    const LAllocation *numerator() {
+        return getOperand(0);
+    }
+
+    int32_t denominator() const {
+        return denominator_;
+    }
+
+    MBinaryArithInstruction *mir() const {
+        MOZ_ASSERT(mir_->isDiv() || mir_->isMod());
+        return static_cast<MBinaryArithInstruction *>(mir_);
+    }
+    bool canBeNegativeDividend() const {
+        if (mir_->isMod())
+            return mir_->toMod()->canBeNegativeDividend();
+        return mir_->toDiv()->canBeNegativeDividend();
+    }
+};
+
 // Takes a tableswitch with an integer to decide
 class LTableSwitch : public LInstructionHelper<0, 1, 2>
 {

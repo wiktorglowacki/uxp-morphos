@@ -238,7 +238,7 @@ template void MacroAssembler::guardTypeSetMightBeIncomplete(const TemporaryTypeS
                                                             Register obj, Register scratch,
                                                             Label* label);
 
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
 static inline Address
 OffsetTypedArrayAddress(const Address& address, int32_t offset)
 {
@@ -276,7 +276,7 @@ StoreToTypedFloatArray(MacroAssembler& masm, int arrayType, const S& value, cons
 {
     switch (arrayType) {
       case Scalar::Float32:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
       {
         masm.reserveStack(sizeof(uint32_t));
         masm.storeFloat32(value, Address(masm.getStackPointer(), 0));
@@ -289,7 +289,7 @@ StoreToTypedFloatArray(MacroAssembler& masm, int arrayType, const S& value, cons
         break;
 #endif
       case Scalar::Float64:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
       {
         masm.reserveStack(sizeof(double));
         masm.storeDouble(value, Address(masm.getStackPointer(), 0));
@@ -307,7 +307,7 @@ StoreToTypedFloatArray(MacroAssembler& masm, int arrayType, const S& value, cons
     }
 }
 
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
 static void
 LoadTypedFloat32(MacroAssembler& masm, const Address& src, FloatRegister dest, Register temp)
 {
@@ -392,21 +392,21 @@ MacroAssembler::loadFromTypedArray(Scalar::Type arrayType, const T& src, AnyRegi
         load8ZeroExtend(src, dest.gpr());
         break;
       case Scalar::Int16:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         load16SignExtendSwapped(src, dest.gpr());
 #else
         load16SignExtend(src, dest.gpr());
 #endif
         break;
       case Scalar::Uint16:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         load16ZeroExtendSwapped(src, dest.gpr());
 #else
         load16ZeroExtend(src, dest.gpr());
 #endif
         break;
       case Scalar::Int32:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         load32ByteSwapped(src, dest.gpr());
 #else
         load32(src, dest.gpr());
@@ -414,14 +414,14 @@ MacroAssembler::loadFromTypedArray(Scalar::Type arrayType, const T& src, AnyRegi
         break;
       case Scalar::Uint32:
         if (dest.isFloat()) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
             load32ByteSwapped(src, temp);
 #else
             load32(src, temp);
 #endif
             convertUInt32ToDouble(temp, dest.fpu());
         } else {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
             load32ByteSwapped(src, dest.gpr());
 #else
             load32(src, dest.gpr());
@@ -439,7 +439,7 @@ MacroAssembler::loadFromTypedArray(Scalar::Type arrayType, const T& src, AnyRegi
         jump(fail);
         break;
       case Scalar::Float32:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         LoadTypedFloat32(*this, src, dest.fpu(), temp);
 #else
         loadFloat32(src, dest.fpu());
@@ -447,7 +447,7 @@ MacroAssembler::loadFromTypedArray(Scalar::Type arrayType, const T& src, AnyRegi
         canonicalizeFloat(dest.fpu());
         break;
       case Scalar::Float64:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         LoadTypedFloat64(*this, src, dest.fpu(), temp);
 #else
         loadDouble(src, dest.fpu());
@@ -605,7 +605,7 @@ MacroAssembler::loadFromTypedArray(Scalar::Type arrayType, const T& src, const V
         break;
       case Scalar::Uint32:
         // Don't clobber dest when we could fail, instead use temp.
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         load32ByteSwapped(src, temp);
 #else
         load32(src, temp);
@@ -1997,6 +1997,17 @@ MacroAssembler::convertInt32ValueToDouble(const Address& address, Register scrat
 }
 
 void
+MacroAssembler::convertInt32ValueToDouble(ValueOperand val)
+{
+    Label done;
+    branchTestInt32(Assembler::NotEqual, val, &done);
+    unboxInt32(val, val.scratchReg());
+    convertInt32ToDouble(val.scratchReg(), ScratchDoubleReg);
+    boxDouble(ScratchDoubleReg, val);
+    bind(&done);
+}
+
+void
 MacroAssembler::convertValueToFloatingPoint(ValueOperand value, FloatRegister output,
                                             Label* fail, MIRType outputType)
 {
@@ -2583,6 +2594,12 @@ MacroAssembler::icBuildOOLFakeExitFrame(void* fakeReturnAddr, AfterICSaveLive& a
     return buildOOLFakeExitFrame(fakeReturnAddr);
 }
 
+bool
+MacroAssembler::icBuildOOLFakeExitFrame(void* fakeReturnAddr, AutoSaveLiveRegisters& save)
+{
+    return buildOOLFakeExitFrame(fakeReturnAddr);
+}
+
 void
 MacroAssembler::icRestoreLive(LiveRegisterSet& liveRegs, AfterICSaveLive& aic)
 {
@@ -2710,13 +2727,15 @@ MacroAssembler::PushEmptyRooted(VMFunction::RootType rootType)
         MOZ_CRASH("Handle must have root type");
       case VMFunction::RootObject:
       case VMFunction::RootString:
-      case VMFunction::RootPropertyName:
       case VMFunction::RootFunction:
       case VMFunction::RootCell:
         Push(ImmPtr(nullptr));
         break;
       case VMFunction::RootValue:
         Push(UndefinedValue());
+        break;
+      case VMFunction::RootId:
+        Push(ImmWord(JSID_BITS(JSID_VOID)));
         break;
     }
 }
@@ -2730,9 +2749,9 @@ MacroAssembler::popRooted(VMFunction::RootType rootType, Register cellReg,
         MOZ_CRASH("Handle must have root type");
       case VMFunction::RootObject:
       case VMFunction::RootString:
-      case VMFunction::RootPropertyName:
       case VMFunction::RootFunction:
       case VMFunction::RootCell:
+      case VMFunction::RootId:
         Pop(cellReg);
         break;
       case VMFunction::RootValue:

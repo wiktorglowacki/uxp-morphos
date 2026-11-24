@@ -29,6 +29,7 @@
 #include "jit/InstructionReordering.h"
 #include "jit/IonAnalysis.h"
 #include "jit/IonBuilder.h"
+#include "jit/IonIC.h"
 #include "jit/IonOptimizationLevels.h"
 #include "jit/JitcodeMap.h"
 #include "jit/JitCommon.h"
@@ -228,15 +229,24 @@ JitRuntime::initialize(JSContext* cx, AutoLockForExclusiveAccess& lock)
 
     JitContext jctx(cx, nullptr);
 
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: init enter");
+#endif
+
     if (!cx->compartment()->ensureJitCompartmentExists(cx))
         return false;
 
     functionWrappers_ = cx->new_<VMWrapperMap>(cx);
-    if (!functionWrappers_ || !functionWrappers_->init())
+    // MorphOS: pre-size past the ~230 VM wrappers so the table never rehashes
+    // mid-initialisation (the rehash path hangs on this build).
+    if (!functionWrappers_ || !functionWrappers_->init(512))
         return false;
 
     JitSpew(JitSpew_Codegen, "# Emitting profiler exit frame tail stub");
     profilerExitFrameTail_ = generateProfilerExitFrameTailStub(cx);
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: profiler tail");
+#endif
     if (!profilerExitFrameTail_)
         return false;
 
@@ -245,11 +255,17 @@ JitRuntime::initialize(JSContext* cx, AutoLockForExclusiveAccess& lock)
     void* handler = JS_FUNC_TO_DATA_PTR(void*, jit::HandleException);
 
     exceptionTail_ = generateExceptionTailStub(cx, handler);
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: exception tail");
+#endif
     if (!exceptionTail_)
         return false;
 
     JitSpew(JitSpew_Codegen, "# Emitting bailout tail stub");
     bailoutTail_ = generateBailoutTailStub(cx);
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: bailout tail");
+#endif
     if (!bailoutTail_)
         return false;
 
@@ -273,27 +289,42 @@ JitRuntime::initialize(JSContext* cx, AutoLockForExclusiveAccess& lock)
 
         JitSpew(JitSpew_Codegen, "# Emitting bailout handler");
         bailoutHandler_ = generateBailoutHandler(cx);
+#ifdef XP_MORPHOS
+        MorphOSTrace("jr: bailout handler");
+#endif
         if (!bailoutHandler_)
             return false;
 
         JitSpew(JitSpew_Codegen, "# Emitting invalidator");
         invalidator_ = generateInvalidator(cx);
+#ifdef XP_MORPHOS
+        MorphOSTrace("jr: invalidator");
+#endif
         if (!invalidator_)
             return false;
     }
 
     JitSpew(JitSpew_Codegen, "# Emitting sequential arguments rectifier");
     argumentsRectifier_ = generateArgumentsRectifier(cx, &argumentsRectifierReturnAddr_);
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: arguments rectifier");
+#endif
     if (!argumentsRectifier_)
         return false;
 
     JitSpew(JitSpew_Codegen, "# Emitting EnterJIT sequence");
     enterJIT_ = generateEnterJIT(cx, EnterJitOptimized);
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: enterJIT ion");
+#endif
     if (!enterJIT_)
         return false;
 
     JitSpew(JitSpew_Codegen, "# Emitting EnterBaselineJIT sequence");
     enterBaselineJIT_ = generateEnterJIT(cx, EnterJitBaseline);
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: enterJIT baseline");
+#endif
     if (!enterBaselineJIT_)
         return false;
 
@@ -334,13 +365,29 @@ JitRuntime::initialize(JSContext* cx, AutoLockForExclusiveAccess& lock)
 
     JitSpew(JitSpew_Codegen, "# Emitting VM function wrappers");
     for (VMFunction* fun = VMFunction::functions; fun; fun = fun->next) {
-        JitSpew(JitSpew_Codegen, "# VM function wrapper");
+#ifdef XP_MORPHOS
+        { static int sWrapN = 0; ++sWrapN;
+          if (sWrapN <= 400) MorphOSTrace("wlist %d %s", sWrapN, fun->name());
+          MorphOSStage(MORPHOS_STAGE_WRAPPER, (uint32_t)sWrapN); }
+#endif
         if (!generateVMWrapper(cx, *fun))
             return false;
+#ifdef XP_MORPHOS
+        MorphOSStage(MORPHOS_STAGE_WRAPPER_RET, 0);
+#endif
     }
 
+#ifdef XP_MORPHOS
+    MorphOSStage(MORPHOS_STAGE_WRAPPERS_DONE, 0);
+#endif
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: wrappers done");
+#endif
     JitSpew(JitSpew_Codegen, "# Emitting lazy link stub");
     lazyLinkStub_ = generateLazyLinkStub(cx);
+#ifdef XP_MORPHOS
+    MorphOSStage(MORPHOS_STAGE_LAZY_DONE, 0);
+#endif
     if (!lazyLinkStub_)
         return false;
 
@@ -348,6 +395,12 @@ JitRuntime::initialize(JSContext* cx, AutoLockForExclusiveAccess& lock)
     if (!jitcodeGlobalTable_)
         return false;
 
+#ifdef XP_MORPHOS
+    MorphOSStage(MORPHOS_STAGE_INIT_DONE, 0);
+#endif
+#ifdef XP_MORPHOS
+    MorphOSTrace("jr: init done");
+#endif
     return true;
 }
 
@@ -851,6 +904,15 @@ JitCode::togglePreBarriers(bool enabled, ReprotectCode reprotect)
         return;
 
     MaybeAutoWritableJitCode awjc(this, reprotect);
+
+    // One flush for the whole code object instead of one per site: cacheFlush
+    // is dcbst/sync/icbi/sync/isync, and every incremental GC start and end
+    // toggles every site in the object. The nested flush calls become no-ops
+    // inside this range, and the destructor (which runs before awjc puts the
+    // page back to read-only) does the one real flush.
+    AutoFlushICache afc("JitCode::togglePreBarriers");
+    AutoFlushICache::setRange(uintptr_t(code_), bufferSize_);
+
     do {
         size_t offset = reader.readUnsigned();
         CodeLocationLabel loc(this, CodeOffset(offset));
@@ -876,6 +938,8 @@ IonScript::IonScript()
     runtimeSize_(0),
     cacheIndex_(0),
     cacheEntries_(0),
+    icIndex_(0),
+    icEntries_(0),
     safepointIndexOffset_(0),
     safepointIndexEntries_(0),
     safepointsStart_(0),
@@ -906,7 +970,7 @@ IonScript::New(JSContext* cx, RecompileInfo recompileInfo,
                size_t snapshotsListSize, size_t snapshotsRVATableSize,
                size_t recoversSize, size_t bailoutEntries,
                size_t constants, size_t safepointIndices,
-               size_t osiIndices, size_t cacheEntries,
+               size_t osiIndices, size_t cacheEntries, size_t icEntries,
                size_t runtimeSize,  size_t safepointsSize,
                size_t backedgeEntries, size_t sharedStubEntries,
                OptimizationLevel optimizationLevel)
@@ -930,6 +994,7 @@ IonScript::New(JSContext* cx, RecompileInfo recompileInfo,
     size_t paddedSafepointIndicesSize = AlignBytes(safepointIndices * sizeof(SafepointIndex), DataAlignment);
     size_t paddedOsiIndicesSize = AlignBytes(osiIndices * sizeof(OsiIndex), DataAlignment);
     size_t paddedCacheEntriesSize = AlignBytes(cacheEntries * sizeof(uint32_t), DataAlignment);
+    size_t paddedICEntriesSize = AlignBytes(icEntries * sizeof(uint32_t), DataAlignment);
     size_t paddedRuntimeSize = AlignBytes(runtimeSize, DataAlignment);
     size_t paddedSafepointSize = AlignBytes(safepointsSize, DataAlignment);
     size_t paddedBackedgeSize = AlignBytes(backedgeEntries * sizeof(PatchableBackedge), DataAlignment);
@@ -942,6 +1007,7 @@ IonScript::New(JSContext* cx, RecompileInfo recompileInfo,
                    paddedSafepointIndicesSize +
                    paddedOsiIndicesSize +
                    paddedCacheEntriesSize +
+                   paddedICEntriesSize +
                    paddedRuntimeSize +
                    paddedSafepointSize +
                    paddedBackedgeSize +
@@ -960,6 +1026,10 @@ IonScript::New(JSContext* cx, RecompileInfo recompileInfo,
     script->cacheIndex_ = offsetCursor;
     script->cacheEntries_ = cacheEntries;
     offsetCursor += paddedCacheEntriesSize;
+
+    script->icIndex_ = offsetCursor;
+    script->icEntries_ = icEntries;
+    offsetCursor += paddedICEntriesSize;
 
     script->safepointIndexOffset_ = offsetCursor;
     script->safepointIndexEntries_ = safepointIndices;
@@ -1037,6 +1107,9 @@ IonScript::trace(JSTracer* trc)
     // Trace caches so that the JSScript pointer can be updated if moved.
     for (size_t i = 0; i < numCaches(); i++)
         getCacheFromIndex(i).trace(trc);
+
+    for (size_t i = 0; i < numICs(); i++)
+        getICFromIndex(i).trace(trc);
 }
 
 /* static */ void
@@ -1147,6 +1220,18 @@ IonScript::copyCacheEntries(const uint32_t* caches, MacroAssembler& masm)
     // final code address now.
     for (size_t i = 0; i < numCaches(); i++)
         getCacheFromIndex(i).updateBaseAddress(method_, masm);
+}
+
+void
+IonScript::copyICEntries(const uint32_t* icEntries, MacroAssembler& masm)
+{
+    memcpy(icIndex(), icEntries, numICs() * sizeof(uint32_t));
+
+    // Jumps in the caches reflect the offset of those jumps in the compiled
+    // code, not the absolute positions of the jumps. Update according to the
+    // final code address now.
+    for (size_t i = 0; i < numICs(); i++)
+        getICFromIndex(i).updateBaseAddress(method_, masm);
 }
 
 const SafepointIndex*
@@ -1337,6 +1422,13 @@ IonScript::purgeCaches()
     AutoWritableJitCode awjc(method());
     for (size_t i = 0; i < numCaches(); i++)
         getCacheFromIndex(i).reset(DontReprotect);
+}
+
+void
+IonScript::purgeICs(Zone* zone)
+{
+    for (size_t i = 0; i < numICs(); i++)
+        getICFromIndex(i).reset(zone);
 }
 
 void
@@ -3037,7 +3129,7 @@ InvalidateActivation(FreeOp* fop, const JitActivationIterator& activations, bool
           case JitFrame_Rectifier:
             JitSpew(JitSpew_IonInvalidate, "#%" PRIuSIZE " rectifier frame @ %p", frameno, it.fp());
             break;
-          case JitFrame_IonAccessorIC:
+          case JitFrame_IonICCall:
             JitSpew(JitSpew_IonInvalidate, "#%" PRIuSIZE " ion IC getter/setter frame @ %p", frameno, it.fp());
             break;
           case JitFrame_Entry:
@@ -3074,6 +3166,7 @@ InvalidateActivation(FreeOp* fop, const JitActivationIterator& activations, bool
         // prevent lastJump_ from appearing to be a bogus pointer, just
         // in case anyone tries to read it.
         ionScript->purgeCaches();
+        ionScript->purgeICs(script->zone());
         ionScript->purgeOptimizedStubs(script->zone());
 
         // Clean up any pointers from elsewhere in the runtime to this IonScript
@@ -3472,8 +3565,14 @@ AutoFlushICache::~AutoFlushICache()
     PerThreadData* pt = TlsPerThreadData.get();
     MOZ_ASSERT(pt->PerThreadData::autoFlushICache() == this);
 
+#ifdef XP_MORPHOS
+    MorphOSStage(65, (unsigned)(start_ ? (stop_ - start_) : 0));
+#endif
     if (!inhibit_ && start_)
         ExecutableAllocator::cacheFlush((void*)start_, size_t(stop_ - start_));
+#ifdef XP_MORPHOS
+    MorphOSStage(66, 0);
+#endif
 
     JitSpewCont(JitSpew_CacheFlush, "%s%s>", name_, start_ ? "" : " U");
     JitSpewFin(JitSpew_CacheFlush);

@@ -182,14 +182,21 @@ jit::EnterBaselineMethod(JSContext* cx, RunState& state)
 {
     BaselineScript* baseline = state.script()->baselineScript();
 
+#ifdef XP_MORPHOS
+    MorphOSStage(45, 0);
+#endif
     EnterJitData data(cx);
     data.jitcode = baseline->method()->raw();
+
 
     Rooted<GCVector<Value>> vals(cx, GCVector<Value>(cx));
     if (!SetEnterJitData(cx, data, state, &vals))
         return JitExec_Error;
 
     JitExecStatus status = EnterBaseline(cx, data);
+#ifdef XP_MORPHOS
+    MorphOSStage(46, (uint32_t)status);
+#endif
     if (status != JitExec_Ok)
         return status;
 
@@ -258,6 +265,9 @@ jit::EnterBaselineAtBranch(JSContext* cx, InterpreterFrame* fp, jsbytecode* pc)
     TraceLogStartEvent(logger, TraceLogger_Baseline);
 
     JitExecStatus status = EnterBaseline(cx, data);
+#ifdef XP_MORPHOS
+    MorphOSStage(46, (uint32_t)status);
+#endif
     if (status != JitExec_Ok)
         return status;
 
@@ -306,6 +316,9 @@ jit::BaselineCompile(JSContext* cx, JSScript* script, bool forceDebugInstrumenta
 static MethodStatus
 CanEnterBaselineJIT(JSContext* cx, HandleScript script, InterpreterFrame* osrFrame)
 {
+#ifdef XP_MORPHOS
+    MorphOSStage(40, 0);
+#endif
     MOZ_ASSERT(jit::IsBaselineEnabled(cx));
 
     // Skip if the script has been disabled.
@@ -321,22 +334,35 @@ CanEnterBaselineJIT(JSContext* cx, HandleScript script, InterpreterFrame* osrFra
     if (script->hasBaselineScript())
         return Method_Compiled;
 
-    // Check this before calling ensureJitCompartmentExists, so we're less
-    // likely to report OOM in JSRuntime::createJitRuntime.
+    // Check executable-memory pressure before creating the JIT runtime.
     if (!CanLikelyAllocateMoreExecutableMemory())
+        return Method_Skipped;
+
+    // Check the warm-up counter before creating the JIT compartment: the
+    // runtime's VM wrappers are only needed once something is compiled.
+    if (script->incWarmUpCounter() <= JitOptions.baselineWarmUpThreshold)
         return Method_Skipped;
 
     if (!cx->compartment()->ensureJitCompartmentExists(cx))
         return Method_Error;
-
-    // Check script warm-up counter.
-    if (script->incWarmUpCounter() <= JitOptions.baselineWarmUpThreshold)
-        return Method_Skipped;
+#ifdef XP_MORPHOS
+    MorphOSStage(41, 0);
+#endif
 
     // Frames can be marked as debuggee frames independently of its underlying
     // script being a debuggee script, e.g., when performing
     // Debugger.Frame.prototype.eval.
-    return BaselineCompile(cx, script, osrFrame && osrFrame->isDebuggee());
+    MethodStatus st = BaselineCompile(cx, script, osrFrame && osrFrame->isDebuggee());
+#ifdef XP_MORPHOS
+    // Optional compilation must not make interpreted execution fail.
+    if (st == Method_Error && cx->isThrowingOutOfMemory()) {
+        cx->recoverFromOutOfMemory();
+        script->setBaselineScript(cx->runtime(), BASELINE_DISABLED_SCRIPT);
+        st = Method_CantCompile;
+    }
+    MorphOSStage(43, (uint32_t)st);
+#endif
+    return st;
 }
 
 MethodStatus

@@ -389,8 +389,8 @@ void IonCache::trace(JSTracer* trc)
         TraceManuallyBarrieredEdge(trc, &script_, "IonCache::script_");
 }
 
-static void*
-GetReturnAddressToIonCode(JSContext* cx)
+void*
+jit::GetReturnAddressToIonCode(JSContext* cx)
 {
     JitFrameIterator iter(cx);
     MOZ_ASSERT(iter.type() == JitFrame_Exit,
@@ -556,8 +556,8 @@ IsOptimizableArgumentsObjectForGetElem(JSObject* obj, const Value& idval)
     return true;
 }
 
-static bool
-IsCacheableGetPropCallNative(JSObject* obj, JSObject* holder, Shape* shape)
+bool
+jit::IsCacheableGetPropCallNative(JSObject* obj, JSObject* holder, Shape* shape)
 {
     if (!shape || !IsCacheableProtoChainForIonOrCacheIR(obj, holder))
         return false;
@@ -572,6 +572,9 @@ IsCacheableGetPropCallNative(JSObject* obj, JSObject* holder, Shape* shape)
     if (!getter.isNative())
         return false;
 
+    if (getter.isClassConstructor())
+        return false;
+
     // Check for a getter that has jitinfo and whose jitinfo says it's
     // OK with both inner and outer objects.
     if (getter.jitInfo() && !getter.jitInfo()->needsOuterizedThisObject())
@@ -583,8 +586,9 @@ IsCacheableGetPropCallNative(JSObject* obj, JSObject* holder, Shape* shape)
     return !IsWindow(obj);
 }
 
-static bool
-IsCacheableGetPropCallScripted(JSObject* obj, JSObject* holder, Shape* shape)
+bool
+jit::IsCacheableGetPropCallScripted(JSObject* obj, JSObject* holder, Shape* shape,
+                                    bool* isTemporarilyUnoptimizable)
 {
     if (!shape || !IsCacheableProtoChainForIonOrCacheIR(obj, holder))
         return false;
@@ -595,12 +599,21 @@ IsCacheableGetPropCallScripted(JSObject* obj, JSObject* holder, Shape* shape)
     if (!shape->getterValue().toObject().is<JSFunction>())
         return false;
 
-    JSFunction& getter = shape->getterValue().toObject().as<JSFunction>();
-    if (!getter.hasJITCode())
+    // See IsCacheableGetPropCallNative.
+    if (IsWindow(obj))
         return false;
 
-    // See IsCacheableGetPropCallNative.
-    return !IsWindow(obj);
+    JSFunction& getter = shape->getterValue().toObject().as<JSFunction>();
+    if (!getter.hasJITCode()) {
+        if (isTemporarilyUnoptimizable && !getter.isNative())
+            *isTemporarilyUnoptimizable = true;
+        return false;
+    }
+
+    if (getter.isClassConstructor())
+        return false;
+
+    return true;
 }
 
 static bool
@@ -895,6 +908,19 @@ GenerateReadUnboxed(JSContext* cx, IonScript* ion, MacroAssembler& masm,
     }
 }
 
+#if defined(XP_MORPHOS)
+// MorphOS passes class arguments by invisible reference.  These stubs pass
+// the addresses of the stack slots that hold the payloads, so rebuild the
+// Handle objects the C++ helpers expect.
+static bool
+GetterOpThunk(JSContext* cx, JSObject** objp, jsid* idp, Value* vp, GetterOp target)
+{
+    return target(cx, HandleObject::fromMarkedLocation(objp),
+                  HandleId::fromMarkedLocation(idp),
+                  MutableHandleValue::fromMarkedLocation(vp));
+}
+#endif
+
 static bool
 EmitGetterCall(JSContext* cx, MacroAssembler& masm,
                IonCache::StubAttacher& attacher, JSObject* obj,
@@ -974,6 +1000,9 @@ EmitGetterCall(JSContext* cx, MacroAssembler& masm,
         Register argObjReg       = regSet.takeAnyGeneral();
         Register argIdReg        = regSet.takeAnyGeneral();
         Register argVpReg        = regSet.takeAnyGeneral();
+#if defined(XP_MORPHOS)
+        Register argTargetReg    = regSet.takeAnyGeneral();
+#endif
 
         GetterOp target = shape->getterOp();
         MOZ_ASSERT(target);
@@ -1017,7 +1046,13 @@ EmitGetterCall(JSContext* cx, MacroAssembler& masm,
         masm.passABIArg(argObjReg);
         masm.passABIArg(argIdReg);
         masm.passABIArg(argVpReg);
+#if defined(XP_MORPHOS)
+        masm.movePtr(ImmPtr(JS_FUNC_TO_DATA_PTR(void*, target)), argTargetReg);
+        masm.passABIArg(argTargetReg);
+        masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, GetterOpThunk));
+#else
         masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, target));
+#endif
 
         // Test for failure.
         masm.branchIfFalseBool(ReturnReg, masm.exceptionLabel());
@@ -1034,9 +1069,9 @@ EmitGetterCall(JSContext* cx, MacroAssembler& masm,
         JSFunction* target = &shape->getterValue().toObject().as<JSFunction>();
         uint32_t framePushedBefore = masm.framePushed();
 
-        // Construct IonAccessorICFrameLayout.
+        // Construct IonICCallFrameLayout.
         uint32_t descriptor = MakeFrameDescriptor(masm.framePushed(), JitFrame_IonJS,
-                                                  IonAccessorICFrameLayout::Size());
+                                                  IonICCallFrameLayout::Size());
         attacher.pushStubCodePointer(masm);
         masm.Push(Imm32(descriptor));
         masm.Push(ImmPtr(returnAddr));
@@ -1056,7 +1091,7 @@ EmitGetterCall(JSContext* cx, MacroAssembler& masm,
 
         masm.movePtr(ImmGCPtr(target), scratchReg);
 
-        descriptor = MakeFrameDescriptor(argSize + padding, JitFrame_IonAccessorIC,
+        descriptor = MakeFrameDescriptor(argSize + padding, JitFrame_IonICCall,
                                          JitFrameLayout::Size());
         masm.Push(Imm32(0)); // argc
         masm.Push(scratchReg);
@@ -1351,20 +1386,6 @@ CanAttachNativeGetProp(JSContext* cx, const GetPropCache& cache,
     }
 
     return GetPropertyIC::CanAttachNone;
-}
-
-static bool
-EqualStringsHelper(JSString* str1, JSString* str2)
-{
-    MOZ_ASSERT(str1->isAtom());
-    MOZ_ASSERT(!str2->isAtom());
-    MOZ_ASSERT(str1->length() == str2->length());
-
-    JSLinearString* str2Linear = str2->ensureLinear(nullptr);
-    if (!str2Linear)
-        return false;
-
-    return EqualChars(&str1->asLinear(), str2Linear);
 }
 
 static void
@@ -1683,12 +1704,16 @@ PushObjectOpResult(MacroAssembler& masm)
     masm.Push(ImmWord(ObjectOpResult::Uninitialized));
 }
 
+
+#if defined(XP_MORPHOS)
 static bool
-ProxyGetProperty(JSContext* cx, HandleObject proxy, HandleId id, MutableHandleValue vp)
+ProxyGetPropertyThunk(JSContext* cx, JSObject** proxyp, jsid* idp, Value* vp)
 {
-    RootedValue receiver(cx, ObjectValue(*proxy));
-    return Proxy::get(cx, proxy, receiver, id, vp);
+    return ProxyGetProperty(cx, HandleObject::fromMarkedLocation(proxyp),
+                            HandleId::fromMarkedLocation(idp),
+                            MutableHandleValue::fromMarkedLocation(vp));
 }
+#endif
 
 static bool
 EmitCallProxyGet(JSContext* cx, MacroAssembler& masm, IonCache::StubAttacher& attacher,
@@ -1738,7 +1763,11 @@ EmitCallProxyGet(JSContext* cx, MacroAssembler& masm, IonCache::StubAttacher& at
     masm.passABIArg(argProxyReg);
     masm.passABIArg(argIdReg);
     masm.passABIArg(argVpReg);
+#if defined(XP_MORPHOS)
+    masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, ProxyGetPropertyThunk));
+#else
     masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, ProxyGetProperty));
+#endif
 
     // Test for failure.
     masm.branchIfFalseBool(ReturnReg, masm.exceptionLabel());
@@ -2149,8 +2178,8 @@ GetPropertyIC::tryAttachModuleNamespace(JSContext* cx, HandleScript outerScript,
                              JS::TrackedOutcome::ICGetPropStub_ReadSlot);
 }
 
-static bool
-ValueToNameOrSymbolId(JSContext* cx, HandleValue idval, MutableHandleId id, bool* nameOrSymbol)
+bool
+jit::ValueToNameOrSymbolId(JSContext* cx, HandleValue idval, MutableHandleId id, bool* nameOrSymbol)
 {
     *nameOrSymbol = false;
 
@@ -2438,8 +2467,8 @@ SetPropertyIC::attachSetSlot(JSContext* cx, HandleScript outerScript, IonScript*
                              JS::TrackedOutcome::ICSetPropStub_Slot);
 }
 
-static bool
-IsCacheableSetPropCallNative(HandleObject obj, HandleObject holder, HandleShape shape)
+bool
+jit::IsCacheableSetPropCallNative(JSObject* obj, JSObject* holder, Shape* shape)
 {
     if (!shape || !IsCacheableProtoChainForIonOrCacheIR(obj, holder))
         return false;
@@ -2454,14 +2483,18 @@ IsCacheableSetPropCallNative(HandleObject obj, HandleObject holder, HandleShape 
     if (!setter.isNative())
         return false;
 
+    if (setter.isClassConstructor())
+        return false;
+
     if (setter.jitInfo() && !setter.jitInfo()->needsOuterizedThisObject())
         return true;
 
     return !IsWindow(obj);
 }
 
-static bool
-IsCacheableSetPropCallScripted(HandleObject obj, HandleObject holder, HandleShape shape)
+bool
+jit::IsCacheableSetPropCallScripted(JSObject* obj, JSObject* holder, Shape* shape,
+                                    bool* isTemporarilyUnoptimizable)
 {
     if (!shape || !IsCacheableProtoChainForIonOrCacheIR(obj, holder))
         return false;
@@ -2469,9 +2502,26 @@ IsCacheableSetPropCallScripted(HandleObject obj, HandleObject holder, HandleShap
     if (IsWindow(obj))
         return false;
 
-    return shape->hasSetterValue() && shape->setterObject() &&
-           shape->setterObject()->is<JSFunction>() &&
-           shape->setterObject()->as<JSFunction>().hasJITCode();
+    if (!shape->hasSetterValue())
+        return false;
+
+    if (!shape->setterObject() || !shape->setterObject()->is<JSFunction>())
+        return false;
+
+    JSFunction& setter = shape->setterObject()->as<JSFunction>();
+    if (setter.isNative())
+        return false;
+
+    if (!setter.hasJITCode()) {
+        if (isTemporarilyUnoptimizable)
+            *isTemporarilyUnoptimizable = true;
+        return false;
+    }
+
+    if (setter.isClassConstructor())
+        return false;
+
+    return true;
 }
 
 static bool
@@ -2507,6 +2557,16 @@ ReportStrictErrorOrWarning(JSContext* cx, JS::HandleObject obj, JS::HandleId id,
 {
     return result.reportStrictErrorOrWarning(cx, obj, id, strict);
 }
+
+#if defined(XP_MORPHOS)
+static bool
+ReportStrictErrorOrWarningThunk(JSContext* cx, JSObject** objp, jsid* idp, bool strict,
+                                JS::ObjectOpResult* result)
+{
+    return ReportStrictErrorOrWarning(cx, HandleObject::fromMarkedLocation(objp),
+                                      HandleId::fromMarkedLocation(idp), strict, *result);
+}
+#endif
 
 template <class FrameLayout>
 void
@@ -2545,7 +2605,11 @@ EmitObjectOpResultCheck(MacroAssembler& masm, Label* failure, bool strict,
     masm.passABIArg(argIdReg);
     masm.passABIArg(argStrictReg);
     masm.passABIArg(argResultReg);
+#if defined(XP_MORPHOS)
+    masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, ReportStrictErrorOrWarningThunk));
+#else
     masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, ReportStrictErrorOrWarning));
+#endif
     masm.branchIfFalseBool(ReturnReg, failure);
 
     // }
@@ -2560,6 +2624,16 @@ ProxySetProperty(JSContext* cx, HandleObject proxy, HandleId id, HandleValue v, 
     return Proxy::set(cx, proxy, id, v, receiver, result)
            && result.checkStrictErrorOrWarning(cx, proxy, id, strict);
 }
+
+#if defined(XP_MORPHOS)
+static bool
+ProxySetPropertyThunk(JSContext* cx, JSObject** proxyp, jsid* idp, Value* vp, bool strict)
+{
+    return ProxySetProperty(cx, HandleObject::fromMarkedLocation(proxyp),
+                            HandleId::fromMarkedLocation(idp),
+                            HandleValue::fromMarkedLocation(vp), strict);
+}
+#endif
 
 static bool
 EmitCallProxySet(JSContext* cx, MacroAssembler& masm, IonCache::StubAttacher& attacher,
@@ -2618,7 +2692,11 @@ EmitCallProxySet(JSContext* cx, MacroAssembler& masm, IonCache::StubAttacher& at
     masm.passABIArg(argIdReg);
     masm.passABIArg(argValueReg);
     masm.passABIArg(argStrictReg);
+#if defined(XP_MORPHOS)
+    masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, ProxySetPropertyThunk));
+#else
     masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, ProxySetProperty));
+#endif
 
     // Test for error.
     masm.branchIfFalseBool(ReturnReg, masm.exceptionLabel());
@@ -2705,6 +2783,17 @@ SetPropertyIC::attachDOMProxyShadowed(JSContext* cx, HandleScript outerScript, I
     return linkAndAttachStub(cx, masm, attacher, ion, "DOM proxy shadowed set",
                              JS::TrackedOutcome::ICSetPropStub_DOMProxyShadowed);
 }
+
+#if defined(XP_MORPHOS)
+static bool
+SetterOpThunk(JSContext* cx, JSObject** objp, jsid* idp, Value* vp,
+              JS::ObjectOpResult* result, SetterOp target)
+{
+    return target(cx, HandleObject::fromMarkedLocation(objp),
+                  HandleId::fromMarkedLocation(idp),
+                  MutableHandleValue::fromMarkedLocation(vp), *result);
+}
+#endif
 
 static bool
 GenerateCallSetter(JSContext* cx, IonScript* ion, MacroAssembler& masm,
@@ -2834,6 +2923,9 @@ GenerateCallSetter(JSContext* cx, IonScript* ion, MacroAssembler& masm,
         // We can just reuse the "object" register for argObjReg
         Register argObjReg       = object;
         Register argIdReg        = regSet.takeAnyGeneral();
+#if defined(XP_MORPHOS)
+        Register argTargetReg    = regSet.takeAnyGeneral();
+#endif
         masm.moveStackPtrTo(argValueReg);
 
         // push canonical jsid from shape instead of propertyname.
@@ -2856,7 +2948,13 @@ GenerateCallSetter(JSContext* cx, IonScript* ion, MacroAssembler& masm,
         masm.passABIArg(argIdReg);
         masm.passABIArg(argValueReg);
         masm.passABIArg(argResultReg);
+#if defined(XP_MORPHOS)
+        masm.movePtr(ImmPtr(JS_FUNC_TO_DATA_PTR(void*, target)), argTargetReg);
+        masm.passABIArg(argTargetReg);
+        masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, SetterOpThunk));
+#else
         masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, target));
+#endif
 
         // Test for error.
         masm.branchIfFalseBool(ReturnReg, masm.exceptionLabel());
@@ -2877,9 +2975,9 @@ GenerateCallSetter(JSContext* cx, IonScript* ion, MacroAssembler& masm,
         JSFunction* target = &shape->setterValue().toObject().as<JSFunction>();
         uint32_t framePushedBefore = masm.framePushed();
 
-        // Construct IonAccessorICFrameLayout.
+        // Construct IonICCallFrameLayout.
         uint32_t descriptor = MakeFrameDescriptor(masm.framePushed(), JitFrame_IonJS,
-                                                  IonAccessorICFrameLayout::Size());
+                                                  IonICCallFrameLayout::Size());
         attacher.pushStubCodePointer(masm);
         masm.Push(Imm32(descriptor));
         masm.Push(ImmPtr(returnAddr));
@@ -2901,7 +2999,7 @@ GenerateCallSetter(JSContext* cx, IonScript* ion, MacroAssembler& masm,
 
         masm.movePtr(ImmGCPtr(target), tempReg);
 
-        descriptor = MakeFrameDescriptor(argSize + padding, JitFrame_IonAccessorIC,
+        descriptor = MakeFrameDescriptor(argSize + padding, JitFrame_IonICCall,
                                          JitFrameLayout::Size());
         masm.Push(Imm32(1)); // argc
         masm.Push(tempReg);
@@ -4058,9 +4156,10 @@ GetPropertyIC::canAttachTypedOrUnboxedArrayElement(JSObject* obj, const Value& i
     if (idval.isInt32()) {
         index = idval.toInt32();
     } else {
-        index = GetIndexFromString(idval.toString());
-        if (index == UINT32_MAX)
+        int32_t indexInt32 = GetIndexFromString(idval.toString());
+        if (indexInt32 < 0)
             return false;
+        index = indexInt32;
     }
 
     if (obj->is<TypedArrayObject>()) {
@@ -4107,7 +4206,7 @@ GenerateGetTypedOrUnboxedArrayElement(JSContext* cx, MacroAssembler& masm,
 
     Register indexReg = tmpReg;
     if (idval.isString()) {
-        MOZ_ASSERT(GetIndexFromString(idval.toString()) != UINT32_MAX);
+        MOZ_ASSERT(GetIndexFromString(idval.toString()) >= 0);
 
         if (index.constant()) {
             MOZ_ASSERT(idval == index.value());
@@ -4142,7 +4241,7 @@ GenerateGetTypedOrUnboxedArrayElement(JSContext* cx, MacroAssembler& masm,
             ignore.add(indexReg);
             masm.PopRegsInMaskIgnore(save, ignore);
 
-            masm.branch32(Assembler::Equal, indexReg, Imm32(UINT32_MAX), &failures);
+            masm.branchTest32(Assembler::Signed, indexReg, indexReg, &failures);
         }
     } else {
         MOZ_ASSERT(idval.isInt32());

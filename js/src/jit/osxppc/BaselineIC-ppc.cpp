@@ -73,9 +73,11 @@ ICCompare_Double::Compiler::generateStubCode(MacroAssembler &masm)
 
 // ICBinaryArith_Int32
 
+// The arithmetic above must be emitted with Rc set (addo./subfo./mullwo./
+// divwo.), so that CR0[SO] reports XER[SO]; ma_checkOverflow() then only reads
+// the XER on the cold path.  See MacroAssembler-ppc.cpp.
 #define PPC_BC_O(x) {\
-	masm.x_mcrxr(cr0);\
-	bo_##x = masm._bc(0, Assembler::GreaterThan);\
+	masm.ma_checkOverflow(&x);\
 }
 
 bool
@@ -90,15 +92,17 @@ ICBinaryArith_Int32::Compiler::generateStubCode(MacroAssembler &masm)
 
     Register scratchReg = R2.payloadReg();
 
-    BufferOffset bo_failure1, bo_failure2, bo_failure3, bo_failure4, bo_failure5,
-    	bo_failure6, bo_failure7, bo_failure8, bo_failure9;
+    // The overflow sites branch to a Label (ma_checkOverflow() emits two
+    // branches, so one BufferOffset cannot describe the site any more).
+    Label failure1, failure2, failure3, failure5;
+    BufferOffset bo_failure4, bo_failure6, bo_failure7, bo_failure8, bo_failure9;
     switch(op_) {
       // Because this can overflow, we must use the overflow-enabled math
       // instructions. (Hi, TraceMonkey!)
       // However, we can try to optimize for the non-failure case, if we
       // think that's very likely (probably not for div).
       case JSOP_ADD:
-        masm.addo(scratchReg, R0.payloadReg(), R1.payloadReg());
+        masm.addo_rc(scratchReg, R0.payloadReg(), R1.payloadReg());
 
         // Just jump to failure on overflow.  R0 and R1 are preserved,
         // so we can just jump to the next stub.
@@ -111,13 +115,13 @@ ICBinaryArith_Int32::Compiler::generateStubCode(MacroAssembler &masm)
         break;
       case JSOP_SUB:
         // Remember that subfo has weird operand order.
-        masm.subfo(scratchReg, R1.payloadReg(), R0.payloadReg()); // D=B-A
+        masm.subfo_rc(scratchReg, R1.payloadReg(), R0.payloadReg()); // D=B-A
         PPC_BC_O(failure2);
         
         masm.x_mr(R0.payloadReg(), scratchReg);
         break;
       case JSOP_MUL: {
-        masm.mullwo(scratchReg, R0.payloadReg(), R1.payloadReg());
+        masm.mullwo_rc(scratchReg, R0.payloadReg(), R1.payloadReg());
         // If zero, it could be -0.
         masm.cmpwi(cr1, scratchReg, 0);
         PPC_BC_O(failure3);
@@ -149,7 +153,7 @@ ICBinaryArith_Int32::Compiler::generateStubCode(MacroAssembler &masm)
 
         // Passed. Continue with the division.
         PPC_BB(ok);
-        masm.divwo(scratchReg, R0.payloadReg(), R1.payloadReg());
+        masm.divwo_rc(scratchReg, R0.payloadReg(), R1.payloadReg());
         PPC_BC_O(failure5);
         
         // We need to check the remainder to know if the result is not
@@ -222,11 +226,11 @@ ICBinaryArith_Int32::Compiler::generateStubCode(MacroAssembler &masm)
     EmitReturnFromIC(masm);
 
     PPC_BB(failure);
-    PPC_BB(failure1);
-    PPC_BB(failure2);
-    PPC_BB(failure3);
+    masm.bind(&failure1);
+    masm.bind(&failure2);
+    masm.bind(&failure3);
     PPC_BB(failure4);
-    PPC_BB(failure5);
+    masm.bind(&failure5);
     PPC_BB(failure6);
     PPC_BB(failure7);
     PPC_BB(failure8);
@@ -256,7 +260,7 @@ ICUnaryArith_Int32::Compiler::generateStubCode(MacroAssembler &masm)
       case JSOP_NEG:
         // Guard against 0 and MIN_INT, since both result in a double.
         masm.cmplwi(cr0, R0.payloadReg(), 0);
-        masm.x_li32(r0, 0x7fffffff);
+        masm.x_li32(r0, 0x80000000);
         masm.cmplw(cr1, R0.payloadReg(), r0);
         masm.cror(2, 2, 6);
         bo_failure2 = masm._bc(0, Assembler::Equal);

@@ -29,6 +29,7 @@
 #include "jit/BaselineCompiler.h"
 #include "jit/IonBuilder.h"
 #include "jit/IonCaches.h"
+#include "jit/IonIC.h"
 #include "jit/IonOptimizationLevels.h"
 #include "jit/JitcodeMap.h"
 #include "jit/JitSpewer.h"
@@ -114,6 +115,40 @@ class OutOfLineUpdateCache :
 #undef VISIT_CACHE_FUNCTION
 };
 
+class OutOfLineICFallback : public OutOfLineCodeBase<CodeGenerator>
+{
+  private:
+    LInstruction* lir_;
+    size_t cacheIndex_;
+    size_t cacheInfoIndex_;
+
+  public:
+    OutOfLineICFallback(LInstruction* lir, size_t cacheIndex, size_t cacheInfoIndex)
+      : lir_(lir),
+        cacheIndex_(cacheIndex),
+        cacheInfoIndex_(cacheInfoIndex)
+    { }
+
+    void bind(MacroAssembler* masm) {
+        // The binding of the initial jump is done in
+        // CodeGenerator::visitOutOfLineICFallback.
+    }
+
+    size_t cacheIndex() const {
+        return cacheIndex_;
+    }
+    size_t cacheInfoIndex() const {
+        return cacheInfoIndex_;
+    }
+    LInstruction* lir() const {
+        return lir_;
+    }
+
+    void accept(CodeGenerator* codegen) {
+        codegen->visitOutOfLineICFallback(this);
+    }
+};
+
 // This function is declared here because it needs to instantiate an
 // OutOfLineUpdateCache, but we want to keep it visible inside the
 // CodeGeneratorShared such as we can specialize inline caches in function of
@@ -142,6 +177,36 @@ CodeGeneratorShared::addCache(LInstruction* lir, size_t cacheIndex)
 }
 
 void
+CodeGeneratorShared::addIC(LInstruction* lir, size_t cacheIndex)
+{
+    if (cacheIndex == SIZE_MAX) {
+        masm.setOOM();
+        return;
+    }
+
+    DataPtr<IonIC> cache(this, cacheIndex);
+    MInstruction* mir = lir->mirRaw()->toInstruction();
+    if (mir->resumePoint()) {
+        cache->setScriptedLocation(mir->block()->info().script(),
+                                   mir->resumePoint()->pc());
+    } else {
+        cache->setIdempotent();
+    }
+
+    Register temp = cache->scratchRegisterForEntryJump();
+    icInfo_.back().icOffsetForJump = masm.movWithPatch(ImmWord(-1), temp);
+    masm.jump(Address(temp, 0));
+
+    MOZ_ASSERT(!icInfo_.empty());
+
+    OutOfLineICFallback* ool = new(alloc()) OutOfLineICFallback(lir, cacheIndex, icInfo_.length() - 1);
+    addOutOfLineCode(ool, mir);
+
+    masm.bind(ool->rejoin());
+    cache->setRejoinLabel(CodeOffset(ool->rejoin()->offset()));
+}
+
+void
 CodeGenerator::visitOutOfLineCache(OutOfLineUpdateCache* ool)
 {
     DataPtr<IonCache> cache(this, ool->getCacheIndex());
@@ -152,6 +217,51 @@ CodeGenerator::visitOutOfLineCache(OutOfLineUpdateCache* ool)
 
     // Dispatch to ICs' accept functions.
     cache->accept(this, ool);
+}
+
+typedef bool (*IonGetPropertyICFn)(JSContext*, HandleScript, IonGetPropertyIC*, HandleValue, HandleValue,
+                                   MutableHandleValue);
+const VMFunction IonGetPropertyICInfo =
+    FunctionInfo<IonGetPropertyICFn>(IonGetPropertyIC::update, "IonGetPropertyIC::update");
+
+void
+CodeGenerator::visitOutOfLineICFallback(OutOfLineICFallback* ool)
+{
+    LInstruction* lir = ool->lir();
+    size_t cacheIndex = ool->cacheIndex();
+    size_t cacheInfoIndex = ool->cacheInfoIndex();
+
+    DataPtr<IonIC> ic(this, cacheIndex);
+
+    // Register the location of the OOL path in the IC.
+    ic->setFallbackLabel(masm.labelForPatch());
+
+    switch (ic->kind()) {
+      case CacheKind::GetProp:
+      case CacheKind::GetElem: {
+        IonGetPropertyIC* getPropIC = ic->asGetPropertyIC();
+
+        saveLive(lir);
+
+        pushArg(getPropIC->id());
+        pushArg(getPropIC->value());
+        icInfo_[cacheInfoIndex].icOffsetForPush = pushArgWithPatch(ImmWord(-1));
+        pushArg(ImmGCPtr(gen->info().script()));
+
+        callVM(IonGetPropertyICInfo, lir);
+
+        StoreValueTo(getPropIC->output()).generate(this);
+        restoreLiveIgnore(lir, StoreValueTo(getPropIC->output()).clobbered());
+
+        masm.jump(ool->rejoin());
+        return;
+      }
+      case CacheKind::GetName:
+      case CacheKind::SetProp:
+      case CacheKind::SetElem:
+        MOZ_CRASH("Baseline-specific cache");
+    }
+    MOZ_CRASH();
 }
 
 StringObject*
@@ -970,7 +1080,11 @@ CodeGenerator::visitValueToString(LValueToString* lir)
 
     // Symbol
     if (lir->mir()->input()->mightBeType(MIRType::Symbol)) {
-        masm.branchTestSymbol(Assembler::Equal, tag, ool->entry());
+        // Bail.
+        MOZ_ASSERT(lir->mir()->fallible());
+        Label bail;
+        masm.branchTestSymbol(Assembler::Equal, tag, &bail);
+        bailoutFrom(&bail, lir->snapshot());
     }
 
     // BigInt
@@ -3904,7 +4018,9 @@ CodeGenerator::visitCallNative(LCallNative* call)
 
     markSafepointAt(safepointOffset, call);
 
+#ifdef JS_TRACE_LOGGING
     emitTracelogStartEvent(TraceLogger_Call);
+#endif
 
     // Construct and execute call.
     masm.setupUnalignedABICall(tempReg);
@@ -3920,7 +4036,9 @@ CodeGenerator::visitCallNative(LCallNative* call)
     ensureOsiSpace();
     masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, native));
 
+#ifdef JS_TRACE_LOGGING
     emitTracelogStopEvent(TraceLogger_Call);
+#endif
 
     // Test for failure.
     masm.branchIfFalseBool(ReturnReg, masm.failureLabel());
@@ -4031,6 +4149,14 @@ CodeGenerator::visitCallDOMNative(LCallDOMNative* call)
     uint32_t safepointOffset = masm.buildFakeExitFrame(argJSContext);
     masm.enterFakeExitFrame(IonDOMMethodExitFrameLayoutToken);
 
+#if defined(XP_MORPHOS) && defined(JS_CODEGEN_PPC_OSX)
+    // HandleObject indirection word, below the exit frame so the frame
+    // layout stays intact.
+    masm.reserveStack(sizeof(void*));
+    masm.storePtr(argObj, Address(masm.getStackPointer(), 0));
+    masm.addi(argObj, masm.getStackPointer(), 0);
+#endif
+
     markSafepointAt(safepointOffset, call);
 
     // Construct and execute call.
@@ -4045,15 +4171,22 @@ CodeGenerator::visitCallDOMNative(LCallDOMNative* call)
     ensureOsiSpace();
     masm.callWithABI(JS_FUNC_TO_DATA_PTR(void*, target->jitInfo()->method));
 
+#if defined(XP_MORPHOS) && defined(JS_CODEGEN_PPC_OSX)
+    const int32_t morphosDomArgWords = sizeof(void*);
+#else
+    const int32_t morphosDomArgWords = 0;
+#endif
     if (target->jitInfo()->isInfallible) {
-        masm.loadValue(Address(masm.getStackPointer(), IonDOMMethodExitFrameLayout::offsetOfResult()),
+        masm.loadValue(Address(masm.getStackPointer(),
+                               IonDOMMethodExitFrameLayout::offsetOfResult() + morphosDomArgWords),
                        JSReturnOperand);
     } else {
         // Test for failure.
         masm.branchIfFalseBool(ReturnReg, masm.exceptionLabel());
 
         // Load the outparam vp[0] into output register(s).
-        masm.loadValue(Address(masm.getStackPointer(), IonDOMMethodExitFrameLayout::offsetOfResult()),
+        masm.loadValue(Address(masm.getStackPointer(),
+                               IonDOMMethodExitFrameLayout::offsetOfResult() + morphosDomArgWords),
                        JSReturnOperand);
     }
 
@@ -4061,7 +4194,7 @@ CodeGenerator::visitCallDOMNative(LCallDOMNative* call)
     // is no need for leaveFakeExitFrame.
 
     // Move the StackPointer back to its original location, unwinding the native exit frame.
-    masm.adjustStack(IonDOMMethodExitFrameLayout::Size() - unusedStack);
+    masm.adjustStack(IonDOMMethodExitFrameLayout::Size() + morphosDomArgWords - unusedStack);
     MOZ_ASSERT(masm.framePushed() == initialStack);
 }
 
@@ -4549,6 +4682,10 @@ CodeGenerator::emitApplyGeneric(T* apply)
 
     // Guard that calleereg is an interpreted function with a JSScript.
     masm.branchIfFunctionHasNoScript(calleereg, &invoke);
+
+    // Guard that calleereg is not a class constructor.
+    masm.branchFunctionKind(Assembler::Equal, JSFunction::ClassConstructor,
+                            calleereg, objreg, &invoke);
 
     // Knowing that calleereg is a non-native function, load the JSScript.
     masm.loadPtr(Address(calleereg, JSFunction::offsetOfNativeOrScript()), objreg);
@@ -7904,6 +8041,25 @@ CodeGenerator::visitFromCodePoint(LFromCodePoint* lir)
     masm.bind(ool->rejoin());
 }
 
+typedef JSString* (*StringToLowerCaseFn)(JSContext*, HandleString);
+static const VMFunction StringToLowerCaseInfo =
+    FunctionInfo<StringToLowerCaseFn>(js::StringToLowerCase, "StringToLowerCase");
+
+typedef JSString* (*StringToUpperCaseFn)(JSContext*, HandleString);
+static const VMFunction StringToUpperCaseInfo =
+    FunctionInfo<StringToUpperCaseFn>(js::StringToUpperCase, "StringToUpperCase");
+
+void
+CodeGenerator::visitStringConvertCase(LStringConvertCase* lir)
+{
+    pushArg(ToRegister(lir->string()));
+
+    if (lir->mir()->mode() == MStringConvertCase::LowerCase)
+        callVM(StringToLowerCaseInfo, lir);
+    else
+        callVM(StringToUpperCaseInfo, lir);
+}
+
 void
 CodeGenerator::visitSinCos(LSinCos *lir)
 {
@@ -8204,10 +8360,11 @@ class OutOfLineStoreElementHole : public OutOfLineCodeBase<CodeGenerator>
 {
     LInstruction* ins_;
     Label rejoinStore_;
+    bool strict_;
 
   public:
-    explicit OutOfLineStoreElementHole(LInstruction* ins)
-      : ins_(ins)
+    explicit OutOfLineStoreElementHole(LInstruction* ins, bool strict)
+      : ins_(ins), strict_(strict)
     {
         MOZ_ASSERT(ins->isStoreElementHoleV() || ins->isStoreElementHoleT() ||
                    ins->isFallibleStoreElementV() || ins->isFallibleStoreElementT());
@@ -8221,6 +8378,9 @@ class OutOfLineStoreElementHole : public OutOfLineCodeBase<CodeGenerator>
     }
     Label* rejoinStore() {
         return &rejoinStore_;
+    }
+    bool strict() const {
+        return strict_;
     }
 };
 
@@ -8310,7 +8470,8 @@ CodeGenerator::emitStoreElementHoleT(T* lir)
     static_assert(std::is_same_v<T, LStoreElementHoleT> || std::is_same_v<T, LFallibleStoreElementT>,
                   "emitStoreElementHoleT called with unexpected argument type");
 
-    OutOfLineStoreElementHole* ool = new(alloc()) OutOfLineStoreElementHole(lir);
+    OutOfLineStoreElementHole* ool =
+        new(alloc()) OutOfLineStoreElementHole(lir, current->mir()->strict());
     addOutOfLineCode(ool, lir->mir());
 
     Register obj = ToRegister(lir->object());
@@ -8369,7 +8530,8 @@ CodeGenerator::emitStoreElementHoleV(T* lir)
     static_assert(std::is_same_v<T, LStoreElementHoleV> || std::is_same_v<T, LFallibleStoreElementV>,
                   "emitStoreElementHoleV called with unexpected parameter type");
 
-    OutOfLineStoreElementHole* ool = new(alloc()) OutOfLineStoreElementHole(lir);
+    OutOfLineStoreElementHole* ool =
+        new(alloc()) OutOfLineStoreElementHole(lir, current->mir()->strict());
     addOutOfLineCode(ool, lir->mir());
 
     Register obj = ToRegister(lir->object());
@@ -8621,7 +8783,7 @@ CodeGenerator::visitOutOfLineStoreElementHole(OutOfLineStoreElementHole* ool)
     masm.bind(&callStub);
     saveLive(ins);
 
-    pushArg(Imm32(current->mir()->strict()));
+    pushArg(Imm32(ool->strict()));
     pushArg(value);
     if (index->isConstant())
         pushArg(Imm32(ToInt32(index)));
@@ -9445,6 +9607,7 @@ CodeGenerator::generateWasm(wasm::SigIdDesc sigId, wasm::TrapOffset trapOffset,
     MOZ_ASSERT(safepointIndices_.empty());
     MOZ_ASSERT(osiIndices_.empty());
     MOZ_ASSERT(cacheList_.empty());
+    MOZ_ASSERT(icList_.empty());
     MOZ_ASSERT(safepoints_.size() == 0);
     MOZ_ASSERT(!scriptCounts_);
     return true;
@@ -9551,22 +9714,22 @@ CodeGenerator::linkSharedStubs(JSContext* cx)
 
         switch (sharedStubs_[i].kind) {
           case ICStub::Kind::BinaryArith_Fallback: {
-            ICBinaryArith_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonMonkey);
+            ICBinaryArith_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonSharedIC);
             stub = stubCompiler.getStub(&stubSpace_);
             break;
           }
           case ICStub::Kind::UnaryArith_Fallback: {
-            ICUnaryArith_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonMonkey);
+            ICUnaryArith_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonSharedIC);
             stub = stubCompiler.getStub(&stubSpace_);
             break;
           }
           case ICStub::Kind::Compare_Fallback: {
-            ICCompare_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonMonkey);
+            ICCompare_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonSharedIC);
             stub = stubCompiler.getStub(&stubSpace_);
             break;
           }
           case ICStub::Kind::GetProp_Fallback: {
-            ICGetProp_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonMonkey);
+            ICGetProp_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonSharedIC);
             stub = stubCompiler.getStub(&stubSpace_);
             break;
           }
@@ -9577,12 +9740,12 @@ CodeGenerator::linkSharedStubs(JSContext* cx)
             if (!group)
                 return false;
 
-            ICNewArray_Fallback::Compiler stubCompiler(cx, group, ICStubCompiler::Engine::IonMonkey);
+            ICNewArray_Fallback::Compiler stubCompiler(cx, group, ICStubCompiler::Engine::IonSharedIC);
             stub = stubCompiler.getStub(&stubSpace_);
             break;
           }
           case ICStub::Kind::NewObject_Fallback: {
-            ICNewObject_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonMonkey);
+            ICNewObject_Fallback::Compiler stubCompiler(cx, ICStubCompiler::Engine::IonSharedIC);
             stub = stubCompiler.getStub(&stubSpace_);
             break;
           }
@@ -9659,7 +9822,7 @@ CodeGenerator::link(JSContext* cx, CompilerConstraintList* constraints)
                        snapshots_.listSize(), snapshots_.RVATableSize(),
                        recovers_.size(), bailouts_.length(), graph.numConstants(),
                        safepointIndices_.length(), osiIndices_.length(),
-                       cacheList_.length(), runtimeData_.length(),
+                       cacheList_.length(), icList_.length(), runtimeData_.length(),
                        safepoints_.size(), patchableBackedges_.length(),
                        sharedStubs_.length(), optimizationLevel);
     if (!ionScript)
@@ -9835,6 +9998,18 @@ CodeGenerator::link(JSContext* cx, CompilerConstraintList* constraints)
         ionScript->copyRuntimeData(&runtimeData_[0]);
     if (cacheList_.length())
         ionScript->copyCacheEntries(&cacheList_[0], masm);
+    if (icList_.length())
+        ionScript->copyICEntries(&icList_[0], masm);
+
+    for (size_t i = 0; i < icInfo_.length(); i++) {
+        IonIC& ic = ionScript->getICFromIndex(i);
+        Assembler::PatchDataWithValueCheck(CodeLocationLabel(code, icInfo_[i].icOffsetForJump),
+                                           ImmPtr(ic.codeRawPtr()),
+                                           ImmPtr((void*)-1));
+        Assembler::PatchDataWithValueCheck(CodeLocationLabel(code, icInfo_[i].icOffsetForPush),
+                                           ImmPtr(&ic),
+                                           ImmPtr((void*)-1));
+    }
 
     JitSpew(JitSpew_Codegen, "Created IonScript %p (raw %p)",
             (void*) ionScript, (void*) code->raw());
@@ -10149,12 +10324,28 @@ CodeGenerator::visitNameIC(OutOfLineUpdateCache* ool, DataPtr<NameIC>& ic)
 }
 
 void
-CodeGenerator::addGetPropertyCache(LInstruction* ins, LiveRegisterSet liveRegs, Register objReg,
-                                   const ConstantOrRegister& id, TypedOrValueRegister output,
-                                   bool monitoredResult, bool allowDoubleResult,
-                                   jsbytecode* profilerLeavePc)
+CodeGenerator::addGetPropertyCache(LInstruction* ins, LiveRegisterSet liveRegs,
+                                   TypedOrValueRegister value, const ConstantOrRegister& id,
+                                   TypedOrValueRegister output,
+                                   Register maybeTemp, bool monitoredResult,
+                                   bool allowDoubleResult, jsbytecode* profilerLeavePc)
 {
-    GetPropertyIC cache(liveRegs, objReg, id, output, monitoredResult, allowDoubleResult);
+    if (EnableIonCacheIR) {
+        CacheKind kind = CacheKind::GetElem;
+        if (id.constant() && id.value().isString()) {
+            JSString* idString = id.value().toString();
+            uint32_t dummy;
+            if (idString->isAtom() && !idString->asAtom().isIndex(&dummy))
+                kind = CacheKind::GetProp;
+        }
+        IonGetPropertyIC cache(kind, liveRegs, value, id, output, maybeTemp, monitoredResult,
+                               allowDoubleResult);
+        addIC(ins, allocateIC(cache));
+        return;
+    }
+
+    MOZ_ASSERT(value.hasTyped() && value.type() == MIRType::Object);
+    GetPropertyIC cache(liveRegs, value.typedReg().gpr(), id, output, monitoredResult, allowDoubleResult);
     cache.setProfilerLeavePC(profilerLeavePc);
     addCache(ins, allocateCache(cache));
 }
@@ -10190,12 +10381,14 @@ void
 CodeGenerator::visitGetPropertyCacheV(LGetPropertyCacheV* ins)
 {
     LiveRegisterSet liveRegs = ins->safepoint()->liveRegs();
-    Register objReg = ToRegister(ins->getOperand(0));
+    TypedOrValueRegister value =
+        toConstantOrRegister(ins, LGetPropertyCacheV::Value, ins->mir()->value()->type()).reg();
     ConstantOrRegister id = toConstantOrRegister(ins, LGetPropertyCacheV::Id, ins->mir()->idval()->type());
     bool monitoredResult = ins->mir()->monitoredResult();
     TypedOrValueRegister output = TypedOrValueRegister(GetValueOutput(ins));
+    Register maybeTemp = ins->temp()->isBogusTemp() ? InvalidReg : ToRegister(ins->temp());
 
-    addGetPropertyCache(ins, liveRegs, objReg, id, output, monitoredResult,
+    addGetPropertyCache(ins, liveRegs, value, id, output, maybeTemp, monitoredResult,
                         ins->mir()->allowDoubleResult(), ins->mir()->profilerLeavePc());
 }
 
@@ -10203,12 +10396,14 @@ void
 CodeGenerator::visitGetPropertyCacheT(LGetPropertyCacheT* ins)
 {
     LiveRegisterSet liveRegs = ins->safepoint()->liveRegs();
-    Register objReg = ToRegister(ins->getOperand(0));
+    TypedOrValueRegister value =
+        toConstantOrRegister(ins, LGetPropertyCacheV::Value, ins->mir()->value()->type()).reg();
     ConstantOrRegister id = toConstantOrRegister(ins, LGetPropertyCacheT::Id, ins->mir()->idval()->type());
     bool monitoredResult = ins->mir()->monitoredResult();
     TypedOrValueRegister output(ins->mir()->type(), ToAnyRegister(ins->getDef(0)));
+    Register maybeTemp = ins->temp()->isBogusTemp() ? InvalidReg : ToRegister(ins->temp());
 
-    addGetPropertyCache(ins, liveRegs, objReg, id, output, monitoredResult,
+    addGetPropertyCache(ins, liveRegs, value, id, output, maybeTemp, monitoredResult,
                         ins->mir()->allowDoubleResult(), ins->mir()->profilerLeavePc());
 }
 
@@ -11402,6 +11597,12 @@ CodeGenerator::visitGetDOMProperty(LGetDOMProperty* ins)
 
     masm.checkStackAlignment();
 
+#if defined(XP_MORPHOS) && defined(JS_CODEGEN_PPC_OSX)
+    // MorphOS passes class arguments by invisible reference.  Reserve one
+    // word for the HandleObject indirection and one for JSJitGetterCallArgs.
+    masm.reserveStack(2 * sizeof(void*));
+#endif
+
     // Make space for the outparam.  Pre-initialize it to UndefinedValue so we
     // can trace it at GC time.
     masm.Push(UndefinedValue());
@@ -11416,6 +11617,14 @@ CodeGenerator::visitGetDOMProperty(LGetDOMProperty* ins)
 
     // Rooting will happen at GC time.
     masm.moveStackPtrTo(ObjectReg);
+
+#if defined(XP_MORPHOS) && defined(JS_CODEGEN_PPC_OSX)
+    // thisObj at sp+0, the result Value at sp+4, the two words above them.
+    masm.storePtr(ObjectReg, Address(masm.getStackPointer(), 12));
+    masm.addi(ObjectReg, masm.getStackPointer(), 12);
+    masm.storePtr(ValueReg, Address(masm.getStackPointer(), 16));
+    masm.addi(ValueReg, masm.getStackPointer(), 16);
+#endif
 
     uint32_t safepointOffset = masm.buildFakeExitFrame(JSContextReg);
     masm.enterFakeExitFrame(IonDOMExitFrameLayoutGetterToken);
@@ -11442,7 +11651,11 @@ CodeGenerator::visitGetDOMProperty(LGetDOMProperty* ins)
         masm.loadValue(Address(masm.getStackPointer(), IonDOMExitFrameLayout::offsetOfResult()),
                        JSReturnOperand);
     }
+#if defined(XP_MORPHOS) && defined(JS_CODEGEN_PPC_OSX)
+    masm.adjustStack(IonDOMExitFrameLayout::Size() + 2 * sizeof(void*));
+#else
     masm.adjustStack(IonDOMExitFrameLayout::Size());
+#endif
 
     masm.bind(&haveValue);
 
@@ -11492,6 +11705,11 @@ CodeGenerator::visitSetDOMProperty(LSetDOMProperty* ins)
 
     masm.checkStackAlignment();
 
+#if defined(XP_MORPHOS) && defined(JS_CODEGEN_PPC_OSX)
+    // As in the getter: one word for HandleObject, one for JSJitSetterCallArgs.
+    masm.reserveStack(2 * sizeof(void*));
+#endif
+
     // Push the argument. Rooting will happen at GC time.
     ValueOperand argVal = ToValue(ins, LSetDOMProperty::Value);
     masm.Push(argVal);
@@ -11506,6 +11724,13 @@ CodeGenerator::visitSetDOMProperty(LSetDOMProperty* ins)
 
     // Rooting will happen at GC time.
     masm.moveStackPtrTo(ObjectReg);
+
+#if defined(XP_MORPHOS) && defined(JS_CODEGEN_PPC_OSX)
+    masm.storePtr(ObjectReg, Address(masm.getStackPointer(), 12));
+    masm.addi(ObjectReg, masm.getStackPointer(), 12);
+    masm.storePtr(ValueReg, Address(masm.getStackPointer(), 16));
+    masm.addi(ValueReg, masm.getStackPointer(), 16);
+#endif
 
     uint32_t safepointOffset = masm.buildFakeExitFrame(JSContextReg);
     masm.enterFakeExitFrame(IonDOMExitFrameLayoutSetterToken);
@@ -11524,7 +11749,11 @@ CodeGenerator::visitSetDOMProperty(LSetDOMProperty* ins)
 
     masm.branchIfFalseBool(ReturnReg, masm.exceptionLabel());
 
+#if defined(XP_MORPHOS) && defined(JS_CODEGEN_PPC_OSX)
+    masm.adjustStack(IonDOMExitFrameLayout::Size() + 2 * sizeof(void*));
+#else
     masm.adjustStack(IonDOMExitFrameLayout::Size());
+#endif
 
     MOZ_ASSERT(masm.framePushed() == initialStack);
 }

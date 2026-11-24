@@ -203,6 +203,12 @@ class MacroAssemblerPPC : public Assembler
     void ma_mul_branch_overflow(Register rd, Register rs, Register rt, Label *overflow);
     void ma_mul_branch_overflow(Register rd, Register rs, Imm32 imm, Label *overflow);
 
+    // Branch to |overflow| if the overflow-enabled (OE=1, Rc=1) arithmetic just
+    // emitted set XER[OV].  The XER is only read on the cold path, so the
+    // ~always-taken skip branch is the whole cost in the common case; see the
+    // definition for why the guard is XER[SO] and not XER[OV].
+    void ma_checkOverflow(Label *overflow);
+
     // integer divide
     void ma_div_branch_overflow(Register rd, Register rs, Register rt, Label *overflow);
     void ma_div_branch_overflow(Register rd, Register rs, Imm32 imm, Label *overflow);
@@ -212,6 +218,16 @@ class MacroAssemblerPPC : public Assembler
     // memory
     // (shortcut for when we know we're transferring 32 bits of data)
     void ma_lw(Register data, Address address);
+
+    // Set base to an absolute address and return the displacement to use with
+    // it: two words for "load/store through an absolute address" instead of
+    // lis/ori/op. The +0x8000 makes the sign-extended low half come out right.
+    int16_t ma_liAbs(Register base, AbsoluteAddress addr) {
+        uint32_t a = uint32_t(addr.addr);
+        MOZ_ASSERT(a + 0x8000 >= a); // no carry out of bit 31 (user space)
+        x_lis(base, int16_t(uint16_t((a + 0x8000) >> 16)));
+        return int16_t(uint16_t(a));
+    }
 
     void ma_sw(Register data, Address address);
     void ma_sw(Imm32 imm, Address address);
@@ -239,13 +255,18 @@ class MacroAssemblerPPC : public Assembler
     BufferOffset _bc(int16_t off, Assembler::Condition cond, CRegisterID cr = cr0, LikelyBit lkb = NotLikelyB, LinkBit lb = DontLinkB);
     BufferOffset _bc(int16_t off, Assembler::DoubleCondition cond, CRegisterID = cr0, LikelyBit lkb = NotLikelyB, LinkBit lb = DontLinkB);    
     
-    // Larger scale PowerPC branches. These actually emit stanzas.
-#define PPC_B_STANZA_LENGTH 16
-    void b(Label *l, bool is_call = false);
-#define PPC_BC_STANZA_LENGTH 20
+    // Larger scale PowerPC branches. These actually emit stanzas.  The
+    // reserved lengths live in Assembler-ppc.h, next to bind(), which is the
+    // code that has to grow a stanza after the fact.
+    //
+    // |pad| forces the padded form even when the label is bound; only
+    // toggledJump() needs it, because ToggleToCmp() pokes a fixed offset.
+    void b(Label *l, bool is_call = false, bool pad = false);
     void bc(Condition cond, Label *l, CRegisterID cr = cr0);
     void bc(DoubleCondition cond, Label *l, CRegisterID cr = cr0);
-    void bc(uint32_t rawcond, Label *l);
+    // |lkb| reaches the emitted branch as the BO prediction bit; bind()'s
+    // short patch preserves it, and its long form twiddles it by direction.
+    void bc(uint32_t rawcond, Label *l, LikelyBit lkb = NotLikelyB);
     
     // Laziness
     void bl(Label *l);
@@ -308,6 +329,22 @@ class MacroAssemblerPPC : public Assembler
         // we dedicate f2 to conversions (except when it isn't).
         MOZ_ASSERT(src != tempRegister);
 
+#if defined(JS_CODEGEN_PPC_FCFID)
+        // e5500 only.  fcfid converts an integer doubleword to a double
+        // exactly (no rounding, no NaN path), so sign-extend src into the
+        // high word of a stack double, load it and convert.  One split
+        // store->load forward instead of two, no constant build, and tempfp
+        // is not needed.  The 7450 does not implement fcfid (it is optional
+        // in PPC 1.x and the G4 predates it), and the JIT writes instruction
+        // words itself, so the assembler cannot catch a stray fcfid -- this
+        // #if, fed by the lane's mozconfig, is the gate.
+        srawi(tempRegister, src, 31);
+        stwu(tempRegister, stackPointerRegister, -8);
+        stw(src, stackPointerRegister, 4);
+        lfd(dest, stackPointerRegister, 0);
+        fcfid(dest, dest);
+        addi(stackPointerRegister, stackPointerRegister, 8);
+#else
         // Build zero double-precision FP constant.
         x_lis(tempRegister, 0x4330);  // 1 instruction
         // cracked on G5
@@ -350,6 +387,7 @@ class MacroAssemblerPPC : public Assembler
 
         // Destroy temporary frame.
         addi(stackPointerRegister, stackPointerRegister, 8);
+#endif
     }
   public:
   	// Used by Baseline
@@ -465,6 +503,9 @@ class MacroAssemblerPPCCompat : public MacroAssemblerPPC
     void ret() {
     	retn(Imm32(4));
     }
+    // The return address this JIT uses is the word on the stack, not the LR:
+    // retn() loads it and *then* makes it the LR, so that bclr is the form the
+    // 7450/970 link stack predicts instead of a bcctr through CTR.
     void retn(Imm32 n);
     void push(Imm32 imm) {
         x_li32(tempRegister, imm.value);
@@ -1000,8 +1041,9 @@ public:
     void branch32NonZeroFast(AbsoluteAddress lhs, Label *label) {
         ispew("branch32NonZeroFast(aadr, l)");
 
-        x_li32(addressTempRegister, uint32_t(lhs.addr));
-        lwz(tempRegister, addressTempRegister, 0);
+        // Two words to reach the flag (see ma_liAbs), then one test: this runs
+        // on every loop backedge.
+        load32(lhs, tempRegister);
         cmpwi(tempRegister, 0);
 
         // Interrupts are rare. Keep the normal path to one short, predicted

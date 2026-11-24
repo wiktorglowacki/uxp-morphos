@@ -10,6 +10,7 @@
 
 #include "jscntxt.h"
 #include "jscompartment.h"
+#include "jsmath.h"
 #include "jsnum.h"
 
 #include "jit/CodeGenerator.h"
@@ -28,6 +29,7 @@
 using namespace js;
 using namespace js::jit;
 
+using mozilla::Abs;
 using mozilla::FloorLog2;
 using mozilla::NegativeInfinity;
 using JS::GenericNaN;
@@ -204,18 +206,13 @@ CodeGeneratorPPC::visitCompareAndBranch(LCompareAndBranch *comp)
         if (lhs != rhs) {
             emitBranch(lhs, rhs, cond, comp->ifTrue(), comp->ifFalse());
         } else {
-            // We have been asked to compare a register to itself, which
-            // can occur in idiomatic code like (x !== x) where NaN would be
-            // expected to be true. However, if we get here, type inference
-            // has determined this is an integer, so this can't happen and
-            // can cause all kinds of weirdness. We use the JSOp instead of
-            // the computed condition so that we know exactly the operation
-            // the compiler wants to accomplish. If this is EQ or STRICTEQ,
-            // branch to truth. Everything else branches to falseth.
+            // These are integer operands, so a register equals itself and
+            // both inclusive relational comparisons are true as well.
             //
             // See also visitCompareVAndBranch for the ValueOperand situation.
             JSOp what = comp->jsop();
-            if (what == JSOP_EQ || what == JSOP_STRICTEQ) {
+            if (what == JSOP_EQ || what == JSOP_STRICTEQ ||
+                what == JSOP_LE || what == JSOP_GE) {
                 if (!isNextBlock(comp->ifTrue()->lir())) {
                     ispew("!!>> optimized GPR branch EQ lhs == rhs <<!!");
                     // Don't branch directly. Let jumpToBlock handle loop
@@ -427,6 +424,36 @@ CodeGeneratorPPC::visitMinMaxF(LMinMaxF *ins)
     FPRMinMax(first, second, output, masm, ins->mir()->isMax());
 }
 
+#if defined(JS_CODEGEN_PPC_ISEL)
+// e5500 only: the shared CodeGenerator::visitMinMaxI is compare + data-dependent
+// branch + move; isel makes it compare + select.  Nothing else changes --
+// LMinMaxI reuses its first input as its output, so the select writes the
+// register it reads, and integer min/max cannot fail (no snapshot, no bailout).
+void
+CodeGeneratorPPC::visitMinMaxI(LMinMaxI *ins)
+{
+    ADBlock("visitMinMaxI");
+    Register first = ToRegister(ins->first());
+    Register output = ToRegister(ins->output());
+
+    MOZ_ASSERT(first == output);
+
+    // Absolute CR bit number: 0 is CR0[LT], 1 is CR0[GT].  cmpw writes CR0.
+    uint8_t crb = ins->mir()->isMax() ? 1 : 0;
+
+    Register second;
+    if (ins->second()->isConstant()) {
+        // isel has no immediate form; r0 is not allocatable, so it is scratch.
+        second = tempRegister;
+        masm.x_li32(tempRegister, ToInt32(ins->second()));
+    } else {
+        second = ToRegister(ins->second());
+    }
+    masm.cmpw(first, second);
+    masm.isel(output, first, second, crb);
+}
+#endif
+
 // Common code for visitAbsD/F.
 static void
 FPRAbs(FloatRegister input, FloatRegister output, MacroAssembler &masm)
@@ -462,45 +489,40 @@ FPRSqrt(MacroAssembler &masm, FloatRegister src, FloatRegister dest) {
     FloatRegister fpTemp2 = f3;
     FloatRegister fpTemp3 = f2;
 
-    // Clear relevant bits in the FPSCR. mtfsfi wouldn't save much here.
+    // Clear ZX only. It is sticky and frsqrte sets it for a zero input, which
+    // is the case the classification below tests (recording form plus an
+    // mcrfs of field 1), so a stale bit from earlier code would read as a zero
+    // input. FX and VXSNAN are summary bits of exceptions nothing here tests,
+    // VXSQRT is never read (the estimate's class comes from field 4 and a
+    // fresh estimate overwrites FPRF), and the rounding mode is 0 by ABI since
+    // FPRounder puts it back. mtfsb* serializes the FP pipeline, so the other
+    // five clears were dead work.
     // NB: gdb disassembler munges these oddly, but they are correct.
-    masm.mtfsb0(0); // fx
     masm.mtfsb0(5); // zx
-    masm.mtfsb0(7); // vxsnan
-    masm.mtfsb0(22); // vxsqrt
-    masm.mtfsb0(30); // set round to nearest
-    masm.mtfsb0(31); //  "    "    "    "
 
     // Temporarily make src the "answer."
     masm.fmr(dest, src);
     // Compute the reciprocal and load flags to CR1: z =~ 1/sqrt(src)
     masm.frsqrte_rc(fpTempRegister, src);
 
-    // If no new exception, commence the spanking. Er, the iterations.
-    // No, it's too perilous. But it *is* Likely. And then comes the ...
-    // bc+ 4, 4, @0
-    BufferOffset b0 = masm._bc(0, Assembler::GreaterThanOrEqual, cr1,
-        Assembler::LikelyB);
-
-    // Exception. Get ZX bit to see if we wound up dividing by zero.
+    // Classify the fresh estimate rather than FX: an inexact estimate may
+    // set FX without indicating a zero, negative or NaN input.
     masm.mcrfs(cr7, 1);
-    // If ZX is true, return zero (jump to the end), because sqrt(0)==0
-    // and our reciprocal just tried to divide by zero, so src must be
-    // zero.
-    // bc 12, 29, @3
-    BufferOffset b3 = masm._bc(0, Assembler::GreaterThan, cr7);
-    // ZX was not. Return the unordered result from fpTempRegister. src
-    // was negative or NaN; the answer is unordered.
-    // b @2
-    BufferOffset b2 = masm._b(0);
-
-    masm.bindSS(b0); // @0
-    // It is not an exception to get the sqrt of +- Infinity, which is
-    // itself. Don't iterate on that (check FPRF/FE bit first).
+    BufferOffset b3 = masm._bc(0, Assembler::GreaterThan, cr7); // ZX: preserve +/-0
     masm.mcrfs(cr7, 4);
-    // If set, return src.
-    // bc 12, 30, @3
-    BufferOffset bb3 = masm._bc(0, Assembler::Equal, cr7);
+    BufferOffset bb3 = masm._bc(0, Assembler::Equal, cr7); // zero estimate: +Infinity
+    BufferOffset b2 = masm._bc(0, Assembler::SOBit, cr7); // unordered estimate: NaN
+
+    // Normalize tiny positives before x/2, z*z and the final residual/2.
+    // Include small normals: halving DBL_MIN + 3 ulp already loses an input bit.
+    // CR7 retains this comparison through the non-recording FP arithmetic.
+    masm.loadConstantDouble(0x1p-968, fpTemp3);
+    masm.fcmpu(cr7, dest, fpTemp3);
+    BufferOffset unscaled = masm._bc(0, Assembler::GreaterThanOrEqual, cr7);
+    masm.loadConstantDouble(0x1p1022, fpTemp3);
+    masm.fmul(dest, dest, fpTemp3);
+    masm.frsqrte(fpTempRegister, dest);
+    masm.bindSS(unscaled);
 
     // Iterations now required. First, load constant for N-R iterations.
     masm.x_lis(tempRegister, 0x3F00); // 0.5 = 0x3f000000
@@ -509,7 +531,7 @@ FPRSqrt(MacroAssembler &masm, FloatRegister src, FloatRegister dest) {
     masm.addi(stackPointerRegister, stackPointerRegister, 4);
 
     // x = x/2 for the following
-    masm.fmul(dest, src, fpTemp3); // 4
+    masm.fmul(dest, dest, fpTemp3); // x may have been normalized
 
     // Do three iterations converging to 1/sqrt(x):
     // compute z^2 => T1
@@ -534,6 +556,11 @@ FPRSqrt(MacroAssembler &masm, FloatRegister src, FloatRegister dest) {
 
     // Finally: result = y + ((x - y^2)/2) * z
     masm.fmadd(fpTempRegister, dest, fpTempRegister, fpTemp2);
+    // Undo the normalization before the exceptional-result copy target.
+    BufferOffset rescaled = masm._bc(0, Assembler::GreaterThanOrEqual, cr7);
+    masm.loadConstantDouble(0x1p-511, fpTemp3);
+    masm.fmul(fpTempRegister, fpTempRegister, fpTemp3);
+    masm.bindSS(rescaled);
     // Final result is in fpTempRegister.
 
     // @2
@@ -682,7 +709,7 @@ CodeGeneratorPPC::visitMulI(LMulI *ins)
             // Shouldn't screw up XER too bad ...
             masm.neg(dest, src);
             if (mul->canOverflow())
-                masm.addo(dest, dest, dest); // fall through to overflow check
+                masm.addo_rc(dest, dest, dest); // fall through to overflow check
             else {
                 masm.add(dest, dest, dest);
                 return; // escape overflow check
@@ -704,7 +731,7 @@ CodeGeneratorPPC::visitMulI(LMulI *ins)
           case 2:
             // Shouldn't screw up XER too bad either ...
             if (mul->canOverflow())
-            	masm.addo(dest, src, src); // fall through to overflow check
+            	masm.addo_rc(dest, src, src); // fall through to overflow check
             else {
             	masm.add(dest, src, src);
             	return; // escape overflow check
@@ -812,11 +839,11 @@ CodeGeneratorPPC::visitMulI(LMulI *ins)
             } else {
             	// We can't.
             	masm.x_li32(tempRegister, constant); // no mullwoi
-            	masm.mullwo(dest, src, tempRegister);
+            	masm.mullwo_rc(dest, src, tempRegister);
             }
         }
         
-        masm.bc(Assembler::Overflow, &multConsOverflow);
+        masm.ma_checkOverflow(&multConsOverflow);
         bailoutFrom(&multConsOverflow, ins->snapshot());
     } else {
     	// Register case.
@@ -824,8 +851,8 @@ CodeGeneratorPPC::visitMulI(LMulI *ins)
         if (mul->canOverflow()) {
             Label multRegOverflow;
         	
-            masm.mullwo(dest, ToRegister(lhs), ToRegister(rhs));
-            masm.bc(Assembler::Overflow, &multRegOverflow);
+            masm.mullwo_rc(dest, ToRegister(lhs), ToRegister(rhs));
+            masm.ma_checkOverflow(&multRegOverflow);
             bailoutFrom(&multRegOverflow, ins->snapshot());
         } else
             masm.mullw(dest, ToRegister(lhs), ToRegister(rhs));
@@ -1003,8 +1030,8 @@ CodeGeneratorPPC::visitDivI(LDivI *ins)
         // we must bail out. However, only do this if there is a snapshot,
         // because if there isn't, then Ion already knows we can't (mustn't)
         // fail.
-        masm.divwo(output, lhs, rhs);
-        masm.bc(Assembler::Overflow, &overflowException);
+        masm.divwo_rc(output, lhs, rhs);
+        masm.ma_checkOverflow(&overflowException);
         bailoutFrom(&overflowException, snap);
     } else {
         // We have nothing to bail out from, so checking overflow is pointless.
@@ -1232,6 +1259,86 @@ CodeGeneratorPPC::visitModPowTwoI(LModPowTwoI *ins)
 
 // visitModMaskI NYI/NYS
 
+// Division or remainder by a constant that is neither zero nor +/- a power of
+// two. computeDivisionConstants gives M and s with
+// (M * n) >> (32 + s) == floor(n/|d|) for n >= 0 and one less for n < 0, so the
+// sequence is: mulhw (64-bit product high word, no edx:eax dance on PPC), shift,
+// add back the sign, undo the |d| for a negative divisor, then rebuild n - q*d
+// for a remainder. Four to seven words, all pipelined, against a divw.
+void
+CodeGeneratorPPC::visitDivOrModConstantI(LDivOrModConstantI *ins)
+{
+    ADBlock("visitDivOrModConstantI");
+
+    Register lhs = ToRegister(ins->numerator());
+    Register output = ToRegister(ins->output());
+    Register mult = ToRegister(ins->getTemp(0));   // M, then d, then scratch
+    Register dividend = ToRegister(ins->getTemp(1)); // lhs is needed below, and
+                                                   // output may alias it
+    int32_t d = ins->denominator();
+    bool isDiv = ins->mir()->isDiv();
+    LSnapshot *snap = ins->snapshot();
+
+    // Guaranteed by the lowering.
+    MOZ_ASSERT(d != 0);
+    MOZ_ASSERT((Abs(d) & (Abs(d) - 1)) != 0);
+    MOZ_ASSERT(Abs(d) < 0x80000000u);
+
+    ReciprocalMulConstants rmc = computeDivisionConstants(Abs(d), /* maxLog = */ 31);
+    MOZ_ASSERT(rmc.multiplier > 0 && rmc.multiplier <= int64_t(UINT32_MAX));
+
+    masm.x_mr(dividend, lhs);
+
+    // (M * n) >> 32. mulhw takes (int32_t)M, so for M >= 2^31 the high word of
+    // (M - 2^32) * n is n too small and n has to be added back (the addition
+    // cannot overflow: n and that high word have opposite signs).
+    masm.x_li32(mult, int32_t(uint32_t(rmc.multiplier)));
+    masm.mulhw(output, dividend, mult);
+    if (rmc.multiplier > INT32_MAX)
+        masm.add(output, output, dividend);
+    // srawi with SH == 0 shifts by 32, so it must not be emitted.
+    if (rmc.shiftAmount)
+        masm.srawi(output, output, rmc.shiftAmount & 0x1f);
+
+    // Negative dividends come out one too small (they need ceil, not floor).
+    if (ins->canBeNegativeDividend()) {
+        masm.srawi(mult, dividend, 31); // 0 or -1
+        masm.subf(output, mult, output);
+    }
+
+    if (d < 0)
+        masm.neg(output, output);
+
+    if (!isDiv) {
+        // n - (n/d)*d
+        masm.x_li32(mult, d);
+        masm.mullw(mult, output, mult);
+        masm.subf(output, mult, dividend);
+    }
+
+    if (!ins->mir()->isTruncated()) {
+        MOZ_ASSERT(snap);
+        if (isDiv) {
+            // Bail unless the division was exact. |d| > 1, so q*d cannot
+            // overflow.
+            masm.x_li32(mult, d);
+            masm.mullw(mult, output, mult);
+            bailoutCmp32(Assembler::NotEqual, mult, dividend, snap);
+
+            // 0 / negative is -0, which int32 cannot represent.
+            if (d < 0)
+                bailoutCmp32(Assembler::Zero, dividend, dividend, snap);
+        } else if (ins->canBeNegativeDividend()) {
+            // Likewise for a remainder of zero on a negative dividend.
+            BufferOffset done = masm._bc(0,
+                masm.ma_cmp(output, Imm32(0), Assembler::NotEqual), cr0,
+                Assembler::LikelyB);
+            bailoutCmp32(Assembler::Signed, dividend, Imm32(0), snap);
+            masm.bindSS(done);
+        }
+    }
+}
+
 void
 CodeGeneratorPPC::visitBitNotI(LBitNotI *ins)
 {
@@ -1447,7 +1554,7 @@ class js::jit::OutOfLineTableSwitch : public OutOfLineCodeBase<CodeGeneratorPPC>
 };
 
 // 2^this is the length of a table switch case.
-#define PPC_OOLTS_STANZA_LENGTH_POWER 4
+#define PPC_OOLTS_STANZA_LENGTH_POWER 2
 
 void
 CodeGeneratorPPC::visitOutOfLineTableSwitch(OutOfLineTableSwitch *ool)
@@ -1464,18 +1571,13 @@ CodeGeneratorPPC::visitOutOfLineTableSwitch(OutOfLineTableSwitch *ool)
         Label *caseheader = caseblock->label();
         uint32_t caseoffset = caseheader->offset();
 
-        // The entries of the jump table need to be absolute addresses and thus
-        // must be patched after codegen is finished.
-        CodeLabel cl;
-        mozilla::DebugOnly<int32_t> bo = masm.nextOffset().getOffset();
-
-        masm.ma_li32(tempRegister, cl.patchAt()); // Always patchable, always two words.
-        masm.x_mtctr(tempRegister);
-        masm.bctr();
-        MOZ_ASSERT((masm.nextOffset().getOffset() - bo) == (1 << PPC_OOLTS_STANZA_LENGTH_POWER));
-
-        cl.target()->bind(caseoffset);
-        masm.addCodeLabel(cl);
+        // Every case block is already bound by now, and the whole table lives
+        // in the same JitCode, so each entry is a plain relative branch
+        // instead of lis/ori + mtctr + bctr. The dispatch above already had to
+        // go indirect; this keeps the second jump direct and predictable.
+        int32_t offs = int32_t(caseoffset) - int32_t(masm.nextOffset().getOffset());
+        MOZ_ASSERT(JOffImm26::IsInRange(offs));
+        masm._b(offs);
     }
 }
 
@@ -1568,6 +1670,7 @@ FPRounder(MacroAssembler &masm, FloatRegister input, FloatRegister scratch, Floa
 {
 	FloatRegister victim = input;
         BufferOffset done, done2, skipCheck, skipCheck2, skipCheck3;
+	BufferOffset truncSide, afterTrunc;
 	
 	// Prepare zero checks for the next step.
         // If fudge is provided, it's ordered, so use a sub to generate zero.
@@ -1622,36 +1725,68 @@ FPRounder(MacroAssembler &masm, FloatRegister input, FloatRegister scratch, Floa
 	}
 	// We're only interested in whether the integer overflowed -- we don't care if
 	// it was truncated (FI) or which way (FR), so we just want VXCVI (FPSCR field 5).
-	masm.mtfsb0(23); // whack VXCVI
-	// Set the current rounding mode, if the mode is not 0x01 (because we can just fctiwz).
-	// Set it back to 0 when we're done.
-	// Don't update the CR; we only want the FPSCR.
-	if (rmode != 0x01) {
-                if (rmode == 0x03) {
-                    masm.mtfsfi(7,3);
-                } else {
-		    if (rmode & 0x01)
-		    	masm.mtfsb1(31);
-		    if (rmode & 0x02)
-			masm.mtfsb1(30);
-                }
+	if (fudge != InvalidFloatReg) {
+		// round(): the fudge makes the operand's sign independent of the
+		// input's, so both sides need the rounding mode. Put it back to 0 when
+		// we're done. Don't update the CR; we only want the FPSCR.
+		masm.mtfsb0(23); // whack VXCVI
+		masm.mtfsfi(7,3);
 		masm.fctiw(scratch, victim);
-                if (rmode == 0x03) {
-                    masm.mtfsfi(7,0);
-                } else {
-		    if (rmode & 0x01)
-		    	masm.mtfsb0(31);
-		    if (rmode & 0x02)
-		    	masm.mtfsb0(30);
-                }
-	} else
+		masm.mtfsfi(7,0);
+		masm.stfd(scratch, stackPointerRegister, 0); // overwrite the float on stack
+		masm.mcrfs(cr0, 5); // microcoded on G5; new dispatch group; VXCVI -> cr0::SOBit
+		// Pull out the lower 32 bits. This is the result.
+		masm.lwz(output, stackPointerRegister, 4);
+		masm.addi(stackPointerRegister, stackPointerRegister, 8);
+		masm.bc(Assembler::SOBit, bailoutOverflow);
+	} else {
+		// floor() and ceil() only need a rounding mode on one side of zero:
+		// truncation is floor for a non-negative input and ceil for a
+		// non-positive one. Take that side with plain fctiwz -- no FPSCR access
+		// at all, and no serialized mtfsb*/mcrfs -- and test the result for a
+		// saturation; the other side keeps its rounding-mode stanza.
+		MOZ_ASSERT(rmode == 0x02 || rmode == 0x03);
+		// scratch may hold -1.0 from the ceil check above; make it zero again
+		// (x - x is exactly +0 for any finite x) for the sign test.
+		masm.fsub(scratch, scratch, scratch);
+		masm.fcmpu(input, scratch); // ordered and non-zero here
+		if (rmode == 0x03) { // floor: the non-negative side truncates
+			truncSide = masm._bc(0, Assembler::DoubleGreaterThanOrEqual, cr0,
+				Assembler::LikelyB);
+			masm.mtfsb0(23); // whack VXCVI
+			masm.mtfsfi(7,3); // toward -Inf
+			masm.fctiw(scratch, victim);
+			masm.mtfsfi(7,0);
+		} else { // ceil: the non-positive side truncates
+			truncSide = masm._bc(0, Assembler::DoubleLessThanOrEqual, cr0,
+				Assembler::LikelyB);
+			masm.mtfsb0(23); // whack VXCVI
+			masm.mtfsb1(30); // toward +Inf
+			masm.fctiw(scratch, victim);
+			masm.mtfsb0(30);
+		}
+		masm.stfd(scratch, stackPointerRegister, 0); // overwrite the float on stack
+		masm.mcrfs(cr0, 5); // VXCVI -> cr0::SOBit
+		masm.lwz(output, stackPointerRegister, 4);
+		masm.addi(stackPointerRegister, stackPointerRegister, 8);
+		masm.bc(Assembler::SOBit, bailoutOverflow);
+		afterTrunc = masm._b(0);
+
+		masm.bindSS(truncSide);
 		masm.fctiwz(scratch, victim);
-	masm.stfd(scratch, stackPointerRegister, 0); // overwrite original float on stack
-	masm.mcrfs(cr0, 5); // microcoded on G5; new dispatch group; VXCVI -> cr0::SOBit
-	// Pull out the lower 32 bits. This is the result.
-	masm.lwz(output, stackPointerRegister, 4);
-	masm.addi(stackPointerRegister, stackPointerRegister, 8);
-	masm.bc(Assembler::SOBit, bailoutOverflow);
+		masm.stfd(scratch, stackPointerRegister, 0);
+		masm.lwz(output, stackPointerRegister, 4);
+		masm.addi(stackPointerRegister, stackPointerRegister, 8);
+		// The same single saturation test as branchTruncateDouble: fctiwz
+		// saturates to exactly 0x7fffffff or 0x80000000, which are one unsigned
+		// compare apart once the result is offset by INT_MAX. An in-range result
+		// that happens to equal one of those bails out and is redone slowly.
+		masm.x_li32(tempRegister, 0x7fffffff);
+		masm.subf(addressTempRegister, tempRegister, output);
+		masm.cmplwi(addressTempRegister, 1);
+		masm.bc(Assembler::LessThanOrEqual, bailoutOverflow);
+		masm.bindSS(afterTrunc);
+	}
 		
 	// round() must bail out if the result is zero and the input was negative (copied
 	// in CR1 from the beginning). By this time, we can assume the result was ordered.
@@ -1678,6 +1813,10 @@ CodeGeneratorPPC::visitRound(LRound *lir)
 	FloatRegister temp = ToFloatRegister(lir->temp());
 	
 	masm.point5Double(temp);
+    // Adding 0.5 rounds its double predecessor up to 1.0. Use that
+    // predecessor for positive inputs and retain exact 0.5 for negatives.
+    masm.loadConstantDouble(GetBiggestNumberLessThan(0.5), ScratchDoubleReg);
+    masm.fsel(temp, input, ScratchDoubleReg, temp);
 	FPRounder(masm, input, ScratchDoubleReg, temp, ToRegister(lir->output()),
 		&bailoutBogusFloat, &bailoutOverflow, 0x03, false, true);
 	bailoutFrom(&bailoutBogusFloat, lir->snapshot());

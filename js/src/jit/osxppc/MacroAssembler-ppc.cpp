@@ -17,6 +17,7 @@
 #include "jit/osxppc/MacroAssembler-ppc.h"
 
 #include "mozilla/DebugOnly.h"
+#include "mozilla/FloatingPoint.h"
 #include "mozilla/MathAlgorithms.h"
 
 #include "jit/Bailouts.h"
@@ -35,8 +36,20 @@ static const int32_t PAYLOAD_OFFSET = NUNBOX32_PAYLOAD_OFFSET;
 static const int32_t TAG_OFFSET = NUNBOX32_TYPE_OFFSET;
 
 void
+MacroAssembler::flush()
+{
+}
+
+void
 MacroAssembler::comment(const char*)
 {
+}
+
+CodeOffset
+MacroAssembler::nopPatchableToNearJump()
+{
+    MOZ_CRASH("wasm is not supported on PPC");
+    return CodeOffset();
 }
 
 void
@@ -166,6 +179,21 @@ MacroAssemblerPPC::convertUInt32ToDouble(Register src, FloatRegister dest)
 	// See also OPPCC chapter 8 p.157.
 	ispew("[[ convertUInt32ToDouble(reg, fpr)");
 
+#if defined(JS_CODEGEN_PPC_FCFID)
+	// e5500 only: fcfid is exact for a zero-extended 32-bit value, so store
+	// src in the low word of a zeroed double and convert.  One store->load
+	// forward instead of two, no 0x4330 constant build, no temp FPR.
+	// See dangerous_convertInt32ToDouble for the lane gate and the 7450 note.
+	Register temp = (src == tempRegister) ? addressTempRegister
+		: tempRegister;
+
+	x_lis(temp, 0x0000);
+	stwu(temp, stackPointerRegister, -8); // cracked on G5
+	stw(src, stackPointerRegister, 4);
+	lfd(dest, stackPointerRegister, 0);
+	fcfid(dest, dest);
+	addi(stackPointerRegister, stackPointerRegister, 8);
+#else
 	// It's possible to call this for temp registers, so use spares.
 	FloatRegister fpTemp = (dest == fpTempRegister) ? fpConversionRegister
 		: fpTempRegister;
@@ -213,6 +241,7 @@ MacroAssemblerPPC::convertUInt32ToDouble(Register src, FloatRegister dest)
 	fsub(dest, dest, fpTemp);
 	// Destroy temporary frame.
 	addi(stackPointerRegister, stackPointerRegister, 8);
+#endif
 
 	ispew("   convertUInt32ToDouble(reg, fpr) ]]");
 }
@@ -341,25 +370,22 @@ MacroAssemblerPPC::branchTruncateDouble(FloatRegister src, Register dest,
 	x_li32(tempRegister, 0x7fffffff);
 	// Pull out the lower 32 bits. This is the result.
 	lwz(dest, stackPointerRegister, 4);
+	// Destroy the temporary frame before testing, since we might branch.
+	addi(stackPointerRegister, stackPointerRegister, 8);
 
 	// We don't care if a truncation occurred. In fact, all we care is
 	// that the integer result fits in 32 bits. Fortunately, fctiwz will
 	// tip us off: if src > 2^31-1, then dest becomes 0x7fffffff, the
-	// largest 32-bit positive integer. If src < -2^31, then dest becomes
-	// 0x80000000, the largest 32-bit negative integer. So we just test
-	// for those two values. If either value is found, fail-branch. Use
-	// unsigned compares, since these are logical values.
-
-	// (tempRegister was loaded already)
-	cmplw(dest, tempRegister);
-	// Destroy the temporary frame before testing, since we might branch.
-	// The cmplw will execute in parallel for "free."
-	addi(stackPointerRegister, stackPointerRegister, 8);
-	bc(Equal, fail);
-
-	x_li32(tempRegister, 0x80000000); // sign extends!
-	cmplw(dest, tempRegister);
-	bc(Equal, fail);
+	// largest 32-bit positive integer. If src < -2^31 (or src is NaN),
+	// then dest becomes 0x80000000, the largest 32-bit negative integer.
+	// Both words are one unsigned compare away once the result is offset
+	// by INT_MAX, so one test finds both saturation points. (A src that
+	// truncates to exactly INT_MAX or INT_MIN also fails here; those two
+	// inputs are in range, and the fail path converts them the slow way.)
+	MOZ_ASSERT(dest != addressTempRegister);
+	subf(addressTempRegister, tempRegister, dest); // dest - INT_MAX
+	cmplwi(addressTempRegister, 1);
+	bc(LessThanOrEqual, fail);
 	ispew("  branchTruncateDouble(fpreg, reg, l) ]]");
 }
 
@@ -644,7 +670,7 @@ MacroAssemblerPPC::ma_or(Register rd, Register rs, Imm32 imm)
 {
     if (Imm16::IsInUnsignedRange(imm.value)) {
         ori(rd, rs, imm.value);
-    } else if (!(imm.value && 0x0000FFFF)) {
+    } else if (!(imm.value & 0x0000FFFF)) {
     	oris(rd, rs, (imm.value >> 16));
     } else {
     	MOZ_ASSERT(rs != tempRegister);
@@ -676,7 +702,7 @@ MacroAssemblerPPC::ma_xor(Register rd, Register rs, Imm32 imm)
 {
     if (Imm16::IsInUnsignedRange(imm.value)) {
         xori(rd, rs, imm.value);
-    } else if (!(imm.value && 0x0000FFFF)) {
+    } else if (!(imm.value & 0x0000FFFF)) {
     	xoris(rd, rs, (imm.value >> 16));
     } else {
     	MOZ_ASSERT(rs != tempRegister);
@@ -693,7 +719,7 @@ MacroAssemblerPPC::ma_addu(Register rd, Register rs, Imm32 imm)
 	MOZ_ASSERT(rs != tempRegister); // it would be li, then!
     if (Imm16::IsInSignedRange(imm.value)) {
         addi(rd, rs, imm.value);
-    } else if (!(imm.value && 0x0000FFFF)) {
+    } else if (!(imm.value & 0x0000FFFF)) {
     	addis(rd, rs, (imm.value >> 16));
     } else {
         x_li32(tempRegister, imm.value);
@@ -717,8 +743,11 @@ MacroAssemblerPPC::ma_addu(Register rd, Imm32 imm)
 void
 MacroAssemblerPPC::ma_addTestOverflow(Register rd, Register rs, Register rt, Label *overflow)
 {
-	addo(rd, rs, rt);
-	bc(Overflow, overflow);
+	// The Rc=1 form only matters for ma_checkOverflow()'s fast path, which
+	// tests CR0[SO]; CR0 is dead on both paths (mcrxr and the emulation write
+	// it too), so this costs nothing.
+	addo_rc(rd, rs, rt);
+	ma_checkOverflow(overflow);
 }
 
 void
@@ -727,6 +756,37 @@ MacroAssemblerPPC::ma_addTestOverflow(Register rd, Register rs, Imm32 imm, Label
 	MOZ_ASSERT(rs != tempRegister);
 	x_li32(tempRegister, imm.value);
 	ma_addTestOverflow(rd, rs, tempRegister, overflow);
+}
+
+// Branch to |overflow| if the arithmetic just emitted set XER[OV].
+//
+// mcrxr is the only way to get OV into a CR field, but it both serializes
+// against XER and writes XER[SO,OV,CA].  Running it once per checked add is
+// the single most expensive thing in this path, so it is moved to the cold
+// path: XER[SO] is sticky and is set by every overflow, so "SO clear" proves
+// this instruction did not overflow and needs no XER access at all.
+//
+// The one case that costs an instruction is a stale OV from outside the JIT
+// (C code compiled with __builtin_*_overflow, which gcc emits as addo/mullwo):
+// SO is then set, we take the cold path, mcrxr reports the stale OV and we
+// branch to the bailout once.  The mcrxr has cleared XER by then, so it is one
+// spurious (correct but slow) bailout per stale set, not a loop.
+void
+MacroAssemblerPPC::ma_checkOverflow(Label *overflow)
+{
+#if defined(_PPC970_) || defined(DEBUG)
+	// x_mcrxr is emulated there (7 words), so there is nothing to gain from
+	// splitting the paths; keep the old single-stanza form for debug builds.
+	bc(Overflow, overflow);
+#else
+	Label ok;
+	// Almost always taken, so the hint is free and correct (see bind(), which
+	// moves a patched short branch to the head of its stanza).
+	bc(computeConditionCode(NSOBit, cr0), &ok, LikelyB);
+	x_mcrxr(cr0);
+	bc(GreaterThan, overflow); // CR0[GT] is XER[OV] after mcrxr
+	bind(&ok);
+#endif
 }
 
 // Subtract.
@@ -759,8 +819,8 @@ MacroAssemblerPPC::ma_subu(Register rd, Imm32 imm)
 void
 MacroAssemblerPPC::ma_subTestOverflow(Register rd, Register rs, Register rt, Label *overflow)
 {
-    subfo(rd, rt, rs); //ma_subu(rd, rs, rt);
-    bc(Overflow, overflow);
+    subfo_rc(rd, rt, rs); //ma_subu(rd, rs, rt);
+    ma_checkOverflow(overflow);
 }
 
 void
@@ -799,8 +859,8 @@ MacroAssemblerPPC::ma_mult(Register rs, Imm32 imm)
 void
 MacroAssemblerPPC::ma_mul_branch_overflow(Register rd, Register rs, Register rt, Label *overflow)
 {
-	mullwo(rd, rs, rt);
-	bc(Overflow, overflow);
+	mullwo_rc(rd, rs, rt);
+	ma_checkOverflow(overflow);
 }
 
 void
@@ -1078,13 +1138,10 @@ MacroAssemblerPPC::_bc(int16_t off, Assembler::DoubleCondition cond, CRegisterID
 	return Assembler::bc(off, cond, cr, lkb, lb);
 }
 
-// IF YOU CHANGE THIS: change PPC_B_STANZA_LENGTH in MacroAssembler-ppc.h
+// IF YOU CHANGE THIS: change PPC_B_STANZA_LENGTH in Assembler-ppc.h
 void
-MacroAssemblerPPC::b(Label *l, bool is_call)
+MacroAssemblerPPC::b(Label *l, bool is_call, bool pad)
 {
-	// For future expansion.
-	MOZ_ASSERT(!is_call);
-
 	// Our calls are designed so that the return address is always after the bl/bctrl.
 	// Thus, we can always have the option of a short call.
 	m_buffer.ensureSpace(PPC_B_STANZA_LENGTH + 4);
@@ -1097,13 +1154,24 @@ MacroAssemblerPPC::b(Label *l, bool is_call)
 		int32_t moffs = bo.getOffset();
 		MOZ_ASSERT(moffs >= offs);
 
-		moffs = offs - (moffs + PPC_B_STANZA_LENGTH - 4);
-		if (JOffImm26::IsInRange(moffs)) {
-			// Emit a four instruction short jump.
-			x_nop();
-			x_nop();
-			x_nop();
+		moffs = offs - moffs;
+		if (JOffImm26::IsInRange(moffs) && !pad) {
+			// One word, no padding: nothing has to be patched later.
+			// (For a call, |b| with Lk is one word and LR is still the word
+			// after it, which is the pushed return address.)
 			Assembler::b(moffs, RelativeBranch, (is_call) ? LinkB : DontLinkB);
+			MOZ_ASSERT_IF(!oom(), (nextOffset().getOffset() - bo.getOffset()) == 4);
+			return;
+		}
+		if (JOffImm26::IsInRange(moffs - (PPC_B_STANZA_LENGTH - 4))) {
+			// Padded short jump: toggledJump() needs the branch in the last
+			// word, and it needs the stanza to stay the size ToggleToCmp()
+			// skips over.
+			x_nop();
+			x_nop();
+			x_nop();
+			Assembler::b(moffs - (PPC_B_STANZA_LENGTH - 4), RelativeBranch,
+			    (is_call) ? LinkB : DontLinkB);
 		} else {
 			// Emit a four instruction long jump.
 			addLongJump(nextOffset());
@@ -1138,9 +1206,9 @@ MacroAssemblerPPC::bl(Label *l) // OMIGOSH I'M LAZY
 	b(l, true);
 }
 
-// IF YOU CHANGE THIS: change PPC_BC_STANZA_LENGTH in MacroAssembler-ppc.h
+// IF YOU CHANGE THIS: change PPC_BC_STANZA_LENGTH / PPC_BC_NEAR_LENGTH in Assembler-ppc.h
 void
-MacroAssemblerPPC::bc(uint32_t rawcond, Label *l)
+MacroAssemblerPPC::bc(uint32_t rawcond, Label *l, LikelyBit lkb)
 {
 	m_buffer.ensureSpace(PPC_BC_STANZA_LENGTH + 4); // paranoia strikes deep in the heartland
 
@@ -1152,26 +1220,33 @@ MacroAssemblerPPC::bc(uint32_t rawcond, Label *l)
 		int32_t moffs = bo.getOffset();
 		MOZ_ASSERT(moffs >= offs);
 
-		moffs = offs - (moffs + PPC_BC_STANZA_LENGTH - 4);
+		moffs = offs - moffs;
 		if (BOffImm16::IsInSignedRange(moffs)) {
-			// Emit a five instruction short conditional.
-			x_nop();
-			x_nop();
-			x_nop();
-			x_nop();
-			Assembler::bc(moffs, rawcond);
-		} else {
-			// Emit a five instruction long conditional, inverting the bit sense for the first branch.
-			MOZ_ASSERT(!(rawcond & 1)); // Always and similar conditions not yet handled
-			rawcond ^= 8; // flip 00x00 (see OPPCC p.372)
-
-			Assembler::bc(PPC_BC_STANZA_LENGTH, rawcond);
-			addLongJump(nextOffset());
-			// The offset could be "short," so make it patchable.
-			x_p_li32(tempRegister, offs);
-			x_mtctr(tempRegister);
-			bctr();
+			// One word, no padding: nothing has to be patched later.
+			Assembler::bc(moffs, rawcond, lkb);
+			MOZ_ASSERT_IF(!oom(), (nextOffset().getOffset() - bo.getOffset()) == 4);
+			return;
 		}
+		if (JOffImm26::IsInRange(moffs - (PPC_BC_NEAR_LENGTH - 4))) {
+			// Out of BOffImm16 range but inside the 26 bits of a plain |b|:
+			// invert the sense to hop over a |b|, two words total.  The |b|
+			// is position independent, so no long-jump record is needed.
+			MOZ_ASSERT(!(rawcond & 1)); // Always and similar conditions not yet handled
+			Assembler::bc(PPC_BC_NEAR_LENGTH, rawcond ^ 8, lkb); // flip 00x00 (see OPPCC p.372)
+			Assembler::b(moffs - (PPC_BC_NEAR_LENGTH - 4), RelativeBranch, DontLinkB);
+			MOZ_ASSERT_IF(!oom(), (nextOffset().getOffset() - bo.getOffset()) == PPC_BC_NEAR_LENGTH);
+			return;
+		}
+		// Emit a five instruction long conditional, inverting the bit sense for the first branch.
+		MOZ_ASSERT(!(rawcond & 1)); // Always and similar conditions not yet handled
+		rawcond ^= 8; // flip 00x00 (see OPPCC p.372)
+
+		Assembler::bc(PPC_BC_STANZA_LENGTH, rawcond, lkb);
+		addLongJump(nextOffset());
+		// The offset could be "short," so make it patchable.
+		x_p_li32(tempRegister, offs);
+		x_mtctr(tempRegister);
+		bctr();
 		MOZ_ASSERT_IF(!oom(), (nextOffset().getOffset() - bo.getOffset()) == PPC_BC_STANZA_LENGTH);
 		return;
 	}
@@ -1191,7 +1266,7 @@ MacroAssemblerPPC::bc(uint32_t rawcond, Label *l)
     x_nop();
 
 	// Finally, emit a dummy bc with the right bits set so that bind() will fix it later.
-    Assembler::bc(4, rawcond);
+    Assembler::bc(4, rawcond, lkb);
     MOZ_ASSERT_IF(!oom(),
         (nextOffset().getOffset() - bo.getOffset()) == PPC_BC_STANZA_LENGTH);
 }
@@ -1232,6 +1307,19 @@ MacroAssemblerPPC::ma_lid(FloatRegister dest, double value)
         uint32_t hi;
         uint32_t lo;
     } ;
+
+    // There are no GPR<->FPR moves, so a double has to come from memory. If it
+    // is exactly representable as a single, the cheaper lfs path does it: lfs
+    // widens without changing the value, and it is one constant build instead
+    // of two. This covers 0.0, +/-1, 0.5, powers of ten that fit, and most
+    // literals a script actually writes. -0.0 keeps its sign bit in the f32
+    // pattern; NaN and anything that needs more than 24 bits of mantissa take
+    // the exact path below.
+    if (mozilla::IsFloat32Representable(value)) {
+        ma_lis(dest, float(value));
+        return;
+    }
+
     DoubleStruct intStruct = mozilla::BitwiseCast<DoubleStruct>(value);
     // Like ma_lis, but with two pieces. Push lo, then hi (endianness!).
 
@@ -1823,6 +1911,36 @@ MacroAssembler::PushRegsInMask(LiveRegisterSet set)
 }
 
 void
+MacroAssembler::storeRegsInMask(LiveRegisterSet set, Address dest, Register scratch)
+{
+    MOZ_ASSERT(!set.has(scratch));
+    MOZ_ASSERT_IF(set.has(lr), dest.base != scratch);
+
+    int32_t diffG = set.gprs().size() * sizeof(intptr_t);
+    int32_t diffF = set.fpus().size() * sizeof(double);
+    MOZ_ASSERT(dest.offset >= diffG + diffF);
+
+    for (GeneralRegisterBackwardIterator iter(set.gprs()); iter.more(); ++iter) {
+        diffG -= sizeof(intptr_t);
+        dest.offset -= sizeof(intptr_t);
+        if (*iter == lr) {
+            x_mflr(scratch);
+            storePtr(scratch, dest);
+        } else {
+            storePtr(*iter, dest);
+        }
+    }
+    MOZ_ASSERT(diffG == 0);
+
+    for (FloatRegisterBackwardIterator iter(set.fpus()); iter.more(); ++iter) {
+        diffF -= sizeof(double);
+        dest.offset -= sizeof(double);
+        storeDouble(*iter, dest);
+    }
+    MOZ_ASSERT(diffF == 0);
+}
+
+void
 MacroAssembler::PopRegsInMaskIgnore(LiveRegisterSet set, LiveRegisterSet ignore)
 {
 	int32_t diffG = set.gprs().size() * sizeof(intptr_t);
@@ -2059,9 +2177,10 @@ MacroAssemblerPPCCompat::load32(const BaseIndex &address, Register dest)
 void
 MacroAssemblerPPCCompat::load32(AbsoluteAddress address, Register dest)
 {
-	ispew("load32(aadr, reg");
-    x_li32(addressTempRegister, (uint32_t)address.addr);
-    lwz(dest, addressTempRegister, 0);
+	ispew("load32(aadr, reg)");
+    MOZ_ASSERT(dest != addressTempRegister);
+    int16_t low = ma_liAbs(addressTempRegister, address);
+    lwz(dest, addressTempRegister, low);
 }
 
 void
@@ -2365,58 +2484,20 @@ MacroAssemblerPPCCompat::storePtr(Register src, AbsoluteAddress dest)
 {
 	ispew("storePtr(reg, aadr)");
     MOZ_ASSERT(src != addressTempRegister);
-    x_li32(addressTempRegister, (uint32_t)dest.addr);
-    stw(src, addressTempRegister, 0);
+    int16_t low = ma_liAbs(addressTempRegister, dest);
+    stw(src, addressTempRegister, low);
 }
 
 void
 MacroAssemblerPPCCompat::clampIntToUint8(Register srcdest)
 {
-	ispew("[[ clampIntToUint8(reg)");
-	// If < 0, return 0; if > 255, return 255; else return same.
-	//
-	// Exploit this property for a branchless version:
-	// max(a,0) = (a + abs(a)) / 2 (do this first)
-	// min(a,255) = (a + 255 - abs(a-255)) / 2
-	// Use srcdest as temporary work area.
-
-	// Save the original value first.
-	x_mr(tempRegister, srcdest);
-
-	// Next, compute max(original,0), starting with abs(original).
-	// Absolute value routine from PowerPC Compiler Writer's Guide, p.50.
-	srawi(srcdest, tempRegister, 31);
-	xor_(addressTempRegister, srcdest, tempRegister);
-	subf(srcdest, srcdest, addressTempRegister);
-	// Finally, add original value and divide by 2. Leave in srcdest.
-	add(srcdest, srcdest, tempRegister);
-	srawi(srcdest, srcdest, 1);
-
-	// Now for min(srcdest, 255). First, compute abs(a-255) into adrTemp.
-	// We can clobber tempRegister safely now since we don't need the
-	// original value anymore, but we need to push srcdest since we need
-	// three working registers for the integer absolute value.
-	//
-	x_li32(addressTempRegister, 255);
-	stwu(srcdest, stackPointerRegister, -4); // cracked on G5, don't care
-	subf(addressTempRegister, addressTempRegister, srcdest); // T=B-A
-	// Okay to clobber dest now ...
-	srawi(srcdest, addressTempRegister, 31);
-	xor_(tempRegister, srcdest, addressTempRegister);
-	subf(addressTempRegister, srcdest, tempRegister);
-	// Now 255 - addressTempRegister. Get srcdest back between instructions.
-	x_li32(tempRegister, 255);
-	// (There were adequate instructions between this lwz and the stwu to
-	// keep them in separate G5 branch groups, so no nops are needed.)
-	lwz(srcdest, stackPointerRegister, 0);
-	subf(addressTempRegister, addressTempRegister, tempRegister); // T=B-A
-	// Add srcdest back to addressTempRegister, and divide by 2.
-	addi(stackPointerRegister, stackPointerRegister, 4);
-	add(srcdest, srcdest, addressTempRegister);
-	srawi(srcdest, srcdest, 1);
-
-	// Ta-daaa!
-	ispew("   clampIntToUint8(reg) ]]");
+    // Unsigned comparison also rejects negative int32 values.
+    cmplwi(srcdest, 255);
+    BufferOffset done = _bc(0, Assembler::BelowOrEqual);
+    srawi(srcdest, srcdest, 31);
+    nor(srcdest, srcdest, srcdest);
+    andi_rc(srcdest, srcdest, 255);
+    bindSS(done);
 }
 
 void
@@ -2947,24 +3028,12 @@ MacroAssemblerPPCCompat::unboxDouble(const ValueOperand &operand, FloatRegister 
 void
 MacroAssemblerPPCCompat::unboxDouble(const Address &src, FloatRegister dest)
 {
-	ispew("[[ unboxDouble(adr, fpr)");
-    ma_lw(tempRegister, Address(src.base, src.offset + PAYLOAD_OFFSET));
-    stwu(tempRegister, stackPointerRegister, -4);
-    // If the stack register was the source, we have to add another 4 here
-    // -- we just pushed!
-    if (src.base == stackPointerRegister)
-        ma_lw(tempRegister, Address(src.base, src.offset + TAG_OFFSET + 4));
-    else
-        ma_lw(tempRegister, Address(src.base, src.offset + TAG_OFFSET));
-    stwu(tempRegister, stackPointerRegister, -4);
-#if _PPC970_
-    x_nop();
-    x_nop();
-#endif
-	lfd(dest, stackPointerRegister, 0);
-	addi(stackPointerRegister, stackPointerRegister, 8);
-
-	ispew("   unboxDouble(adr, fpr) ]]");
+	ispew("unboxDouble(adr, fpr)");
+    // A double Value is the double itself -- high word in the tag slot, low
+    // word in the payload slot -- so this is one 8-byte load. No stack round
+    // trip, and so none of the "we just pushed" fixups the ValueOperand form
+    // below needs.
+    ma_ld(dest, src);
 }
 
 void
@@ -3072,7 +3141,7 @@ MacroAssemblerPPCCompat::boolValueToFloat32(const ValueOperand &operand,
                                              FloatRegister dest)
 {
 	ispew("[[ boolValueToFloat32(vo, fpr)");
-    convertBoolToInt32(addressTempRegister, operand.payloadReg());
+    convertBoolToInt32(operand.payloadReg(), addressTempRegister);
     convertInt32ToFloat32(addressTempRegister, dest);
     ispew("   boolValueToFloat32(vo, fpr) ]]");
 }
@@ -3379,6 +3448,9 @@ MacroAssemblerPPCCompat::jumpWithPatch(RepatchLabel *label, Condition cond, Labe
 
     BufferOffset bo = nextOffset();
     label->use(bo.getOffset());
+    // Must stay a long jump: executableCopy() rebases the lis/ori pair from a
+    // buffer offset to an address. Without it every Ion loop backedge jumps
+    // to garbage (R44-R47 Ion hang).
     addLongJump(bo);
     x_p_li32(tempRegister, dest);
     x_mtctr(tempRegister);
@@ -3646,11 +3718,12 @@ MacroAssemblerPPC::ma_callJit(const Register r)
 	// the *callee* to save LR, and the instruction set is written with this
 	// in mind (MIPS gets around this problem by saving $ra in the delay slot,
 	// but that's an ugly hack). Since we don't have a reliable way of writing the
-	// prologue of the JitCode we call to do this, we can't use LR for calls
-	// to generated code!
+	// prologue of the JitCode we call to do this, we can't rely on LR as the
+	// place the return address lives across the call body.
 	//
-	// Instead, we simply compute a return address and store that, and return to
-	// that instead, so that we basically act like x86.
+	// Instead, we compute a return address, push it, and return to that, so
+	// that we basically act like x86.  LR is still set by the bctrl below (to
+	// the same address) purely so that the callee's bclr hits the link stack.
 
 	CodeLabel returnPoint;
 
@@ -3658,7 +3731,15 @@ MacroAssemblerPPC::ma_callJit(const Register r)
 	ma_li32(tempRegister, returnPoint.patchAt()); // push computed return address
 	stwu(tempRegister, stackPointerRegister, -4);
 	// This is guaranteed to be in a different dispatch group, so no nops needed.
-	bctr(DontLinkB);
+	//
+	// LinkB on purpose: the pushed address is the word after this branch, so
+	// LR holds the same value, and the bclr the callee returns with is the
+	// form the 7450/970 link stack predicts (a bare bcctr is not, and bctrl is
+	// only cheaper there if the *matching* bclr follows, which is what retn()
+	// now emits).  Nothing reads LR across a JIT call; see Assembler-ppc.cpp's
+	// bind() notes and CodeGeneratorPPC::generateOutOfLineCode(), which sets
+	// LR as frameSize data *before* branching, never across a call.
+	bctr(LinkB);
 
 	// Return point is here.
 	bind(returnPoint.target());
@@ -3675,7 +3756,11 @@ MacroAssemblerPPC::ma_callJitHalfPush(Label *label) // XXX probably should chang
 
 	ma_li32(tempRegister, returnPoint.patchAt()); // push computed return address
 	stwu(tempRegister, stackPointerRegister, -4);
-	b(label);
+	// bl, and only for the LR/link-stack reason given in ma_callJit(): LR is
+	// the word after the branch in every form bind() can patch it to, which is
+	// exactly the address that was just pushed.  executableCopy() must not
+	// shorten a link-bit stanza to a single leading b for that reason.
+	bl(label);
 
 	// Return point is here.
 	bind(returnPoint.target());
@@ -3848,12 +3933,15 @@ MacroAssemblerPPCCompat::retn(Imm32 n)
 {
 	ispew("retn");
 	// The return address is on top of the stack, not LR.
-
     lwz(tempRegister, stackPointerRegister, 0);
-    x_mtctr(tempRegister); // LR is now restored, new dispatch group
+    // mtlr, not mtctr: bclr is what the 7450/970 link stack predicts, and
+    // ma_callJit() now pushes the matching entry with bctrl.  The address
+    // comes from the stack either way, so a bailout or a forced return that
+    // unwinds frames only costs a mispredict, never a wrong target.
+    x_mtlr(tempRegister); // new dispatch group
     addi(stackPointerRegister, stackPointerRegister, n.value);
     // Branch.
-    bctr(DontLinkB);
+    blr();
 }
 
 void
@@ -3939,12 +4027,10 @@ MacroAssembler::callWithABIPre(uint32_t *stackAdjust, bool callFromAsmJS)
     ispew("-- Movements resolved --");
 
 	// Forcibly align the stack. (We'll add a dummy stack frame in a moment.)
-	andi_rc(tempRegister, stackPointerRegister, 4);
-	// Save the old stack pointer so we can get it back after the call without
-	// screwing up the ABI-compliant routine's ability to walk stack frames.
+	// SysV/MorphOS requires r1 to be 16-byte aligned at the call site; the
+	// same alignment in one step instead of the old two-step (4 then 8) mask.
 	x_mr(stackSave, stackPointerRegister);
-	subf(stackPointerRegister, tempRegister, stackPointerRegister);
-	andi_rc(tempRegister, stackPointerRegister, 8);
+	andi_rc(tempRegister, stackPointerRegister, 15);
 	subf(stackPointerRegister, tempRegister, stackPointerRegister);
 	// Pull down 512 bytes for a generous stack frame that should accommodate anything.
 	x_subi(stackPointerRegister, stackPointerRegister, 512);
@@ -3984,12 +4070,12 @@ MacroAssemblerPPCCompat::callWithABIOptimized(void *fun, MoveOp::Type result)
 	uint32_t stackAdjust = 0;
 	ispew("vv -- callWithABI(void *, result) -- vv");
 
-    if ((uint32_t)fun & 0xfc000000) { // won't fit in 26 bits
+    if ((uint32_t)fun & 0xfe000000) { // AA=1 reach is 0..0x01fffffc
         x_li32(addressTempRegister, (uint32_t)fun);
         x_mtctr(addressTempRegister); // Load CTR here to avoid nops later.
     }
     asMasm().callWithABIPre(&stackAdjust);
-    if ((uint32_t)fun & 0xfc000000) { // won't fit in 26 bits
+    if ((uint32_t)fun & 0xfe000000) { // AA=1 reach is 0..0x01fffffc
         bctr(LinkB);
     } else {
         _b((uint32_t)fun, AbsoluteBranch, LinkB);
@@ -4160,7 +4246,7 @@ MacroAssemblerPPCCompat::toggledJump(Label *label)
     m_buffer.ensureSpace(24); // make sure this isn't broken up.
     CodeOffset ret(nextOffset().getOffset());
     x_nop(); // This will be patched by ToggleToJmp.
-    b(label);
+    b(label, false, /* pad = */ true); // ToggleToCmp() skips a fixed distance.
 
     // This should always be a branch+4 bytes long, including the nop.
     // If we're out of memory, however, we're probably already screwed.

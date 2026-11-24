@@ -840,8 +840,19 @@ class NameIC : public IonCache
 IONCACHE_KIND_LIST(CACHE_CASTS)
 #undef OPCODE_CASTS
 
+bool IsCacheableSetPropCallScripted(JSObject* obj, JSObject* holder, Shape* shape,
+                                    bool* isTemporarilyUnoptimizable = nullptr);
+bool IsCacheableSetPropCallNative(JSObject* obj, JSObject* holder, Shape* shape);
+bool IsCacheableGetPropCallNative(JSObject* obj, JSObject* holder, Shape* shape);
+bool IsCacheableGetPropCallScripted(JSObject* obj, JSObject* holder, Shape* shape,
+                                    bool* isTemporarilyUnoptimizable = nullptr);
 bool IsCacheableProtoChainForIonOrCacheIR(JSObject* obj, JSObject* holder);
 bool IsCacheableGetPropReadSlotForIonOrCacheIR(JSObject* obj, JSObject* holder, PropertyResult prop);
+
+[[nodiscard]] bool
+ValueToNameOrSymbolId(JSContext* cx, HandleValue idval, MutableHandleId id, bool* nameOrSymbol);
+
+void* GetReturnAddressToIonCode(JSContext* cx);
 
 } // namespace jit
 } // namespace js

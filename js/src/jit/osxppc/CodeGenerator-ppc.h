@@ -167,6 +167,9 @@ class CodeGeneratorPPC : public CodeGeneratorShared
     // Instruction visitors.
     virtual void visitMinMaxD(LMinMaxD *ins);
     virtual void visitMinMaxF(LMinMaxF *ins);
+#if defined(JS_CODEGEN_PPC_ISEL)
+    virtual void visitMinMaxI(LMinMaxI *ins);
+#endif
     virtual void visitAbsD(LAbsD *ins);
     virtual void visitAbsF(LAbsF *ins);
     virtual void visitSqrtD(LSqrtD *ins);
@@ -182,6 +185,7 @@ class CodeGeneratorPPC : public CodeGeneratorShared
 
     virtual void visitDivPowTwoI(LDivPowTwoI *ins);
     virtual void visitModPowTwoI(LModPowTwoI *ins);
+    virtual void visitDivOrModConstantI(LDivOrModConstantI *ins);
     virtual void visitPowHalfD(LPowHalfD *ins);
     virtual void visitShiftI(LShiftI *ins);
     virtual void visitUrshD(LUrshD *ins);

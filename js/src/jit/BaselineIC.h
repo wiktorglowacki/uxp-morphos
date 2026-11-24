@@ -1024,11 +1024,13 @@ class ICSetElem_Fallback : public ICFallbackStub
     static const uint32_t MAX_OPTIMIZED_STUBS = 8;
 
     void noteArrayWriteHole() {
-        extra_ = 1;
+        extra_ |= 0x1;
     }
     bool hasArrayWriteHole() const {
-        return extra_;
+        return extra_ & 0x1;
     }
+    void noteHasTypedArrayOOB() { extra_ |= 0x2; }
+    bool hasTypedArrayOOB() const { return extra_ & 0x2; }
 
     // Compiler for this stub kind.
     class Compiler : public ICStubCompiler {
@@ -3354,6 +3356,16 @@ IsCacheableDOMProxy(JSObject* obj)
 }
 
 struct IonOsrTempData;
+
+void EmitUnboxedPreBarrierForBaseline(MacroAssembler& masm, const BaseIndex& address,
+                                      JSValueType type);
+
+// Store a boxed value, preserving native TypedObject float layout on PPC.
+template <typename S, typename T>
+void BaselineStoreToTypedArray(JSContext* cx, MacroAssembler& masm, Scalar::Type type,
+                              const S& value, const T& dest, Register scratch,
+                              Label* failure, Label* failureModifiedScratch,
+                              bool nativeFloats = false);
 
 } // namespace jit
 } // namespace js

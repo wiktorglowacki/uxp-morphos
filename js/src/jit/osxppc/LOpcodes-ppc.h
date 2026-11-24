@@ -11,6 +11,7 @@
 
 #define LIR_CPU_OPCODE_LIST(_)  \
     _(BoxFloatingPoint)         \
+    _(DivOrModConstantI)        \
     _(UDivOrMod)                \
 
 

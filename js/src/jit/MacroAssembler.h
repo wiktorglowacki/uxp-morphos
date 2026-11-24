@@ -202,6 +202,8 @@ namespace jit {
 // Defined in JitFrames.h
 enum ExitFrameTokenValues;
 
+class AutoSaveLiveRegisters;
+
 // The public entrypoint for emitting assembly. Note that a MacroAssembler can
 // use cx->lifoAlloc, so take care not to interleave masm use with other
 // lifoAlloc use if one will be destroyed before the other.
@@ -433,6 +435,10 @@ class MacroAssembler : public MacroAssemblerSpecific
     void PushRegsInMask(LiveRegisterSet set)
                             DEFINED_ON(arm, arm64, mips32, mips64, loongarch64, ppc, x86_shared);
     void PushRegsInMask(LiveGeneralRegisterSet set);
+
+    // Store to reserved space ending at dest, using the PushRegsInMask layout.
+    void storeRegsInMask(LiveRegisterSet set, Address dest, Register scratch)
+        DEFINED_ON(ppc, x86_shared);
 
     void PopRegsInMask(LiveRegisterSet set);
     void PopRegsInMask(LiveGeneralRegisterSet set);
@@ -1663,7 +1669,7 @@ class MacroAssembler : public MacroAssemblerSpecific
             break;
           case Scalar::Int16:
           case Scalar::Uint16:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
             store16Swapped(value, dest);
 #else
             store16(value, dest);
@@ -1671,7 +1677,7 @@ class MacroAssembler : public MacroAssemblerSpecific
             break;
           case Scalar::Int32:
           case Scalar::Uint32:
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
             store32ByteSwapped(value, dest);
 #else
             store32(value, dest);
@@ -1988,6 +1994,8 @@ class MacroAssembler : public MacroAssemblerSpecific
                                bool compilingWasm);
 
     void convertInt32ValueToDouble(const Address& address, Register scratch, Label* done);
+    void convertInt32ValueToDouble(ValueOperand val);
+
     void convertValueToDouble(ValueOperand value, FloatRegister output, Label* fail) {
         convertValueToFloatingPoint(value, output, fail, MIRType::Double);
     }
@@ -2204,6 +2212,8 @@ class MacroAssembler : public MacroAssemblerSpecific
     AfterICSaveLive icSaveLive(LiveRegisterSet& liveRegs);
     [[nodiscard]] bool icBuildOOLFakeExitFrame(void* fakeReturnAddr, AfterICSaveLive& aic);
     void icRestoreLive(LiveRegisterSet& liveRegs, AfterICSaveLive& aic);
+
+    [[nodiscard]] bool icBuildOOLFakeExitFrame(void* fakeReturnAddr, AutoSaveLiveRegisters& save);
 
     // Align the stack pointer based on the number of arguments which are pushed
     // on the stack, such that the JitFrameLayout would be correctly aligned on

@@ -287,6 +287,15 @@ ReserveProcessExecutableMemory(size_t bytes)
     // Note that randomAddr is just a hint: if the address is not available
     // mmap will pick a different address.
     void* randomAddr = ComputeRandomAllocationAddress();
+#if defined(XP_MORPHOS)
+    void* p = MozTaggedAnonymousMmap(randomAddr, bytes,
+                                     PROT_READ | PROT_WRITE | PROT_EXEC,
+                                     MAP_PRIVATE | MAP_ANON,
+                                     -1, 0, "js-executable-memory");
+    if (p == MAP_FAILED)
+        return nullptr;
+    return p;
+#else
 #ifdef PROT_MPROTECT
     void* p = MozTaggedAnonymousMmap(randomAddr, bytes,
                                      PROT_MPROTECT(PROT_EXEC | PROT_WRITE | PROT_READ),
@@ -299,6 +308,7 @@ ReserveProcessExecutableMemory(size_t bytes)
     if (p == MAP_FAILED)
         return nullptr;
     return p;
+#endif
 }
 
 static void
@@ -308,6 +318,7 @@ DeallocateProcessExecutableMemory(void* addr, size_t bytes)
     MOZ_ASSERT(!result || errno == ENOMEM);
 }
 
+#if !defined(XP_MORPHOS)
 static unsigned
 ProtectionSettingToFlags(ProtectionSetting protection)
 {
@@ -324,10 +335,16 @@ ProtectionSettingToFlags(ProtectionSetting protection)
     MOZ_CRASH();
 #endif
 }
+#endif
 
 static void
 CommitPages(void* addr, size_t bytes, ProtectionSetting protection)
 {
+#if defined(XP_MORPHOS)
+    (void)addr;
+    (void)bytes;
+    (void)protection;
+#else
     void* p = MozTaggedAnonymousMmap(addr, bytes,
 #ifdef PROT_MPROTECT
                                      ProtectionSettingToFlags(protection) |
@@ -338,17 +355,23 @@ CommitPages(void* addr, size_t bytes, ProtectionSetting protection)
                                      MAP_FIXED | MAP_PRIVATE | MAP_ANON,
                                      -1, 0, "js-executable-memory");
     MOZ_RELEASE_ASSERT(addr == p);
+#endif
 }
 
 static void
 DecommitPages(void* addr, size_t bytes)
 {
+#if defined(XP_MORPHOS)
+    (void)addr;
+    (void)bytes;
+#else
     // Use mmap with MAP_FIXED and PROT_NONE. Inspired by jemalloc's
     // pages_decommit.
     void* p = MozTaggedAnonymousMmap(addr, bytes, PROT_NONE,
                                      MAP_FIXED | MAP_PRIVATE | MAP_ANON,
                                      -1, 0, "js-executable-memory");
     MOZ_RELEASE_ASSERT(addr == p);
+#endif
 }
 #endif
 
@@ -406,7 +429,11 @@ class PageBitSet
 // Limit on the number of bytes of executable memory to prevent JIT spraying
 // attacks.
 #if JS_BITS_PER_WORD == 32
+# if defined(XP_MORPHOS)
+static const size_t MaxCodeBytesPerProcess = 32 * 1024 * 1024;
+# else
 static const size_t MaxCodeBytesPerProcess = 128 * 1024 * 1024;
+# endif
 #else
 static const size_t MaxCodeBytesPerProcess = 1 * 1024 * 1024 * 1024;
 #endif
@@ -635,32 +662,50 @@ js::jit::DeallocateExecutableMemory(void* addr, size_t bytes)
 bool
 js::jit::InitProcessExecutableMemory()
 {
+#ifdef JS_CODEGEN_NONE
+    return true;
+#else
     return execMemory.init();
+#endif
 }
 
 void
 js::jit::ReleaseProcessExecutableMemory()
 {
+#ifndef JS_CODEGEN_NONE
     execMemory.release();
+#endif
 }
 
 bool
 js::jit::CanLikelyAllocateMoreExecutableMemory()
 {
+#ifdef JS_CODEGEN_NONE
+    return false;
+#else
+#ifdef XP_MORPHOS
+    // The MorphOS process cap is 32 MB; a 16 MB reserve would refuse new
+    // compilation at half the pool. Keep a small reserve so the last pages are
+    // not handed out speculatively.
+    static const size_t BufferSize = 2 * 1024 * 1024;
+#else
     // Use a 16 MB buffer.
     static const size_t BufferSize = 16 * 1024 * 1024;
+#endif
 
     MOZ_ASSERT(execMemory.bytesAllocated() <= MaxCodeBytesPerProcess);
 
     return execMemory.bytesAllocated() + BufferSize <= MaxCodeBytesPerProcess;
+#endif
 }
 
 bool
 js::jit::ReprotectRegion(void* start, size_t size, ProtectionSetting protection)
 {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) || defined(XP_MORPHOS)
     // PPC JIT mappings are permanently RWX; avoid a syscall for every link,
-    // inline-cache patch, and barrier toggle.
+    // inline-cache patch, and barrier toggle. MorphOS has no page protection,
+    // including in an interpreter-only build with no executable arena.
     return true;
 #else
     // Calculate the start of the page containing this region,

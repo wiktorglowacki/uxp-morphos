@@ -162,15 +162,19 @@ JitRuntime::generateEnterJIT(JSContext *cx, EnterJitType type)
     // requiring ABI compliance (it will live in r18 in just a moment).
     masm.x_mr(r12, sp);
 
-    // Save LR and CR to the caller's linkage area.
-    masm.x_mflr(r0);
-    masm.stw(r0, sp, 8);
-    masm.mfcr(r0);
-    masm.stw(r0, sp, 4);
-
-    // Now create the stack frame, in a fully ABI compliant manner so that
+    // Create the stack frame first, in a fully ABI compliant manner so that
     // VMFunctions we call can walk the stack back.
     masm.stwu(sp, sp, -((uint16_t)sizeof(EnterJITStack)));
+
+    // Save LR inside our own frame.  On SysV/MorphOS the caller's linkage area
+    // holds the caller's LR at 4(r1) (Darwin uses 8), so the old stores would
+    // overwrite it and EnterIon would return into CR.
+    // CR is not saved: cr0/cr1 and cr5-cr7 are volatile under SysV, the JIT
+    // writes only those, and cr2-cr4 are never touched, so a mfcr/stw/lwz/mtcrf
+    // round trip on every call into Ion buys nothing. The savedCR slot stays
+    // unused, like the reserved0-2 slots next to it.
+    masm.x_mflr(r0);
+    masm.stw(r0, sp, offsetof(EnterJITStack, savedLR));
 
     // Dump the GPRs in the new frame. Emit an unrolled loop.
     // We don't need to save any FPRs.
@@ -417,14 +421,12 @@ JitRuntime::generateEnterJIT(JSContext *cx, EnterJitType type)
     }
     MOZ_ASSERT(j == 56);
 
-    // Tear down frame.
-    masm.addi(sp, sp, sizeof(EnterJITStack));
-
-    // Fetch original LR and CR from linkage area.
-    masm.lwz(r0, sp, 8);
+    // Fetch LR from our own frame, then tear it down. CR was never saved (see
+    // the prologue), and the JIT only writes volatile fields.
+    masm.lwz(r0, sp, offsetof(EnterJITStack, savedLR));
     masm.x_mtlr(r0);
-    masm.lwz(r0, sp, 4);
-    masm.x_mtcr(r0);
+
+    masm.addi(sp, sp, sizeof(EnterJITStack));
 
     // Return true.
     masm.x_li32(r3, 1);
@@ -842,13 +844,14 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
     JS_STATIC_ASSERT((Register::Codes::VolatileMask &
         ~Register::Codes::WrapperMask) == 0);
 
-    // We can try to make this a direct call with a quick bl iff the
-    // target address can be expressed in 26 bits. We can't really do this
-    // in an offset because we don't know this wrapper's final location. If
-    // a long call, load the address into CTR here because we will need both
+    // We can try to make this a direct call with a quick bl iff the target
+    // address is inside the sign-extended 26-bit absolute displacement
+    // (0..0x01fffffc). We can't really do this in an offset because we don't
+    // know this wrapper's final location. If a long call, load the address
+    // into CTR here because we will need both
 	// temp registers later, and the CPU can load it into cache at
 	// its leisure (G5 especially).
-    if ((uint32_t)f.wrapped & 0xfc000000) { // won't fit in 26 bits
+    if ((uint32_t)f.wrapped & 0xfe000000) { // AA=1 reach is 0..0x01fffffc
 	    masm.x_li32(tempRegister, (uint32_t)f.wrapped);
 	    masm.x_mtctr(tempRegister);
     }
@@ -876,45 +879,57 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
                 ExitFrameLayout::SizeWithFooter());
     }
 
+    // MorphOS PPC ABI: every aggregate/class parameter is passed by invisible
+    // reference.  A JS::Handle<T> parameter is compiled as "pointer to a word
+    // that holds the address of the value", while the VM call ABI stores the
+    // value itself in the exit frame.  The words are materialised after the
+    // outparam reservation (so sp no longer moves) and before the move
+    // resolver reads them.
+    uint32_t byRefTemps = 0;
+#ifdef XP_MORPHOS
+    for (uint32_t i = 0; i < f.explicitArgs; i++) {
+        VMFunction::ArgProperties prop = f.argProperties(i);
+        if ((prop == VMFunction::WordByRef || prop == VMFunction::DoubleByRef) &&
+            f.argRootType(i) != VMFunction::RootNone)
+            byRefTemps++;
+    }
+#endif
+
     // Reserve space for the outparameter.
     // TODO: Coalesce back-to-back stack reservations (but still use
     // reserveStack to make the coalesced reservation so that framePushed_
     // matches).
-    Register outReg = InvalidReg;
+    bool hasOutParam = f.outParam != Type_Void;
     switch (f.outParam) {
       case Type_Value:
-        outReg = r0;
-        //regs.take(outReg);
         masm.reserveStack(sizeof(Value));
-        masm.x_mr(outReg, stackPointerRegister);
         break;
 
       case Type_Handle:
-        outReg = r0;
-        //regs.take(outReg);
         // masm.PushEmptyRooted can clobber r12, so save it temporarily.
-        if (f.explicitArgs && f.outParamRootType == VMFunction::RootValue)
+        if (f.explicitArgs)
             masm.x_mr(r4, argsBase); // it's not in use yet
         masm.PushEmptyRooted(f.outParamRootType);
-        if (f.explicitArgs && f.outParamRootType == VMFunction::RootValue)
+        if (f.explicitArgs)
             masm.x_mr(argsBase, r4); // and it's still not
-        masm.x_mr(outReg, stackPointerRegister);
+#ifdef XP_MORPHOS
+        // MorphOS ABI: MutableHandle<T> is a class passed by invisible
+        // reference.  The rooted slot pushed above is not a C++ object, so
+        // hand the callee the address of a word holding the slot's address.
+        masm.reserveStack(sizeof(void*));
+        masm.addi(tempRegister, stackPointerRegister, sizeof(void*));
+        masm.storePtr(tempRegister, Address(stackPointerRegister, 0));
+#endif
         break;
 
       case Type_Int32:
       case Type_Pointer:
       case Type_Bool:
-        outReg = r0;
-        //regs.take(outReg);
         masm.reserveStack(sizeof(int32_t));
-        masm.x_mr(outReg, stackPointerRegister);
         break;
 
       case Type_Double:
-        outReg = r0;
-        //regs.take(outReg);
         masm.reserveStack(sizeof(double));
-        masm.x_mr(outReg, stackPointerRegister);
         break;
 
       default:
@@ -922,11 +937,33 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
         break;
     }
 
+    // Reserve the per-handle words and store each handle's slot address.
+    // They are allocated after the outparam buffer so that the latter stays
+    // adjacent to the exit frame, where MarkJitExitFrame looks for it.
+    if (byRefTemps) {
+        size_t disp = 0;
+        uint32_t slot = 0;
+        masm.reserveStack(byRefTemps * sizeof(void*));
+        for (uint32_t i = 0; i < f.explicitArgs; i++) {
+            VMFunction::ArgProperties prop = f.argProperties(i);
+            bool byRef = prop == VMFunction::WordByRef || prop == VMFunction::DoubleByRef;
+            if (byRef && f.argRootType(i) != VMFunction::RootNone) {
+                masm.addi(tempRegister, argsBase, (int32_t)disp);
+                masm.storePtr(tempRegister,
+                              Address(stackPointerRegister, slot * sizeof(void*)));
+                slot++;
+            }
+            disp += (prop == VMFunction::DoubleByRef || prop == VMFunction::DoubleByValue)
+                    ? 2 * sizeof(void*) : sizeof(void*);
+        }
+    }
+
     Register temp = regs.getAny();
     masm.setupUnalignedABICall(temp);
     masm.passABIArg(cxreg);
 
     size_t argDisp = 0;
+    uint32_t byRefSlot = 0;
     JitSpew(JitSpew_Codegen, ">>> VMFn: %i args to copy", f.explicitArgs);
     MOZ_ASSERT(f.explicitArgs < 8);
 
@@ -949,16 +986,36 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
             break;
           case VMFunction::WordByRef:
             ispew("VMFunction: arg by ref");
-            masm.passABIArg(
-                MoveOperand(argsBase, argDisp, MoveOperand::EFFECTIVE_ADDRESS),
+            if (byRefTemps && f.argRootType(explicitArg) != VMFunction::RootNone) {
+                // Handle<T>: under the MorphOS ABI the handle is passed by
+                // invisible reference, so the callee wants the address of the
+                // word prepared above (which holds the exit-frame slot).
+                masm.passABIArg(
+                    MoveOperand(stackPointerRegister, byRefSlot * sizeof(void*),
+                                MoveOperand::EFFECTIVE_ADDRESS),
                     MoveOp::GENERAL);
+                byRefSlot++;
+            } else {
+                masm.passABIArg(
+                    MoveOperand(argsBase, argDisp, MoveOperand::EFFECTIVE_ADDRESS),
+                    MoveOp::GENERAL);
+            }
             argDisp += sizeof(void *);
             break;
           case VMFunction::DoubleByRef:
             ispew("VMFunction: double by ref");
-            masm.passABIArg(
-                MoveOperand(argsBase, argDisp, MoveOperand::EFFECTIVE_ADDRESS),
+            if (byRefTemps && f.argRootType(explicitArg) != VMFunction::RootNone) {
+                // HandleValue: same indirection as above.
+                masm.passABIArg(
+                    MoveOperand(stackPointerRegister, byRefSlot * sizeof(void*),
+                                MoveOperand::EFFECTIVE_ADDRESS),
                     MoveOp::GENERAL);
+                byRefSlot++;
+            } else {
+                masm.passABIArg(
+                    MoveOperand(argsBase, argDisp, MoveOperand::EFFECTIVE_ADDRESS),
+                    MoveOp::GENERAL);
+            }
             // Even though the register is word-sized, the stack uses a
             // 64-bit quantity.
             argDisp += 2 * sizeof(void *);
@@ -966,9 +1023,19 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
         }
     }
 
-    // Copy the implicit outparam, if any.
-    if (outReg != InvalidReg)
-        masm.passABIArg(outReg);
+    // Copy the implicit outparam, if any.  For Type_Handle this is the word
+    // prepared above that holds the rooted slot's address; for the other
+    // kinds it is the slot itself.  Either way the buffer was reserved
+    // before the by-ref words, so its address is the current stack pointer
+    // plus those words.  Passing it as an effective address (instead of
+    // materialising it in r0 earlier) also keeps it from being clobbered by
+    // the by-ref stores, which use r0 as their scratch register.
+    if (hasOutParam) {
+        masm.passABIArg(
+            MoveOperand(stackPointerRegister, byRefTemps * sizeof(void*),
+                        MoveOperand::EFFECTIVE_ADDRESS),
+            MoveOp::GENERAL);
+    }
 
     if (!generateTLEnterVM(cx, masm, f))
         return nullptr;
@@ -976,7 +1043,7 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
     // Keep this sequence open-coded: argsBase lives in r12 above, and the
     // argument move resolver in callWithABIPre still needs it.
     masm.callWithABIPre(&stackAdjust);
-    if ((uint32_t)f.wrapped & 0xfc000000) {
+    if ((uint32_t)f.wrapped & 0xfe000000) {
         masm.x_li32(tempRegister, (uint32_t)f.wrapped);
         masm.x_mtctr(tempRegister);
         masm.bctr(Assembler::LinkB);
@@ -1001,9 +1068,20 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
         break;
     }
 
+    // The handle-argument words were allocated last, so they are on top of
+    // the stack and must be dropped before the outparam buffer (freeing them
+    // after it would step over the exit frame and lose the return address).
+    if (byRefTemps)
+        masm.freeStack(byRefTemps * sizeof(void*));
+
     // Load the outparam and free any allocated stack.
     switch (f.outParam) {
       case Type_Handle:
+        // Drop the &Handle word first; popRooted below expects the rooted
+        // slot at the top of the stack.
+#ifdef XP_MORPHOS
+        masm.freeStack(sizeof(void*));
+#endif
         masm.popRooted(f.outParamRootType, ReturnReg, JSReturnOperand);
         break;
 
@@ -1019,10 +1097,12 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
         break;
 
       case Type_Bool:
-        // Boolean on PowerPC, natively, is a 32-bit word. Load that,
-        // not just the first byte like ARM and x86 do (and in a nauseating
-        // little endian fashion at that).
+#ifdef XP_MORPHOS
+        // MorphOS bool is one byte; Darwin's PPC ABI uses a word.
+        masm.load8ZeroExtend(Address(stackPointerRegister, 0), ReturnReg);
+#else
         masm.load32(Address(stackPointerRegister, 0), ReturnReg);
+#endif
         masm.freeStack(sizeof(int32_t));
         break;
 
@@ -1045,13 +1125,30 @@ JitRuntime::generateVMWrapper(JSContext *cx, const VMFunction &f)
     Linker linker(masm);
     AutoFlushICache afc("VMWrapper");
     JitCode *wrapper = linker.newCode<NoGC>(cx, OTHER_CODE);
+#ifdef XP_MORPHOS
+    MorphOSStage(90, (unsigned)(uintptr_t)wrapper);
+#endif
+#ifdef XP_MORPHOS
+    if (wrapper)
+        MorphOSTrace("vwat %s=%p", f.name(), (void*)wrapper->raw());
+#endif
     if (!wrapper)
         return NULL;
 
     // linker.newCode may trigger a GC and sweep functionWrappers_ so we have to
     // use relookupOrAdd instead of add.
-    if (!functionWrappers_->relookupOrAdd(p, &f, wrapper))
+#ifdef XP_MORPHOS
+    MorphOSStage(91, 0);
+#endif
+    if (!functionWrappers_->relookupOrAdd(p, &f, wrapper)) {
+#ifdef XP_MORPHOS
+        MorphOSStage(92, 0);
+#endif
         return NULL;
+    }
+#ifdef XP_MORPHOS
+    MorphOSStage(93, 0);
+#endif
 
     return wrapper;
 }
@@ -1289,12 +1386,12 @@ JitRuntime::generateProfilerExitFrameTailStub(JSContext* cx)
 
     // Handling of each case is dependent on FrameDescriptor.type
     BufferOffset handle_IonJS, handle_BaselineStub, handle_Rectifier,
-        handle_IonAccessorIC, handle_Entry, end;
+        handle_IonICCall, handle_Entry, end;
 
     handle_IonJS = masm._bc(0,
         masm.ma_cmp(scratch2, Imm32(JitFrame_IonJS), Assembler::Equal));
-    handle_IonAccessorIC = masm._bc(0,
-        masm.ma_cmp(scratch2, Imm32(JitFrame_IonAccessorIC), Assembler::Equal));
+    handle_IonICCall = masm._bc(0,
+        masm.ma_cmp(scratch2, Imm32(JitFrame_IonICCall), Assembler::Equal));
     handle_Rectifier = masm._bc(0,
         masm.ma_cmp(scratch2, Imm32(JitFrame_BaselineJS), Assembler::Equal));
     handle_BaselineStub = masm._bc(0,
@@ -1472,7 +1569,7 @@ JitRuntime::generateProfilerExitFrameTailStub(JSContext* cx)
         masm.ret();
     }
 
-    // JitFrame_IonAccessorIC
+    // JitFrame_IonICCall
     //
     // The caller is always an IonJS frame.
     //
@@ -1480,21 +1577,21 @@ JitRuntime::generateProfilerExitFrameTailStub(JSContext* cx)
     //              Ion-ReturnAddr
     //              ... ion frame data ... |- AccFrame-Descriptor.Size
     //              StubCode             |
-    //              AccFrame-Descriptor  |- IonAccessorICFrameLayout::Size()
+    //              AccFrame-Descriptor  |- IonICCallFrameLayout::Size()
     //              AccFrame-ReturnAddr  |
     //              ... accessor frame data & args ... |- Descriptor.Size
     //              ActualArgc      |
     //              CalleeToken     |- JitFrameLayout::Size()
     //              Descriptor      |
     //    FP -----> ReturnAddr      |
-    masm.bindSS(handle_IonAccessorIC);
+    masm.bindSS(handle_IonICCall);
     {
         // scratch2 := StackPointer + Descriptor.size + JitFrameLayout::Size()
         masm.add(scratch2, StackPointer, scratch1);
         masm.addPtr(Imm32(JitFrameLayout::Size()), scratch2);
 
         // scratch3 := AccFrame-Descriptor.Size
-        masm.loadPtr(Address(scratch2, IonAccessorICFrameLayout::offsetOfDescriptor()), scratch3);
+        masm.loadPtr(Address(scratch2, IonICCallFrameLayout::offsetOfDescriptor()), scratch3);
 #ifdef DEBUG
         // Assert previous frame is an IonJS frame.
         masm.movePtr(scratch3, scratch1);
@@ -1502,20 +1599,20 @@ JitRuntime::generateProfilerExitFrameTailStub(JSContext* cx)
         {
             Label checkOk;
             masm.branch32(Assembler::Equal, scratch1, Imm32(JitFrame_IonJS), &checkOk);
-            masm.assumeUnreachable("IonAccessorIC frame must be preceded by IonJS frame");
+            masm.assumeUnreachable("IonICCall frame must be preceded by IonJS frame");
             masm.bind(&checkOk);
         }
 #endif
         masm.rshiftPtr(Imm32(FRAMESIZE_SHIFT), scratch3);
 
         // lastProfilingCallSite := AccFrame-ReturnAddr
-        masm.loadPtr(Address(scratch2, IonAccessorICFrameLayout::offsetOfReturnAddress()), scratch1);
+        masm.loadPtr(Address(scratch2, IonICCallFrameLayout::offsetOfReturnAddress()), scratch1);
         masm.storePtr(scratch1, lastProfilingCallSite);
 
         // lastProfilingFrame := AccessorFrame + AccFrame-Descriptor.Size +
-        //                       IonAccessorICFrameLayout::Size()
+        //                       IonICCallFrameLayout::Size()
         masm.add(scratch1, scratch2, scratch3);
-        masm.addPtr(Imm32(IonAccessorICFrameLayout::Size()), scratch1);
+        masm.addPtr(Imm32(IonICCallFrameLayout::Size()), scratch1);
         masm.storePtr(scratch1, lastProfilingFrame);
         masm.ret();
     }

@@ -84,7 +84,16 @@ static constexpr Register stackPointerRegister = r1;
 static constexpr Register tempRegister = r0;
 static constexpr Register addressTempRegister = r12;
 // The OS X ABI documentation recommends r2 for this, not r11 like we used to.
+// MorphOS is a different story: r2 is the EmulHandle that every
+// <proto/*.h> call loads through, so it can never be scratch there.
+// Slot 11 is the real r11 (the enum aliases it as "lr" because the backend
+// uses that name as the LR pseudo-register and never emits it as a GPR);
+// r11 is volatile in the SysV ABI, so it is safe to clobber here.
+#if defined(XP_MORPHOS)
+static constexpr Register emergencyTempRegister = lr;
+#else
 static constexpr Register emergencyTempRegister = r2;
+#endif
 static constexpr FloatRegister fpTempRegister = f0;
 static constexpr FloatRegister fpConversionRegister = f2;
 
@@ -276,6 +285,9 @@ enum PPCOpcodes {
     PPC_frsqrte = 0xFC000034, // floating reciprocal square root estimate
     PPC_fnmsub  = 0xFC00003C, // floating fused negative multiply-subtract
     PPC_fmadd   = 0xFC00003A, // floating fused multiply-add
+#if defined(JS_CODEGEN_PPC_ISEL)
+    PPC_isel    = 0x7C00001E, // integer select (POWER6 / e5500; absent on 7450)
+#endif
     PPC_lbz     = 0x88000000, // load byte and zero
     PPC_lbzx    = 0x7C0000AE, // load byte and zero indexed
     PPC_ld      = 0xE8000000, // load doubleword
@@ -351,7 +363,7 @@ enum PPCOpcodes {
     PPC_subfe   = 0x7C000110, // subtract from extended
     PPC_subfze  = 0x7C000190, // subtract from zero extended
     PPC_subfo   = 0x7C000450, // subtract from with overflow
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(XP_MORPHOS)
     PPC_trap    = 0x7FE00008, // trap word (extended from tw 31,r0,r0)
 #else
 #error Specify the trap word for your PPC operating system
@@ -935,6 +947,13 @@ class Assembler : public AssemblerShared
 	BufferOffset cmpwi(Register ra, int16_t im);
 	BufferOffset cmplw(Register ra, Register rb);
 	BufferOffset cmplwi(Register ra, int16_t im);
+
+#if defined(JS_CODEGEN_PPC_ISEL)
+	// Integer select: rd = CR[crb] ? ra : rb.  POWER6 class (e5500 only —
+	// the 7450 has no isel and ppc-morphos-as -m7450 rejects it), so both
+	// this and the constant are behind the lane define.
+	BufferOffset isel(Register rd, Register ra, Register rb, uint8_t crb);
+#endif
 	
 	BufferOffset srawi(Register id, Register rs, uint8_t n);
 	
@@ -1261,6 +1280,19 @@ class Assembler : public AssemblerShared
 
 static const uint32_t OpcodeShift = 26;
 static const uint32_t OpcodeBits = 6;
+
+// Reserved lengths of a *forward* branch whose target is not known yet: the
+// label for it cannot be bound until the code after the branch exists, and
+// bind() may have to grow the branch to the four-word lis/ori/mtctr/bctr form
+// in place, so that much space has to be there from the start.
+//
+// A label that is already bound needs none of this: |b| reaches 32 MB, |bc|
+// reaches 32 KB, and a conditional whose target is between the two is
+// |bc !cond,+8; b| (PPC_BC_NEAR_LENGTH). Padding a bound branch cost three to
+// four dead nops on every loop back edge and on every already-emitted target.
+#define PPC_B_STANZA_LENGTH 16
+#define PPC_BC_STANZA_LENGTH 20
+#define PPC_BC_NEAR_LENGTH 8
 
 class Instruction
 {

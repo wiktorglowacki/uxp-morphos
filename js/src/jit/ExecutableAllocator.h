@@ -34,6 +34,10 @@
 #include <limits>
 #include <stddef.h> // for ptrdiff_t
 
+#ifdef XP_MORPHOS
+#include <clib/exec_protos.h>
+#endif
+
 #include "jsalloc.h"
 
 #ifdef JS_CODEGEN_ARM
@@ -63,7 +67,7 @@ extern  "C" void sync_instruction_memory(caddr_t v, u_int len);
 #endif
 #endif
 
-#ifdef JS_CPU_PPC_OSX
+#if defined(JS_CPU_PPC_OSX) && !defined(XP_MORPHOS)
 extern "C" void sys_icache_invalidate(const void* addr, size_t len);
 #endif
 
@@ -308,7 +312,66 @@ class ExecutableAllocator
 #elif JS_CPU_PPC_OSX
     static void cacheFlush(void* code, size_t size)
     {
+#if defined(XP_MORPHOS)
+        // Inline dcbst/sync/icbi/sync/isync over cache lines, matching the
+        // routine the working MorphOS JSC port uses (Wayfarer-JIT
+        // 0x1d84833c): clean the data cache for the range, order the writes,
+        // invalidate the matching instruction lines, then order and refetch.
+        // Written with plain mnemonics and no -mcpu requirement; "sync"
+        // assembles to the hwsync encoding (0x7c0004ac) on every PPC.
+        //
+        // The line stride must match the CPU: the 7450 family has 32-byte
+        // lines, and a 64-byte stride would leave every second line stale, so
+        // 64 is opt-in per lane (JS_CODEGEN_PPC_CACHELINE64, set in the e5500
+        // mozconfig where the P5040 has 64-byte lines and 32 doubles the work).
+#if defined(JS_CODEGEN_PPC_CACHELINE64)
+        const uintptr_t lineSize = 64;
+#else
+        const uintptr_t lineSize = 32;
+#endif
+        const uintptr_t stride = 4 * lineSize;
+
+        uintptr_t start = reinterpret_cast<uintptr_t>(code) & ~(lineSize - 1);
+        uintptr_t end = (reinterpret_cast<uintptr_t>(code) + size + lineSize - 1) &
+                        ~(lineSize - 1);
+
+        if (start >= end) {
+            asm volatile("sync; isync" ::: "memory");
+            return;
+        }
+
+        uintptr_t p = start;
+        for (; p + stride <= end; p += stride) {
+            asm volatile(
+                "dcbst 0,%0\n\t"
+                "dcbst 0,%1\n\t"
+                "dcbst 0,%2\n\t"
+                "dcbst 0,%3"
+                : : "b"(p), "b"(p + lineSize), "b"(p + 2 * lineSize),
+                    "b"(p + 3 * lineSize) : "memory");
+        }
+        for (; p < end; p += lineSize)
+            asm volatile("dcbst 0,%0" : : "b"(p) : "memory");
+
+        asm volatile("sync" ::: "memory");
+
+        p = start;
+        for (; p + stride <= end; p += stride) {
+            asm volatile(
+                "icbi 0,%0\n\t"
+                "icbi 0,%1\n\t"
+                "icbi 0,%2\n\t"
+                "icbi 0,%3"
+                : : "b"(p), "b"(p + lineSize), "b"(p + 2 * lineSize),
+                    "b"(p + 3 * lineSize) : "memory");
+        }
+        for (; p < end; p += lineSize)
+            asm volatile("icbi 0,%0" : : "b"(p) : "memory");
+
+        asm volatile("sync; isync" ::: "memory");
+#else
         sys_icache_invalidate(code, size);
+#endif
     }
 #endif
 

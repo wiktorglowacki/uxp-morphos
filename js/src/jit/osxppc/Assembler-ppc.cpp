@@ -28,25 +28,6 @@
 
 using mozilla::DebugOnly;
 
-#if JS_CODEGEN_PPC_OSX
-/* AsmJS stubs for non-AsmJS (big endian, basically). */
-namespace js {
-
-bool
-IsAsmJSModule(HandleFunction fun)
-{
-    return false;
-}
-
-JSString *
-AsmJSModuleToString(JSContext *cx, HandleFunction fun, bool addParenToLambda)
-{
-    return nullptr;
-}
-
-} // namespace js
-#endif
-
 using namespace js;
 using namespace js::jit;
 
@@ -65,7 +46,7 @@ ABIArgGenerator::next(MIRType type)
     switch (type) {
       case MIRType::Int32:
       case MIRType::Pointer:
-		if (usedGPRs_ == 8) // i.e., we already allocated r10
+		if (usedGPRs_ >= 8) // i.e., we already allocated r10
 			MOZ_CRASH("ABIArgGenerator overflowed (GPR)");
 		current_ = ABIArg(Register::FromCode((Register::Code)(usedGPRs_ + 3)));
 		usedGPRs_++;
@@ -75,7 +56,10 @@ ABIArgGenerator::next(MIRType type)
 		if (usedFPRs_ == 12) // i.e., we already allocated f13
 			MOZ_CRASH("ABIArgGenerator overflowed (FPR)");
 		current_ = ABIArg(FloatRegister::FromCode((Register::Code)(usedFPRs_ + 1)));
-		usedGPRs_ += 2;
+#ifndef XP_MORPHOS
+        // Darwin reserves GPR slots for FP arguments; MorphOS does not.
+        usedGPRs_ += 2;
+#endif
 		usedFPRs_ ++;
 		break;
       default:
@@ -270,17 +254,26 @@ Assembler::executableCopy(uint8_t *buffer)
         // Can we optimize further?
         // Branches to JitCode may be already in lis/ori/mtctr/bctr format
         // if the branch was stowed earlier. In that case, we have another
-        // chance to save them. (JitCode calls have the return address push
-        // preceding the branch stanza, so this catches them too.)
-        // Note that PatchJump may patch these multiple times.
+        // chance to save them: the whole arena is one mapping well inside the
+        // 26-bit displacement, so the stanza collapses to a single b. Note
+        // that PatchJump may patch these multiple times.
+        // The displacement has to be taken from the instruction's address, not
+        // from its offset in the buffer.
+        //
+        // Never do this to a link-bit stanza: a call sets LR to the word after
+        // the branch and MacroAssembler::ma_callJitHalfPush() relies on LR
+        // being the address it pushed, so moving the branch to lead the stanza
+        // would leave LR pointing at a nop. (No such stanza exists today --
+        // bound calls are emitted bare by b() -- this is the guard that keeps
+        // that true if one appears.)
+        // |value| is still a buffer offset here, so the displacement is
+        // offset minus offset.
         int32_t diff = value - longJumps_[i];
-        if(inst1[2].isOpcode(PPC_mtspr) && inst1[3].isOpcode(PPC_bctr) &&
-            // Displacement can be 26 full bits.
+        if (inst1[2].isOpcode(PPC_mtspr) && inst1[3].isOpcode(PPC_bctr) &&
+            !(inst1[3].encode() & LinkB) &&
             diff > -0x02000000 && diff < 0x02000000) {
             // Pull branch up to lead the stanza.
-            inst1[0].setData(PPC_b | (diff & 0x03ffffff) |
-                // Save the link bit!
-                (inst1[3].encode() & LinkB)); // bctr(l) -> b(l)
+            inst1[0].setData(PPC_b | (diff & 0x03ffffff));
             inst1[1].setData(PPC_nop);
             inst1[2].setData(PPC_nop);
             inst1[3].setData(PPC_nop);
@@ -343,6 +336,9 @@ Assembler::GetPointer(uint8_t *instPtr)
 static JitCode *
 CodeFromJump(Instruction *jump)
 {
+    // executableCopy() collapses a JitCode jump to a one-word b and moves the
+    // lis/ori pair of the target address one word down, so step over the
+    // branch to find the pair.
     uint8_t *target = (uint8_t *)Assembler::ExtractLisOriValue(jump, jump->next());
     return JitCode::FromExecutable(target);
 }
@@ -908,10 +904,17 @@ BufferOffset Assembler::mfocrf(Register rd, CRegisterID crfs) { // G5 only
 	JSPW(PPC_mfcr | _RD << 21 | 1 << 20 | 1 << (19-(int)crfs), "mfocrf %s,%s", nGPR(rd), nCR(crfs));
 }
 BufferOffset Assembler::x_mcrxr(CRegisterID crt, Register temp) {	// Emulated on G5! EEEK!
-#if defined(_PPC970_) || defined(DEBUG)
+#if defined(_PPC970_) || defined(DEBUG) || defined(JS_CODEGEN_PPC_NO_MCRXR)
 	// A temp register is required. r12 is the default.
 	// Use alternate code in DEBUG mode too since I usually debug on a G5 and I'd
 	// like my test runs to finish sometime before the heat death of the universe.
+	//
+	// JS_CODEGEN_PPC_NO_MCRXR is the e5500 lane: mcrxr is gone from Power ISA
+	// 2.06, and if the core does not implement it the trap costs more than
+	// everything else in a checked add. Defined in the e5500 mozconfig; the
+	// emulation is correct on every core, so it is safe even where mcrxr
+	// exists, and MacroAssemblerPPC::ma_checkOverflow() only reaches it on the
+	// cold path.
 	//
 	// Manually copy the bits out of the XER into the CR field we want.
 	// This is slower than the G3/G4 instruction, but it's sure faster
@@ -951,6 +954,13 @@ BufferOffset Assembler::cmpw(Register ra, Register rb) { return cmpw(cr0, ra, rb
 BufferOffset Assembler::cmpwi(Register ra, int16_t im) { return cmpwi(cr0, ra, im); }
 BufferOffset Assembler::cmplw(Register ra, Register rb) { return cmplw(cr0, ra, rb); }
 BufferOffset Assembler::cmplwi(Register ra, int16_t im) { return cmplwi(cr0, ra, im); }
+#if defined(JS_CODEGEN_PPC_ISEL)
+BufferOffset Assembler::isel(Register rd, Register ra, Register rb, uint8_t crb) {
+	MOZ_ASSERT(crb < 32);
+	JSPW(PPC_isel | _RD << 21 | _RA << 16 | _RB << 11 | uint32_t(crb) << 6,
+		"isel %s,%s,%s,%d", nGPR(rd), nGPR(ra), nGPR(rb), crb);
+}
+#endif
 BufferOffset Assembler::srawi(Register rd, Register rs, uint8_t n) {
 	JSPW(PPC_srawi | _RS << 21 | _RD << 16 | n << 11, "srawi %s,%s,%d", nGPR(rd), nGPR(rs), n);
 }
@@ -1480,10 +1490,10 @@ Assembler::bind(Label *label, BufferOffset boff)
  b(l) .+4
  
  [patched]
- nop
- nop
- nop
  b(l) target
+ nop
+ nop
+ nop
  
  Long,
  
@@ -1501,11 +1511,11 @@ Assembler::bind(Label *label, BufferOffset boff)
  bc(l) .+4
  
  [patched]
- nop
- nop
- nop
- nop
  bc(l) target
+ nop
+ nop
+ nop
+ nop
  
  When long, however, we invert the sense to divert around the branch if false.
  
@@ -1514,7 +1524,14 @@ Assembler::bind(Label *label, BufferOffset boff)
  mtctr
  bctr(l)
  
- ::bind() has to handle all of these.
+ ::bind() has to handle all of these. Note that the patched short forms put
+ the branch first: the padding only exists so that bind() can still grow the
+ branch to the long form above, and once it is short the padding is dead
+ (skipped when the branch is taken, walked as nops when it is not).
+ 
+ A label that is already bound is not patched here at all: MacroAssembler::b()
+ and ::bc() emit the bare one-word branch (or, for a conditional between the
+ 16-bit and 26-bit reaches, bc !cond,+8; b).
  
  Only backedges lead with an unconditional b, which is easy to test for.
  
@@ -1563,6 +1580,11 @@ Assembler::bind(InstImm *inst, uint32_t branch, uint32_t target)
 		addLongJump(BufferOffset(branch+4));
 		UpdateLisOriValue(&inst[1], &inst[2], target);
 		return;
+	} else if (inst[0].isOpcode(PPC_b)) {
+		// Already patched short with the branch first (see above). bind() is
+		// idempotent for a label, and this is the same label's branch: patch
+		// no further, or the nop padding becomes the long form's islands.
+		return;
 	} else {
 		// Binding a backedge here? That should have been handled below.
 		MOZ_CRASH("unexpected branch type");
@@ -1580,8 +1602,19 @@ Assembler::bind(InstImm *inst, uint32_t branch, uint32_t target)
 	// or having to lengthen it. TODO: patch back to a short branch? See debugging above.
 	moffset -= stanzend*4; // Speculative offset. Walk back by length of stanza.
 		
-	if (BOffImm16::IsInSignedRange(moffset)) {
-		BOffImm16 bimm = BOffImm16(moffset);
+	// A link bit makes LR observable, so a call's branch has to stay in the last
+	// word of the stanza: LR would otherwise be the word after the branch
+	// rather than the word after the stanza, which is the address
+	// ma_callJitHalfPush() pushed.  Everything else moves to the head, where a
+	// taken branch costs one instruction instead of stanzend+1.
+	LinkBit lb = (LinkBit)(inst[stanzend].encode() & LinkB);
+	bool lead = (lb == DontLinkB);
+	// Displacement from wherever the branch ends up: the head of the stanza if
+	// it moves, its emitted slot if it does not.
+	int32_t disp = lead ? offset : moffset;
+
+	if (BOffImm16::IsInSignedRange(disp)) {
+		BOffImm16 bimm = BOffImm16(disp);
 		
 		// This is always short. Preserve the link bit and patch the immediate word,
 		// preserving BI, BO and CR, if any. This is always relative.
@@ -1589,13 +1622,27 @@ Assembler::bind(InstImm *inst, uint32_t branch, uint32_t target)
 		JitSpew(JitSpew_Codegen, "# ::bind short jump %i %08x -> %08x offset %i",
 			stanzend, branch, target, offset);
 #endif
-		LinkBit lb = (LinkBit)(inst[stanzend].encode() & LinkB);
+		uint32_t newOp;
 		if (inst[stanzend].isOpcode(PPC_b)) {
 			// Rebuild the opcode, because we need to ensure the upper bits are clear.
-			inst[stanzend].setData(PPC_b | bimm.encode() | lb);
+			newOp = PPC_b | bimm.encode() | lb;
 		} else {
 			inst[stanzend].assertOpcode(PPC_bc);
-			inst[stanzend].setImm16(Imm16(bimm.encode() | lb));
+			// BI/BO/CR and the likely bit come from the emitted branch; the
+			// displacement replaces the low 16 bits.
+			newOp = (inst[stanzend].encode() & 0xFFFF0000) | bimm.encode() | lb;
+		}
+		if (lead) {
+			// The stanza is words 0..stanzend inclusive; the branch moves to
+			// word 0 and every other word becomes a nop. A conditional that is
+			// not taken then walks those nops and falls through as before, and
+			// the words after a taken branch are unreachable, so this changes
+			// only how much code is fetched.
+			for (uint32_t i = 1; i <= stanzend; i++)
+				inst[i].makeOp_nop();
+			inst[0].setData(newOp);
+		} else {
+			inst[stanzend].setData(newOp);
 		}
 		return;
 	}
@@ -1610,14 +1657,21 @@ Assembler::bind(InstImm *inst, uint32_t branch, uint32_t target)
 		inst[stanzend].assertOpcode(PPC_b);
 #endif
 
-		LinkBit lb = (LinkBit)(inst[stanzend].encode() & LinkB);
 		// We have one option to consider. If the branch can be wangled into 26 bits, then
 		// we don't have to go long. TODO: While it would be nice to allow absolute quantities,
 		// that makes relocation tricky.
-		if (JOffImm26::IsInRange(moffset)) {
-			JOffImm26 jimm = JOffImm26(moffset);
+		if (JOffImm26::IsInRange(disp)) {
+			JOffImm26 jimm = JOffImm26(disp);
 			
-			inst[stanzend].setData(PPC_b | jimm.encode() | lb);
+			// Lead the stanza with the branch, as the short case does, unless
+			// LR is observable (see above).
+			if (lead) {
+				for (uint32_t i = 1; i <= stanzend; i++)
+					inst[i].makeOp_nop();
+				inst[0].setData(PPC_b | jimm.encode() | lb);
+			} else {
+				inst[stanzend].setData(PPC_b | jimm.encode() | lb);
+			}
 			return;
 		} /* else if (JOffImm26::IsInRange(target)) {
 			JOffImm26(target) timm;
@@ -1661,8 +1715,9 @@ Assembler::bind(InstImm *inst, uint32_t branch, uint32_t target)
             lkb = (moffset < 0) ? LikelyB : NotLikelyB;
 #endif
 
-	// Flip the sense bits and rewrite the branch.
-	LinkBit lb = (LinkBit)(inst[stanzend].encode() & LinkB);
+	// Flip the sense bits and rewrite the branch. (lb is the one read above,
+	// before the short cases; the long conditional keeps the fifth word free
+	// for the bctr, which is also where the link bit lands.)
 	inst[0].setData(((inst[stanzend].encode() & 0xFFFF0000) ^ 0x01000000) | 20 | ((int)lkb << 21)); // bc (inverted) .+20
 	WriteLisOriInstructions(&inst[1], &inst[2], r0, target);
 	inst[3].makeOp_mtctr(r0);
@@ -1900,8 +1955,10 @@ Assembler::ToggleToCmp(CodeLocationLabel inst_)
     JitSpew(JitSpew_Codegen, "## ToggleToCmp(0x%08x)", (uintptr_t)inst);
 #endif
     inst->assertOpcode(PPC_nop);
-    // XXX: This should use PPC_B_STANZA_LENGTH
-    inst->setData(PPC_b | 0x14); // Skip over the branch.
+    // Skip over the whole toggled stanza. This is why toggledJump() forces the
+    // padded form even for an already-bound label: a bare one-word branch there
+    // would leave this skip landing in the middle of the next instruction.
+    inst->setData(PPC_b | (PPC_B_STANZA_LENGTH + 4)); // Skip over the branch.
 
     AutoFlushICache::flush(uintptr_t(inst), 4);
 }

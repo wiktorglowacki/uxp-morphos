@@ -403,8 +403,7 @@ inline void
 EmitStubGuardFailure(MacroAssembler &masm)
 {
     ispew("[[ EmitStubGuardFailure");
-    // We assume Baseline R2 and component registers are free.
-    MOZ_ASSERT(R2 == ValueOperand(r4, r3));
+    // Type-update chains can keep any allocatable input register live.
 
     // NOTE: This routine assumes that the stub guard code left the stack in
     // the same state it was in when it was entered.
@@ -413,8 +412,8 @@ EmitStubGuardFailure(MacroAssembler &masm)
     // Load next stub into ICStubReg. (DO THIS FIRST!)
     masm.loadPtr(Address(ICStubReg, ICStub::offsetOfNext()), ICStubReg);
     // Load stubcode pointer from BaselineStubEntry into scratch register.
-    masm.loadPtr(Address(ICStubReg, ICStub::offsetOfStubCode()), r3);
-    masm.x_mtctr(r3);
+    masm.loadPtr(Address(ICStubReg, ICStub::offsetOfStubCode()), tempRegister);
+    masm.x_mtctr(tempRegister);
     // The return address is already on the stack, so just jump.
     masm.bctr();
 

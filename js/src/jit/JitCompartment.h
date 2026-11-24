@@ -379,28 +379,26 @@ class JitRuntime
     }
 };
 
-class JitZone
-{
-    // Allocated space for optimized baseline stubs.
-    OptimizedICStubSpace optimizedStubSpace_;
 
-  public:
-    OptimizedICStubSpace* optimizedStubSpace() {
-        return &optimizedStubSpace_;
-    }
-};
 
-enum class CacheKind;
+enum class CacheKind : uint8_t;
 class CacheIRStubInfo;
+
+enum class ICStubEngine : uint8_t {
+    Baseline = 0,
+    IonSharedIC,
+    IonIC
+};
 
 struct CacheIRStubKey : public DefaultHasher<CacheIRStubKey> {
     struct Lookup {
         CacheKind kind;
+        ICStubEngine engine;
         const uint8_t* code;
         uint32_t length;
 
-        Lookup(CacheKind kind, const uint8_t* code, uint32_t length)
-          : kind(kind), code(code), length(length)
+        Lookup(CacheKind kind, ICStubEngine engine, const uint8_t* code, uint32_t length)
+          : kind(kind), engine(engine), code(code), length(length)
         {}
     };
 
@@ -415,6 +413,31 @@ struct CacheIRStubKey : public DefaultHasher<CacheIRStubKey> {
     void operator=(CacheIRStubKey&& other) {
         stubInfo = Move(other.stubInfo);
     }
+};
+
+class JitZone
+{
+    OptimizedICStubSpace optimizedStubSpace_;
+    using IonCacheIRStubInfoSet = HashSet<CacheIRStubKey, CacheIRStubKey, SystemAllocPolicy>;
+    IonCacheIRStubInfoSet ionCacheIRStubInfoSet_;
+
+  public:
+    OptimizedICStubSpace* optimizedStubSpace() { return &optimizedStubSpace_; }
+    CacheIRStubInfo* getIonCacheIRStubInfo(const CacheIRStubKey::Lookup& key) {
+        if (!ionCacheIRStubInfoSet_.initialized())
+            return nullptr;
+        auto p = ionCacheIRStubInfoSet_.lookup(key);
+        return p ? p->stubInfo.get() : nullptr;
+    }
+    [[nodiscard]] bool putIonCacheIRStubInfo(const CacheIRStubKey::Lookup& lookup,
+                                            CacheIRStubKey& key) {
+        if (!ionCacheIRStubInfoSet_.initialized() && !ionCacheIRStubInfoSet_.init())
+            return false;
+        auto p = ionCacheIRStubInfoSet_.lookupForAdd(lookup);
+        MOZ_ASSERT(!p);
+        return ionCacheIRStubInfoSet_.add(p, Move(key));
+    }
+    void purgeIonCacheIRStubInfo() { ionCacheIRStubInfoSet_.finish(); }
 };
 
 class JitCompartment
@@ -613,9 +636,18 @@ class MOZ_STACK_CLASS AutoWritableJitCode
       : AutoWritableJitCode(code->runtimeFromMainThread(), code->raw(), code->bufferSize())
     {}
     ~AutoWritableJitCode() {
+#ifdef XP_MORPHOS
+        MorphOSStage(70, (uint32_t)size_);
+#endif
         if (!ExecutableAllocator::makeExecutable(addr_, size_))
             MOZ_CRASH();
+#ifdef XP_MORPHOS
+        MorphOSStage(71, 0);
+#endif
         rt_->toggleAutoWritableJitCodeActive(false);
+#ifdef XP_MORPHOS
+        MorphOSStage(72, 0);
+#endif
     }
 };
 
@@ -633,6 +665,8 @@ class MOZ_STACK_CLASS MaybeAutoWritableJitCode
             awjc_.emplace(code);
     }
 };
+
+static const bool EnableIonCacheIR = false;
 
 } // namespace jit
 } // namespace js

@@ -92,7 +92,12 @@ ReadFrameInt32Slot(JitFrameLayout* fp, int32_t slot)
 static inline bool
 ReadFrameBooleanSlot(JitFrameLayout* fp, int32_t slot)
 {
+#if defined(JS_CODEGEN_PPC_OSX)
+    // PPC spills booleans as full words; the first byte is zero on big-endian.
+    return ReadFrameInt32Slot(fp, slot) != 0;
+#else
     return *(bool*) AddressOfFrameSlot(fp, slot);
+#endif
 }
 
 JitFrameIterator::JitFrameIterator()
@@ -435,8 +440,6 @@ HandleExceptionIon(JSContext* cx, const InlineFrameIterator& frame, ResumeFromEx
     if (!script->hasTrynotes())
         return;
 
-    bool inForOfIterClose = false;
-
     for (TryNoteIterIon tni(cx, frame); !tni.done(); ++tni) {
         JSTryNote* tn = *tni;
 
@@ -448,12 +451,7 @@ HandleExceptionIon(JSContext* cx, const InlineFrameIterator& frame, ResumeFromEx
             CloseLiveIteratorIon(cx, frame, tn);
             break;
 
-          case JSTRY_FOR_OF_ITERCLOSE:
-            inForOfIterClose = true;
-            break;
-
           case JSTRY_FOR_OF:
-            inForOfIterClose = false;
             break;
 
           case JSTRY_LOOP:
@@ -461,10 +459,6 @@ HandleExceptionIon(JSContext* cx, const InlineFrameIterator& frame, ResumeFromEx
 
           case JSTRY_CATCH:
             if (cx->isExceptionPending()) {
-                // See corresponding comment in ProcessTryNotes.
-                if (inForOfIterClose)
-                    break;
-
                 // Ion can compile try-catch, but bailing out to catch
                 // exceptions is slow. Reset the warm-up counter so that if we
                 // catch many exceptions we won't Ion-compile the script.
@@ -598,8 +592,6 @@ ProcessTryNotesBaseline(JSContext* cx, const JitFrameIterator& frame, Environmen
                         ResumeFromException* rfe, jsbytecode** pc)
 {
     RootedScript script(cx, frame.baselineFrame()->script());
-    bool inForOfIterClose = false;
-
     for (TryNoteIterBaseline tni(cx, frame.baselineFrame(), *pc); !tni.done(); ++tni) {
         JSTryNote* tn = *tni;
 
@@ -609,10 +601,6 @@ ProcessTryNotesBaseline(JSContext* cx, const JitFrameIterator& frame, Environmen
             // If we're closing a legacy generator, we have to skip catch
             // blocks.
             if (cx->isClosingGenerator())
-                break;
-
-            // See corresponding comment in ProcessTryNotes.
-            if (inForOfIterClose)
                 break;
 
             SettleOnTryNote(cx, tn, frame, ei, rfe, pc);
@@ -629,10 +617,6 @@ ProcessTryNotesBaseline(JSContext* cx, const JitFrameIterator& frame, Environmen
           }
 
           case JSTRY_FINALLY: {
-            // See corresponding comment in ProcessTryNotes.
-            if (inForOfIterClose)
-                break;
-
             SettleOnTryNote(cx, tn, frame, ei, rfe, pc);
             rfe->kind = ResumeFromException::RESUME_FINALLY;
             rfe->target = script->baselineScript()->nativeCodeForPC(script, *pc);
@@ -676,12 +660,7 @@ ProcessTryNotesBaseline(JSContext* cx, const JitFrameIterator& frame, Environmen
             break;
           }
 
-          case JSTRY_FOR_OF_ITERCLOSE:
-            inForOfIterClose = true;
-            break;
-
           case JSTRY_FOR_OF:
-            inForOfIterClose = false;
             break;
 
           case JSTRY_LOOP:
@@ -1054,7 +1033,7 @@ MarkThisAndArguments(JSTracer* trc, const JitFrameIterator& frame)
 
     JSFunction* fun = CalleeTokenToFunction(layout->calleeToken());
     size_t numFormals = fun->nargs();
-    size_t numArgs = Max(layout->numActualArgs(), numFormals);
+    size_t numArgs = Max(size_t(layout->numActualArgs()), numFormals);
     size_t firstArg = 0;
 
     if (!frame.isExitFrameLayout<LazyLinkExitFrameLayout>() &&
@@ -1249,16 +1228,16 @@ MarkJitStubFrame(JSTracer* trc, const JitFrameIterator& frame)
     JitStubFrameLayout* layout = (JitStubFrameLayout*)frame.fp();
 
     if (ICStub* stub = layout->maybeStubPtr()) {
-        MOZ_ASSERT(ICStub::CanMakeCalls(stub->kind()));
+        MOZ_ASSERT(stub->makesGCCalls());
         stub->trace(trc);
     }
 }
 
 static void
-MarkIonAccessorICFrame(JSTracer* trc, const JitFrameIterator& frame)
+MarkIonICCallFrame(JSTracer* trc, const JitFrameIterator& frame)
 {
-    MOZ_ASSERT(frame.type() == JitFrame_IonAccessorIC);
-    IonAccessorICFrameLayout* layout = (IonAccessorICFrameLayout*)frame.fp();
+    MOZ_ASSERT(frame.type() == JitFrame_IonICCall);
+    IonICCallFrameLayout* layout = (IonICCallFrameLayout*)frame.fp();
     TraceRoot(trc, layout->stubCode(), "ion-ic-accessor-code");
 }
 
@@ -1412,7 +1391,6 @@ MarkJitExitFrame(JSTracer* trc, const JitFrameIterator& frame)
             break;
           }
           case VMFunction::RootString:
-          case VMFunction::RootPropertyName:
             TraceRoot(trc, reinterpret_cast<JSString**>(argBase), "ion-vm-args");
             break;
           case VMFunction::RootFunction:
@@ -1420,6 +1398,9 @@ MarkJitExitFrame(JSTracer* trc, const JitFrameIterator& frame)
             break;
           case VMFunction::RootValue:
             TraceRoot(trc, reinterpret_cast<Value*>(argBase), "ion-vm-args");
+            break;
+          case VMFunction::RootId:
+            TraceRoot(trc, reinterpret_cast<jsid*>(argBase), "ion-vm-args");
             break;
           case VMFunction::RootCell:
             TraceGenericPointerRoot(trc, reinterpret_cast<gc::Cell**>(argBase), "ion-vm-args");
@@ -1446,7 +1427,6 @@ MarkJitExitFrame(JSTracer* trc, const JitFrameIterator& frame)
             TraceRoot(trc, footer->outParam<JSObject*>(), "ion-vm-out");
             break;
           case VMFunction::RootString:
-          case VMFunction::RootPropertyName:
             TraceRoot(trc, footer->outParam<JSString*>(), "ion-vm-out");
             break;
           case VMFunction::RootFunction:
@@ -1454,6 +1434,9 @@ MarkJitExitFrame(JSTracer* trc, const JitFrameIterator& frame)
             break;
           case VMFunction::RootValue:
             TraceRoot(trc, footer->outParam<Value>(), "ion-vm-outvp");
+            break;
+          case VMFunction::RootId:
+            TraceRoot(trc, footer->outParam<jsid>(), "ion-vm-outvp");
             break;
           case VMFunction::RootCell:
             TraceGenericPointerRoot(trc, footer->outParam<gc::Cell*>(), "ion-vm-out");
@@ -1513,8 +1496,8 @@ MarkJitActivation(JSTracer* trc, const JitActivationIterator& activations)
           case JitFrame_Rectifier:
             MarkRectifierFrame(trc, frames);
             break;
-          case JitFrame_IonAccessorIC:
-            MarkIonAccessorICFrame(trc, frames);
+          case JitFrame_IonICCall:
+            MarkIonICCallFrame(trc, frames);
             break;
           default:
             MOZ_CRASH("unexpected frame type");
@@ -1585,7 +1568,7 @@ GetPcScript(JSContext* cx, JSScript** scriptRes, jsbytecode** pcRes)
         if (it.isBaselineStub()) {
             ++it;
             MOZ_ASSERT(it.isBaselineJS());
-        } else if (it.isIonStub() || it.isIonAccessorIC()) {
+        } else if (it.isIonStub() || it.isIonICCall()) {
             ++it;
             MOZ_ASSERT(it.isIonJS());
         }
@@ -2780,7 +2763,7 @@ JitFrameIterator::dump() const
         fprintf(stderr, " Rectifier frame\n");
         fprintf(stderr, "  Frame size: %u\n", unsigned(current()->prevFrameLocalSize()));
         break;
-      case JitFrame_IonAccessorIC:
+      case JitFrame_IonICCall:
         fprintf(stderr, " Ion scripted accessor IC\n");
         fprintf(stderr, "  Frame size: %u\n", unsigned(current()->prevFrameLocalSize()));
         break;
@@ -3138,9 +3121,9 @@ JitProfilingFrameIterator::moveToNextFrame(CommonFrameLayout* frame)
         MOZ_CRASH("Bad frame type prior to rectifier frame.");
     }
 
-    if (prevType == JitFrame_IonAccessorIC) {
-        IonAccessorICFrameLayout* accessorFrame =
-            GetPreviousRawFrame<IonAccessorICFrameLayout*>(frame);
+    if (prevType == JitFrame_IonICCall) {
+        IonICCallFrameLayout* accessorFrame =
+            GetPreviousRawFrame<IonICCallFrameLayout*>(frame);
 
         MOZ_ASSERT(accessorFrame->prevType() == JitFrame_IonJS);
 

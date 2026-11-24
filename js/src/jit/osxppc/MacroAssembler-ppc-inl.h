@@ -17,14 +17,14 @@ namespace jit {
 // Logical instructions
 // MacroAssembler:: -> MacroAssembler::
 
-void
+inline void
 MacroAssembler::move64(Imm64 imm, Register64 dest)
 {
     move32(Imm32(int32_t(imm.value >> 32)), dest.high);
     move32(Imm32(int32_t(imm.value)), dest.low);
 }
 
-void
+inline void
 MacroAssembler::move64(Register64 src, Register64 dest)
 {
     MacroAssemblerPPCCompat::move64(src, dest);
@@ -33,7 +33,7 @@ MacroAssembler::move64(Register64 src, Register64 dest)
 // XXX. Convert these to direct assembler calls, since the idea is for speed here.
 // XXX. 64 bit equivalents for G5?
 
-void
+inline void
 MacroAssembler::not32(Register reg)
 {
 	ispew("not32(reg)");
@@ -41,21 +41,21 @@ MacroAssembler::not32(Register reg)
     nor(reg, reg, reg);
 }
 
-void
+inline void
 MacroAssembler::and32(Register src, Register dest)
 {
 	ispew("and32(reg, reg)");
     ma_and(dest, dest, src);
 }
 
-void
+inline void
 MacroAssembler::and32(Imm32 imm, Register dest)
 {
 	ispew("and32(imm, reg)");
     ma_and(dest, imm);
 }
 
-void
+inline void
 MacroAssembler::and32(Imm32 imm, const Address &dest)
 {
 	ispew("[[ and32(imm, adr)");
@@ -65,7 +65,7 @@ MacroAssembler::and32(Imm32 imm, const Address &dest)
     ispew("   and32(imm, adr) ]]");
 }
 
-void
+inline void
 MacroAssembler::and32(const Address &src, Register dest)
 {
 	ispew("[[ and32(adr, reg)");
@@ -74,21 +74,21 @@ MacroAssembler::and32(const Address &src, Register dest)
     ispew("   and32(adr, reg) ]]");
 }
 
-void
+inline void
 MacroAssembler::andPtr(Imm32 imm, Register dest)
 {
 	ispew("andPtr(imm, reg)");
     ma_and(dest, imm);
 }
 
-void
+inline void
 MacroAssembler::andPtr(Register src, Register dest)
 {
 	ispew("andPtr(reg, reg)");
     ma_and(dest, src);
 }
 
-void
+inline void
 MacroAssembler::and64(Imm64 imm, Register64 dest)
 {
 // This could be optimized if one of the 32-bit halves were 0xffffffff.
@@ -98,21 +98,21 @@ MacroAssembler::and64(Imm64 imm, Register64 dest)
     and32(Imm32((imm.value >> 32) & 0xFFFFFFFFL), dest.high);
 }
 
-void
+inline void
 MacroAssembler::or32(Register src, Register dest)
 {
 	ispew("or32(reg, reg)");
     ma_or(dest, src);
 }
 
-void
+inline void
 MacroAssembler::or32(Imm32 imm, Register dest)
 {
 	ispew("or32(imm, reg)");
     ma_or(dest, imm);
 }
 
-void
+inline void
 MacroAssembler::or32(Imm32 imm, const Address &dest)
 {
 	ispew("[[ or32(imm, adr)");
@@ -122,21 +122,21 @@ MacroAssembler::or32(Imm32 imm, const Address &dest)
 	ispew("   or32(imm, adr) ]]");
 }
 
-void
+inline void
 MacroAssembler::orPtr(Register src, Register dest)
 {
 	ispew("orPtr(reg, reg)");
     ma_or(dest, src);
 }
 
-void
+inline void
 MacroAssembler::orPtr(Imm32 imm, Register dest)
 {
 	ispew("orPtr(imm, reg)");
     ma_or(dest, imm);
 }
 
-void
+inline void
 MacroAssembler::or64(Register64 src, Register64 dest)
 {
 // XXX. On G5, or rx,rx,rx is already a 64-bit operation.
@@ -145,20 +145,20 @@ MacroAssembler::or64(Register64 src, Register64 dest)
     or32(src.high, dest.high);
 }
 
-void
+inline void
 MacroAssembler::xor32(Imm32 imm, Register dest)
 {
 	ispew("xor32(imm, reg)");
     ma_xor(dest, imm);
 }
 
-void
+inline void
 MacroAssembler::xor32(Register src, Register dest)
 {
     ma_xor(dest, src);
 }
 
-void
+inline void
 MacroAssembler::xor64(Register64 src, Register64 dest)
 {
 // XXX G5
@@ -166,14 +166,14 @@ MacroAssembler::xor64(Register64 src, Register64 dest)
     ma_xor(dest.high, src.high);
 }
 
-void
+inline void
 MacroAssembler::xorPtr(Imm32 imm, Register dest)
 {
 	ispew("xorPtr(imm, reg)");
     ma_xor(dest, imm);
 }
 
-void
+inline void
 MacroAssembler::xorPtr(Register src, Register dest)
 {
 	ispew("xorPtr(reg, reg)");
@@ -184,7 +184,7 @@ MacroAssembler::xorPtr(Register src, Register dest)
 // Arithmetic functions
 
 #if(0)
-void
+inline void
 MacroAssembler::add64(Imm32 imm, Register64 dest)
 {
     ispew("[[ add64(imm, r64)"); 
@@ -196,7 +196,7 @@ MacroAssembler::add64(Imm32 imm, Register64 dest)
 }
 #endif
 
-void
+inline void
 MacroAssembler::add64(Register64 src, Register64 dest)
 {
 // XXX: rldimi should be able to turn an r64 into a real 64 bit register
@@ -208,21 +208,21 @@ MacroAssembler::add64(Register64 src, Register64 dest)
     ispew("   add64(r64, r64) ]]");
 }
 
-void
+inline void
 MacroAssembler::sub32(Imm32 imm, Register dest)
 {
         ispew("sub32(imm, reg)");
     ma_subu(dest, dest, imm);
 }
 
-void
+inline void
 MacroAssembler::sub32(Register src, Register dest)
 {
         ispew("sub32(reg, reg)");
     ma_subu(dest, dest, src);
 }
 
-void
+inline void
 MacroAssembler::sub32(const Address& src, Register dest)
 {
     ispew("[[ sub32(adr, reg)");
@@ -232,180 +232,180 @@ MacroAssembler::sub32(const Address& src, Register dest)
     ispew("   sub32(adr, reg) ]]");
 }
 
-void
+inline void
 MacroAssembler::add32(Register src, Register dest)
 {
     MacroAssemblerPPCCompat::add32(src, dest);
 }
 
-void
+inline void
 MacroAssembler::add32(Imm32 imm, Register dest)
 {
     MacroAssemblerPPCCompat::add32(imm, dest);
 }
 
-void
+inline void
 MacroAssembler::add32(Imm32 imm, const Address& dest)
 {
     MacroAssemblerPPCCompat::add32(imm, dest);
 }
 
-void
+inline void
 MacroAssembler::addPtr(Register src, Register dest)
 {
     MacroAssemblerPPCCompat::addPtr(src, dest);
 }
 
-void
+inline void
 MacroAssembler::addPtr(Imm32 imm, Register dest)
 {
     MacroAssemblerPPCCompat::addPtr(imm, dest);
 }
 
-void
+inline void
 MacroAssembler::addPtr(ImmWord imm, Register dest)
 {
     MacroAssemblerPPCCompat::addPtr(imm, dest);
 }
 
-void
+inline void
 MacroAssembler::addPtr(Imm32 imm, const Address& dest)
 {
     MacroAssemblerPPCCompat::addPtr(imm, dest);
 }
 
-void
+inline void
 MacroAssembler::addPtr(const Address& src, Register dest)
 {
     MacroAssemblerPPCCompat::addPtr(src, dest);
 }
 
-void
+inline void
 MacroAssembler::subPtr(Register src, Register dest)
 {
     MacroAssemblerPPCCompat::subPtr(src, dest);
 }
 
-void
+inline void
 MacroAssembler::subPtr(Imm32 imm, Register dest)
 {
     MacroAssemblerPPCCompat::subPtr(imm, dest);
 }
 
-void
+inline void
 MacroAssembler::subPtr(const Address& src, Register dest)
 {
     MacroAssemblerPPCCompat::subPtr(src, dest);
 }
 
-void
+inline void
 MacroAssembler::mulBy3(Register src, Register dest)
 {
     MacroAssemblerPPCCompat::mulBy3(src, dest);
 }
 
-void
+inline void
 MacroAssembler::mulDouble(FloatRegister src, FloatRegister dest)
 {
     MacroAssemblerPPC::mulDouble(src, dest);
 }
 
-void
+inline void
 MacroAssembler::mulDoublePtr(ImmPtr imm, Register temp, FloatRegister dest)
 {
     MacroAssemblerPPC::mulDoublePtr(imm, temp, dest);
 }
 
-void
+inline void
 MacroAssembler::addDouble(FloatRegister src, FloatRegister dest)
 {
     MacroAssemblerPPC::addDouble(src, dest);
 }
 
-void
+inline void
 MacroAssembler::subDouble(FloatRegister src, FloatRegister dest)
 {
     MacroAssemblerPPC::subDouble(src, dest);
 }
 
-void
+inline void
 MacroAssembler::divDouble(FloatRegister src, FloatRegister dest)
 {
     MacroAssemblerPPC::divDouble(src, dest);
 }
 
-void
+inline void
 MacroAssembler::inc64(AbsoluteAddress dest)
 {
     MacroAssemblerPPC::inc64(dest);
 }
 
-void
+inline void
 MacroAssembler::neg32(Register reg)
 {
     MacroAssemblerPPCCompat::neg32(reg);
 }
 
-void
+inline void
 MacroAssembler::negateDouble(FloatRegister reg)
 {
     MacroAssemblerPPC::negateDouble(reg);
 }
 
-void
+inline void
 MacroAssembler::move8SignExtend(Register src, Register dest)
 {
     extsb(dest, src);
 }
 
-void
+inline void
 MacroAssembler::move16SignExtend(Register src, Register dest)
 {
     extsh(dest, src);
 }
 
 template <typename T1, typename T2>
-void
+inline void
 MacroAssembler::cmpPtrSet(Condition cond, T1 lhs, T2 rhs, Register dest)
 {
     MacroAssemblerPPCCompat::cmpPtrSet(cond, lhs, rhs, dest);
 }
 
 template <typename T1, typename T2>
-void
+inline void
 MacroAssembler::cmp32Set(Condition cond, T1 lhs, T2 rhs, Register dest)
 {
     MacroAssemblerPPCCompat::cmp32Set(cond, lhs, rhs, dest);
 }
 
-CodeOffset
+inline CodeOffset
 MacroAssembler::farJumpWithPatch()
 {
     MOZ_CRASH("wasm is not supported on PPC");
     return CodeOffset();
 }
 
-void
+inline void
 MacroAssembler::patchFarJump(CodeOffset, uint32_t)
 {
     MOZ_CRASH("wasm is not supported on PPC");
 }
 
-void
+inline void
 MacroAssembler::repatchFarJump(uint8_t*, uint32_t, uint32_t)
 {
     MOZ_CRASH("wasm is not supported on PPC");
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::branch32(Condition cond, Register lhs, Register rhs, L label)
 {
     MacroAssemblerPPCCompat::branch32(cond, lhs, rhs, label);
 }
 
 template <>
-void
+inline void
 MacroAssembler::branch32<wasm::TrapDesc>(Condition cond, Register lhs, Register rhs,
                                          wasm::TrapDesc target)
 {
@@ -416,14 +416,14 @@ MacroAssembler::branch32<wasm::TrapDesc>(Condition cond, Register lhs, Register 
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::branch32(Condition cond, Register lhs, Imm32 rhs, L label)
 {
     MacroAssemblerPPCCompat::branch32(cond, lhs, rhs, label);
 }
 
 template <>
-void
+inline void
 MacroAssembler::branch32<wasm::TrapDesc>(Condition cond, Register lhs, Imm32 rhs,
                                          wasm::TrapDesc target)
 {
@@ -433,45 +433,45 @@ MacroAssembler::branch32<wasm::TrapDesc>(Condition cond, Register lhs, Imm32 rhs
     bind(&done);
 }
 
-void
+inline void
 MacroAssembler::branch32(Condition cond, const Address& lhs, Register rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branch32(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branch32(Condition cond, const Address& lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branch32(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branch32(Condition cond, const AbsoluteAddress& lhs, Register rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branch32(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branch32(Condition cond, const AbsoluteAddress& lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branch32(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branch32(Condition cond, const BaseIndex& lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branch32(cond, lhs, rhs, label);
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, Register lhs, Register rhs, L label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
 template <>
-void
+inline void
 MacroAssembler::branchPtr<wasm::TrapDesc>(Condition cond, Register lhs, Register rhs,
                                           wasm::TrapDesc target)
 {
@@ -481,110 +481,110 @@ MacroAssembler::branchPtr<wasm::TrapDesc>(Condition cond, Register lhs, Register
     bind(&done);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, Register lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, Register lhs, ImmPtr rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, Register lhs, ImmGCPtr rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, Register lhs, ImmWord rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, const Address& lhs, Register rhs, L label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, const Address& lhs, ImmPtr rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, const Address& lhs, ImmGCPtr rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, const Address& lhs, ImmWord rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, const AbsoluteAddress& lhs, Register rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchPtr(Condition cond, const AbsoluteAddress& lhs, ImmWord rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPtr(cond, lhs, rhs, label);
 }
 
 template <typename T>
-CodeOffsetJump
+inline CodeOffsetJump
 MacroAssembler::branchPtrWithPatch(Condition cond, Register lhs, T rhs, RepatchLabel* label)
 {
     return MacroAssemblerPPCCompat::branchPtrWithPatch(cond, lhs, rhs, label);
 }
 
 template <typename T>
-CodeOffsetJump
+inline CodeOffsetJump
 MacroAssembler::branchPtrWithPatch(Condition cond, Address lhs, T rhs, RepatchLabel* label)
 {
     return MacroAssemblerPPCCompat::branchPtrWithPatch(cond, lhs, rhs, label);
 }
 
 template <typename T, typename L>
-void
+inline void
 MacroAssembler::branchAdd32(Condition cond, T src, Register dest, L label)
 {
     MacroAssemblerPPCCompat::branchAdd32(cond, src, dest, label);
 }
 
 template <typename T>
-void
+inline void
 MacroAssembler::branchSub32(Condition cond, T src, Register dest, Label* label)
 {
     MacroAssemblerPPCCompat::branchSub32(cond, src, dest, label);
 }
 
-void
+inline void
 MacroAssembler::decBranchPtr(Condition cond, Register lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::decBranchPtr(cond, lhs, rhs, label);
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::branchTest32(Condition cond, Register lhs, Register rhs, L label)
 {
     MacroAssemblerPPCCompat::branchTest32(cond, lhs, rhs, label);
 }
 
 template <>
-void
+inline void
 MacroAssembler::branchTest32<wasm::TrapDesc>(Condition cond, Register lhs, Register rhs,
                                              wasm::TrapDesc target)
 {
@@ -595,14 +595,14 @@ MacroAssembler::branchTest32<wasm::TrapDesc>(Condition cond, Register lhs, Regis
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::branchTest32(Condition cond, Register lhs, Imm32 rhs, L label)
 {
     MacroAssemblerPPCCompat::branchTest32(cond, lhs, rhs, label);
 }
 
 template <>
-void
+inline void
 MacroAssembler::branchTest32<wasm::TrapDesc>(Condition cond, Register lhs, Imm32 rhs,
                                              wasm::TrapDesc target)
 {
@@ -612,342 +612,342 @@ MacroAssembler::branchTest32<wasm::TrapDesc>(Condition cond, Register lhs, Imm32
     bind(&done);
 }
 
-void
+inline void
 MacroAssembler::branchTest32(Condition cond, const Address& lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchTest32(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchTest32(Condition cond, const AbsoluteAddress& lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchTest32(cond, lhs, rhs, label);
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::branchTestPtr(Condition cond, Register lhs, Register rhs, L label)
 {
     MacroAssemblerPPCCompat::branchTestPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestPtr(Condition cond, Register lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestPtr(Condition cond, const Address& lhs, Imm32 rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestPtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branch64(Condition cond, const Address& lhs, Imm64 val, Label* label)
 {
     MacroAssemblerPPCCompat::branch64(cond, lhs, val, label);
 }
 
-void
+inline void
 MacroAssembler::branch64(Condition cond, const Address& lhs, const Address& rhs, Register scratch,
                          Label* label)
 {
     MacroAssemblerPPCCompat::branch64(cond, lhs, rhs, scratch, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestString(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestString(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestString(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestString(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestString(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestString(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestSymbol(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestSymbol(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestSymbol(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestSymbol(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestSymbol(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestSymbol(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestObject(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestObject(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestObject(Condition cond, const Address& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestObject(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestObject(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestObject(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestObject(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestObject(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestNull(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestNull(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestNull(Condition cond, const Address& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestNull(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestNull(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestNull(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestNull(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestNull(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestUndefined(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestUndefined(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestUndefined(Condition cond, const Address& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestUndefined(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestUndefined(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestUndefined(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestUndefined(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestUndefined(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestInt32(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestInt32(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestInt32(Condition cond, const Address& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestInt32(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestInt32(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestInt32(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestInt32(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestInt32(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestDouble(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestDouble(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestDouble(Condition cond, const Address& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestDouble(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestDouble(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestDouble(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestDouble(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestDouble(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestNumber(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestNumber(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestNumber(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestNumber(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBoolean(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestBoolean(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBoolean(Condition cond, const Address& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestBoolean(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBoolean(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestBoolean(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBoolean(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestBoolean(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestGCThing(Condition cond, const Address& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestGCThing(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestGCThing(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestGCThing(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestPrimitive(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestPrimitive(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestPrimitive(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestPrimitive(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestValue(Condition cond, const ValueOperand& value, const Value& v,
                                 Label* label)
 {
     MacroAssemblerPPCCompat::branchTestValue(cond, value, v, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBooleanTruthy(bool truthy, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestBooleanTruthy(truthy, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestDoubleTruthy(bool truthy, FloatRegister value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestDoubleTruthy(truthy, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestInt32Truthy(bool truthy, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestInt32Truthy(truthy, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBigInt(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestBigInt(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBigInt(Condition cond, const BaseIndex& address, Label* label)
 {
     extractTag(address, addressTempRegister);
     MacroAssemblerPPCCompat::branchTestBigInt(cond, addressTempRegister, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBigInt(Condition cond, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestBigInt(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestBigIntTruthy(bool truthy, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestBigIntTruthy(truthy, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestMagic(Condition cond, Register tag, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestMagic(cond, tag, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestMagic(Condition cond, const Address& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestMagic(cond, address, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestMagic(Condition cond, const BaseIndex& address, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestMagic(cond, address, label);
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::branchTestMagic(Condition cond, const ValueOperand& value, L label)
 {
     MacroAssemblerPPCCompat::branchTestMagic(cond, value, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestMagic(Condition cond, const Address& valaddr, JSWhyMagic why,
                                 Label* label)
 {
@@ -955,33 +955,33 @@ MacroAssembler::branchTestMagic(Condition cond, const Address& valaddr, JSWhyMag
     branch32(cond, ToPayload(valaddr), Imm32(why), label);
 }
 
-void
+inline void
 MacroAssembler::branchPrivatePtr(Condition cond, const Address& lhs, Register rhs, Label* label)
 {
     MacroAssemblerPPCCompat::branchPrivatePtr(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchDouble(DoubleCondition cond, FloatRegister lhs, FloatRegister rhs,
                              Label* label)
 {
     MacroAssemblerPPCCompat::branchDouble(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::branchFloat(DoubleCondition cond, FloatRegister lhs, FloatRegister rhs,
                             Label* label)
 {
     MacroAssemblerPPCCompat::branchFloat(cond, lhs, rhs, label);
 }
 
-void
+inline void
 MacroAssembler::clampIntToUint8(Register reg)
 {
     MacroAssemblerPPCCompat::clampIntToUint8(reg);
 }
 
-void
+inline void
 MacroAssembler::branchValueIsNurseryObject(Condition cond, const Address& address, Register temp,
                                            Label* label)
 {
@@ -992,57 +992,57 @@ MacroAssembler::branchValueIsNurseryObject(Condition cond, const Address& addres
     bind(&done);
 }
 
-void
+inline void
 MacroAssembler::branchValueIsNurseryObject(Condition cond, ValueOperand value, Register temp,
                                            Label* label)
 {
     MacroAssemblerPPCCompat::branchValueIsNurseryObject(cond, value, temp, label);
 }
 
-void
+inline void
 MacroAssembler::branchTestStringTruthy(bool truthy, const ValueOperand& value, Label* label)
 {
     MacroAssemblerPPCCompat::branchTestStringTruthy(truthy, value, label);
 }
 
-void
+inline void
 MacroAssembler::storeUncanonicalizedDouble(FloatRegister src, const Address& dest)
 {
     MacroAssemblerPPCCompat::storeDouble(src, dest);
 }
 
-void
+inline void
 MacroAssembler::storeUncanonicalizedDouble(FloatRegister src, const BaseIndex& dest)
 {
     MacroAssemblerPPCCompat::storeDouble(src, dest);
 }
 
-void
+inline void
 MacroAssembler::storeUncanonicalizedFloat32(FloatRegister src, const Address& dest)
 {
     MacroAssemblerPPCCompat::storeFloat32(src, dest);
 }
 
-void
+inline void
 MacroAssembler::storeUncanonicalizedFloat32(FloatRegister src, const BaseIndex& dest)
 {
     MacroAssemblerPPCCompat::storeFloat32(src, dest);
 }
 
-void
+inline void
 MacroAssembler::branchTruncateDoubleMaybeModUint32(FloatRegister src, Register dest, Label* fail)
 {
     branchTruncateDouble(src, dest, fail);
 }
 
-void
+inline void
 MacroAssembler::branchTruncateFloat32MaybeModUint32(FloatRegister src, Register dest, Label* fail)
 {
     branchTruncateFloat32(src, dest, fail);
 }
 
 template <typename T>
-void
+inline void
 MacroAssembler::storeUnboxedValue(const ConstantOrRegister& value, MIRType valueType,
                                   const T& dest, MIRType slotType)
 {
@@ -1050,13 +1050,13 @@ MacroAssembler::storeUnboxedValue(const ConstantOrRegister& value, MIRType value
 }
 
 template <class L>
-void
+inline void
 MacroAssembler::wasmBoundsCheck(Condition, Register, L)
 {
     MOZ_CRASH("wasm is not supported on PPC");
 }
 
-void
+inline void
 MacroAssembler::wasmPatchBoundsCheck(uint8_t*, uint32_t)
 {
     MOZ_CRASH("wasm is not supported on PPC");
@@ -1066,7 +1066,7 @@ MacroAssembler::wasmPatchBoundsCheck(uint8_t*, uint32_t)
 // ===============================================================
 // Shift functions
 
-void
+inline void
 MacroAssembler::rotateLeft(Imm32 count, Register input, Register dest)
 {
     uint32_t shift = count.value & 31;
@@ -1078,7 +1078,7 @@ MacroAssembler::rotateLeft(Imm32 count, Register input, Register dest)
     rlwinm(dest, input, shift, 0, 31);
 }
 
-void
+inline void
 MacroAssembler::rotateLeft(Register count, Register input, Register dest)
 {
     MOZ_ASSERT(count != tempRegister);
@@ -1090,7 +1090,7 @@ MacroAssembler::rotateLeft(Register count, Register input, Register dest)
     or_(dest, dest, tempRegister);
 }
 
-void
+inline void
 MacroAssembler::lshiftPtr(Imm32 imm, Register dest)
 {
     ispew("lshiftPtr(imm, reg)");
@@ -1098,7 +1098,7 @@ MacroAssembler::lshiftPtr(Imm32 imm, Register dest)
     x_slwi(dest, dest, imm.value);
 }
 
-void
+inline void
 MacroAssembler::lshift64(Imm32 imm, Register64 dest)
 {
 	ispew("lshift64(imm, reg64)");
@@ -1114,7 +1114,7 @@ MacroAssembler::lshift64(Imm32 imm, Register64 dest)
 	x_slwi(dest.low, dest.low, imm.value);
 }
 
-void
+inline void
 MacroAssembler::rshiftPtr(Imm32 imm, Register dest)
 {
     ispew("rshiftPtr(imm, reg)");
@@ -1122,7 +1122,13 @@ MacroAssembler::rshiftPtr(Imm32 imm, Register dest)
     x_srwi(dest, dest, imm.value);
 }
 
-void
+inline void
+MacroAssembler::rshift32(Imm32 imm, Register dest)
+{
+    rshiftPtr(imm, dest);
+}
+
+inline void
 MacroAssembler::rshiftPtrArithmetic(Imm32 imm, Register dest)
 {
     ispew("rshiftPtrArithmetic(imm, reg)");
@@ -1130,7 +1136,7 @@ MacroAssembler::rshiftPtrArithmetic(Imm32 imm, Register dest)
     srawi(dest, dest, imm.value);
 }
 
-void
+inline void
 MacroAssembler::rotateRight(Imm32 count, Register input, Register dest)
 {
     uint32_t shift = count.value & 31;
@@ -1142,7 +1148,7 @@ MacroAssembler::rotateRight(Imm32 count, Register input, Register dest)
     rlwinm(dest, input, 32 - shift, 0, 31);
 }
 
-void
+inline void
 MacroAssembler::rotateRight(Register count, Register input, Register dest)
 {
     MOZ_ASSERT(count != tempRegister);
@@ -1154,7 +1160,7 @@ MacroAssembler::rotateRight(Register count, Register input, Register dest)
     or_(dest, dest, tempRegister);
 }
 
-void
+inline void
 MacroAssembler::rshift64(Imm32 imm, Register64 dest)
 {
     ispew("rshift64(imm, reg64)");
@@ -1169,7 +1175,7 @@ MacroAssembler::rshift64(Imm32 imm, Register64 dest)
 	x_srwi(dest.high, dest.high, imm.value);
 }
 
-void
+inline void
 MacroAssembler::rotateLeft64(Imm32 count, Register64 input, Register64 dest, Register temp)
 {
     uint32_t shift = count.value & 63;
@@ -1198,10 +1204,11 @@ MacroAssembler::rotateLeft64(Imm32 count, Register64 input, Register64 dest, Reg
 
     shift -= 32;
     x_srwi(temp, input.high, 32 - shift);
-    x_srwi(addressTempRegister, input.low, 32 - shift);
+    // Preserve the old high half before dest.high can overwrite it in place.
+    x_slwi(addressTempRegister, input.high, shift);
     x_slwi(dest.high, input.low, shift);
     or_(dest.high, dest.high, temp);
-    x_slwi(dest.low, input.high, shift);
+    x_srwi(dest.low, input.low, 32 - shift);
     or_(dest.low, dest.low, addressTempRegister);
 }
 

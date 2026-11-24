@@ -184,7 +184,8 @@ class Registers
         (1 << Registers::r8)  |
         (1 << Registers::r9)  |
         (1 << Registers::r10) |
-        (1 << Registers::r13) |
+        // r13 is BaselineFrameReg and the callee-saved SDA anchor on
+        // MorphOS; never hand it to the register allocator.
         (1 << Registers::r14) |
         (1 << Registers::r15) |
         (1 << Registers::r19) |

@@ -503,6 +503,8 @@ class ICStub
         LIMIT
     };
 
+    static bool IsCacheIRKind(Kind k) { return k == CacheIR_Monitored || k == CacheIR_Updated; }
+
     static inline bool IsValidKind(Kind k) {
         return (k > INVALID) && (k < LIMIT);
     }
@@ -709,48 +711,8 @@ class ICStub
         return offsetof(ICStub, extra_);
     }
 
-    static bool CanMakeCalls(ICStub::Kind kind) {
-        MOZ_ASSERT(IsValidKind(kind));
-        switch (kind) {
-          case Call_Fallback:
-          case Call_Scripted:
-          case Call_AnyScripted:
-          case Call_Native:
-          case Call_ClassHook:
-          case Call_ScriptedApplyArray:
-          case Call_ScriptedApplyArguments:
-          case Call_ScriptedFunCall:
-          case Call_StringSplit:
-          case WarmUpCounter_Fallback:
-          case GetElem_NativeSlotName:
-          case GetElem_NativeSlotSymbol:
-          case GetElem_NativePrototypeSlotName:
-          case GetElem_NativePrototypeSlotSymbol:
-          case GetElem_NativePrototypeCallNativeName:
-          case GetElem_NativePrototypeCallNativeSymbol:
-          case GetElem_NativePrototypeCallScriptedName:
-          case GetElem_NativePrototypeCallScriptedSymbol:
-          case GetElem_UnboxedPropertyName:
-          case GetProp_CallScripted:
-          case GetProp_CallNative:
-          case GetProp_CallNativeGlobal:
-          case GetProp_CallDOMProxyNative:
-          case GetProp_CallDOMProxyWithGenerationNative:
-          case GetProp_DOMProxyShadowed:
-          case GetProp_Generic:
-          case SetProp_CallScripted:
-          case SetProp_CallNative:
-          case RetSub_Fallback:
-          // These two fallback stubs don't actually make non-tail calls,
-          // but the fallback code for the bailout path needs to pop the stub frame
-          // pushed during the bailout.
-          case GetProp_Fallback:
-          case SetProp_Fallback:
-            return true;
-          default:
-            return false;
-        }
-    }
+    static bool NonCacheIRStubMakesGCCalls(Kind kind);
+    bool makesGCCalls() const;
 
     // Optimized stubs get purged on GC.  But some stubs can be active on the
     // stack during GC - specifically the ones that can make calls.  To ensure
@@ -758,7 +720,7 @@ class ICStub
     // in the fallback stub space.
     bool allocatedInFallbackSpace() const {
         MOZ_ASSERT(next());
-        return CanMakeCalls(kind());
+        return makesGCCalls();
     }
 };
 
@@ -904,6 +866,9 @@ class ICCacheIR_Monitored : public ICMonitoredStub
     CacheIRStubInfo* stubInfo_;
 
   public:
+    static ICCacheIR_Monitored* Clone(JSContext* cx, ICStubSpace* space,
+                                      ICStub* firstMonitorStub, ICCacheIR_Monitored& other);
+
     ICCacheIR_Monitored(JitCode* stubCode, ICStub* firstMonitorStub, CacheIRStubInfo* stubInfo)
       : ICMonitoredStub(ICStub::CacheIR_Monitored, stubCode, firstMonitorStub),
         stubInfo_(stubInfo)
@@ -919,6 +884,8 @@ class ICCacheIR_Monitored : public ICMonitoredStub
     const CacheIRStubInfo* stubInfo() const {
         return stubInfo_;
     }
+
+    uint8_t* stubDataStart();
 };
 
 // Updated stubs are IC stubs that use a TypeUpdate IC to track
@@ -986,6 +953,44 @@ class ICUpdatedStub : public ICStub
     }
 };
 
+class ICCacheIR_Updated : public ICUpdatedStub
+{
+    const CacheIRStubInfo* stubInfo_;
+    GCPtrObjectGroup updateStubGroup_;
+    GCPtrId updateStubId_;
+
+  public:
+    static ICCacheIR_Updated* Clone(JSContext* cx, ICStubSpace* space,
+                                    ICStub* firstMonitorStub, ICCacheIR_Updated& other);
+
+    ICCacheIR_Updated(JitCode* stubCode, const CacheIRStubInfo* stubInfo)
+      : ICUpdatedStub(ICStub::CacheIR_Updated, stubCode),
+        stubInfo_(stubInfo),
+        updateStubGroup_(nullptr),
+        updateStubId_(JSID_EMPTY)
+    {}
+
+    GCPtrObjectGroup& updateStubGroup() {
+        return updateStubGroup_;
+    }
+    GCPtrId& updateStubId() {
+        return updateStubId_;
+    }
+
+    void notePreliminaryObject() {
+        extra_ = 1;
+    }
+    bool hasPreliminaryObject() const {
+        return extra_;
+    }
+
+    const CacheIRStubInfo* stubInfo() const {
+        return stubInfo_;
+    }
+
+    uint8_t* stubDataStart();
+};
+
 // Base class for stubcode compilers.
 class ICStubCompiler
 {
@@ -993,12 +998,12 @@ class ICStubCompiler
     js::gc::AutoSuppressGC suppressGC;
 
   public:
-    enum class Engine {
-        Baseline = 0,
-        IonMonkey
-    };
+    using Engine = ICStubEngine;
 
   protected:
+    void emitPostWriteBarrierSlot(MacroAssembler& masm, Register obj, ValueOperand val,
+                                  Register scratch, LiveGeneralRegisterSet saveRegs);
+
     JSContext* cx;
     ICStub::Kind kind;
     Engine engine_;
@@ -1103,9 +1108,6 @@ class ICStubCompiler
     }
 
   protected:
-    void emitPostWriteBarrierSlot(MacroAssembler& masm, Register obj, ValueOperand val,
-                                  Register scratch, LiveGeneralRegisterSet saveRegs);
-
     template <typename T, typename... Args>
     T* newStub(Args&&... args) {
         return ICStub::New<T>(cx, mozilla::Forward<Args>(args)...);
@@ -1114,8 +1116,8 @@ class ICStubCompiler
   public:
     virtual ICStub* getStub(ICStubSpace* space) = 0;
 
-    static ICStubSpace* StubSpaceForKind(ICStub::Kind kind, JSScript* outerScript, Engine engine) {
-        if (ICStub::CanMakeCalls(kind)) {
+    static ICStubSpace* StubSpaceForStub(bool makesGCCalls, JSScript* outerScript, Engine engine) {
+        if (makesGCCalls) {
             if (engine == ICStubCompiler::Engine::Baseline)
                 return outerScript->baselineScript()->fallbackStubSpace();
             return outerScript->ionScript()->fallbackStubSpace();
@@ -1124,9 +1126,13 @@ class ICStubCompiler
     }
 
     ICStubSpace* getStubSpace(JSScript* outerScript) {
-        return StubSpaceForKind(kind, outerScript, engine_);
+        return StubSpaceForStub(ICStub::NonCacheIRStubMakesGCCalls(kind), outerScript, engine_);
     }
 };
+
+void BaselineEmitPostWriteBarrierSlot(MacroAssembler& masm, Register obj, ValueOperand val,
+                                      Register scratch, LiveGeneralRegisterSet saveRegs,
+                                      JSRuntime* rt);
 
 class SharedStubInfo
 {
@@ -1139,7 +1145,7 @@ class SharedStubInfo
     SharedStubInfo(JSContext* cx, void* payload, ICEntry* entry);
 
     ICStubCompiler::Engine engine() const {
-        return maybeFrame_ ? ICStubCompiler::Engine::Baseline : ICStubCompiler::Engine::IonMonkey;
+        return maybeFrame_ ? ICStubCompiler::Engine::Baseline : ICStubCompiler::Engine::IonSharedIC;
     }
 
     HandleScript script() const {
@@ -2287,7 +2293,7 @@ UpdateExistingGetPropCallStubs(ICFallbackStub* fallbackStub,
                                HandleObject receiver,
                                HandleFunction getter);
 [[nodiscard]] bool
-CheckHasNoSuchProperty(JSContext* cx, JSObject* obj, PropertyName* name,
+CheckHasNoSuchProperty(JSContext* cx, JSObject* obj, jsid id,
                        JSObject** lastProto = nullptr, size_t* protoChainDepthOut = nullptr);
 
 void
@@ -2317,6 +2323,18 @@ GuardResizableOrGrowableTypedArray(MacroAssembler& masm, Register obj, Register 
 [[nodiscard]] bool
 DoCallNativeGetter(JSContext* cx, HandleFunction callee, HandleObject obj,
                    MutableHandleValue result);
+
+bool
+IsPrimitiveArrayTypedObject(JSObject* obj);
+
+Scalar::Type
+TypedThingElementType(JSObject* obj);
+
+bool
+TypedThingRequiresFloatingPoint(JSObject* obj);
+
+void
+LoadTypedThingLength(MacroAssembler& masm, TypedThingLayout layout, Register obj, Register result);
 
 void
 LoadTypedThingData(MacroAssembler& masm, TypedThingLayout layout, Register obj, Register result);
@@ -2398,30 +2416,6 @@ class ICGetProp_Generic : public ICMonitoredStub
 
         ICStub* getStub(ICStubSpace* space) {
             return newStub<ICGetProp_Generic>(space, getStubCode(), firstMonitorStub_);
-        }
-    };
-};
-
-// Stub for accessing a string's length.
-class ICGetProp_StringLength : public ICStub
-{
-    friend class ICStubSpace;
-
-    explicit ICGetProp_StringLength(JitCode* stubCode)
-      : ICStub(GetProp_StringLength, stubCode)
-    {}
-
-  public:
-    class Compiler : public ICStubCompiler {
-        [[nodiscard]] bool generateStubCode(MacroAssembler& masm);
-
-      public:
-        explicit Compiler(JSContext* cx, Engine engine)
-          : ICStubCompiler(cx, ICStub::GetProp_StringLength, engine)
-        {}
-
-        ICStub* getStub(ICStubSpace* space) {
-            return newStub<ICGetProp_StringLength>(space, getStubCode());
         }
     };
 };
@@ -2966,67 +2960,6 @@ class ICGetProp_DOMProxyShadowed : public ICMonitoredStub
         {}
 
         ICStub* getStub(ICStubSpace* space);
-    };
-};
-
-class ICGetProp_ArgumentsLength : public ICStub
-{
-  friend class ICStubSpace;
-  public:
-    enum Which { Magic };
-
-  protected:
-    explicit ICGetProp_ArgumentsLength(JitCode* stubCode)
-      : ICStub(ICStub::GetProp_ArgumentsLength, stubCode)
-    { }
-
-  public:
-    class Compiler : public ICStubCompiler {
-      protected:
-        Which which_;
-
-        [[nodiscard]] bool generateStubCode(MacroAssembler& masm);
-
-        virtual int32_t getKey() const {
-            return static_cast<int32_t>(engine_) |
-                  (static_cast<int32_t>(kind) << 1) |
-                  (static_cast<int32_t>(which_) << 17);
-        }
-
-      public:
-        Compiler(JSContext* cx, Engine engine, Which which)
-          : ICStubCompiler(cx, ICStub::GetProp_ArgumentsLength, engine),
-            which_(which)
-        {}
-
-        ICStub* getStub(ICStubSpace* space) {
-            return newStub<ICGetProp_ArgumentsLength>(space, getStubCode());
-        }
-    };
-};
-
-class ICGetProp_ArgumentsCallee : public ICMonitoredStub
-{
-    friend class ICStubSpace;
-
-  protected:
-    ICGetProp_ArgumentsCallee(JitCode* stubCode, ICStub* firstMonitorStub);
-
-  public:
-    class Compiler : public ICStubCompiler {
-      protected:
-        ICStub* firstMonitorStub_;
-        [[nodiscard]] bool generateStubCode(MacroAssembler& masm);
-
-      public:
-        Compiler(JSContext* cx, Engine engine, ICStub* firstMonitorStub)
-          : ICStubCompiler(cx, ICStub::GetProp_ArgumentsCallee, engine),
-            firstMonitorStub_(firstMonitorStub)
-        {}
-
-        ICStub* getStub(ICStubSpace* space) {
-            return newStub<ICGetProp_ArgumentsCallee>(space, getStubCode(), firstMonitorStub_);
-        }
     };
 };
 

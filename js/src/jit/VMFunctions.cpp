@@ -15,6 +15,7 @@
 #include "jit/JitFrames.h"
 #include "jit/mips32/Simulator-mips32.h"
 #include "jit/mips64/Simulator-mips64.h"
+#include "js/Proxy.h"
 #include "vm/ArrayObject.h"
 #include "vm/Debugger.h"
 #include "vm/EqualityOperations.h"  // js::StrictlyEqual
@@ -49,6 +50,16 @@ AutoDetectInvalidation::AutoDetectInvalidation(JSContext* cx, MutableHandleValue
 void
 VMFunction::addToFunctions()
 {
+    // Registration can happen twice for the same object when a FunctionInfo
+    // static is odr-used from more than one TU (the merged object's
+    // constructor then runs once per TU).  Prepending it twice makes
+    // next == this, which turns JitRuntime's wrapper loop into an infinite
+    // loop.  Keep the list cycle-free by ignoring repeat registrations.
+    VMFunction* f = functions;
+    for (size_t n = 0; f && n < 100000; n++, f = f->next) {
+        if (f == this)
+            return;
+    }
     this->next = functions;
     functions = this;
 }
@@ -335,14 +346,35 @@ ArrayPushDense(JSContext* cx, HandleObject obj, HandleValue v, uint32_t* length)
         return result == DenseElementResult::Success;
     }
 
+    // AutoDetectInvalidation uses GetTopJitJSScript(cx)->ionScript(), but it's
+    // possible the SetOrExtendAnyBoxedOrUnboxedDenseElements call already
+    // invalidated the IonScript. JitFrameIterator::ionScript works when the
+    // script is invalidated so we use that instead.
+    JitFrameIterator it(cx);
+    MOZ_ASSERT(it.type() == JitFrame_Exit);
+    ++it;
+    IonScript* ionScript = it.ionScript();
+
     JS::AutoValueArray<3> argv(cx);
+    AutoDetectInvalidation adi(cx, argv[0], ionScript);
     argv[0].setUndefined();
     argv[1].setObject(*obj);
     argv[2].set(v);
     if (!js::array_push(cx, 1, argv.begin()))
         return false;
 
-    *length = argv[0].toInt32();
+    if (argv[0].isInt32()) {
+        *length = argv[0].toInt32();
+        return true;
+    }
+
+    // array_push changed the length to be larger than INT32_MAX. In this case
+    // OBJECT_FLAG_LENGTH_OVERFLOW was set, TI invalidated the script, and the
+    // AutoDetectInvalidation instance on the stack will replace *length with
+    // the actual return value during bailout.
+    MOZ_ASSERT(adi.shouldSetReturnOverride());
+    MOZ_ASSERT(argv[0].toDouble() == double(INT32_MAX) + 1);
+    *length = 0;
     return true;
 }
 
@@ -377,6 +409,23 @@ ArrayJoin(JSContext* cx, HandleObject array, HandleString sep)
     if (!js::array_join(cx, 1, argv.begin()))
         return nullptr;
     return argv[0].toString();
+}
+
+bool
+SetArrayLength(JSContext* cx, HandleObject obj, HandleValue value, bool strict)
+{
+    Handle<ArrayObject*> array = obj.as<ArrayObject>();
+    RootedId id(cx, NameToId(cx->names().length));
+    ObjectOpResult result;
+
+    // A write checks writability before coercing its value, unlike DefineProperty.
+    if (array->lengthIsWritable()) {
+        if (!ArraySetLength(cx, array, id, JSPROP_PERMANENT, value, result))
+            return false;
+    } else {
+        MOZ_ALWAYS_TRUE(result.fail(JSMSG_READ_ONLY));
+    }
+    return result.checkStrictErrorOrWarning(cx, obj, id, strict);
 }
 
 bool
@@ -629,22 +678,20 @@ PostGlobalWriteBarrier(JSRuntime* rt, JSObject* obj)
     }
 }
 
-uint32_t
+int32_t
 GetIndexFromString(JSString* str)
 {
-    // Masks the return value UINT32_MAX as failure to get the index.
-    // I.e. it is impossible to distinguish between failing to get the index
-    // or the actual index UINT32_MAX.
+    // We shouldn't GC here as this is called directly from IC code.
+    JS::AutoCheckCannotGC nogc;
 
-    if (!str->isAtom())
-        return UINT32_MAX;
+    if (!str->isFlat())
+        return -1;
 
     uint32_t index;
-    JSAtom* atom = &str->asAtom();
-    if (!atom->isIndex(&index))
-        return UINT32_MAX;
+    if (!str->asFlat().isIndex(&index) || index > INT32_MAX)
+        return -1;
 
-    return index;
+    return int32_t(index);
 }
 
 bool
@@ -1371,5 +1418,51 @@ typedef bool (*ToNumericFn)(JSContext*, HandleValue, MutableHandleValue);
 const VMFunction ToNumberInfo = FunctionInfo<ToNumericFn>(DoToNumeric, "ToNumber");
 const VMFunction ToNumericInfo = FunctionInfo<ToNumericFn>(DoToNumeric<true>, "ToNumeric");
 
+bool
+EqualStringsHelper(JSString* str1, JSString* str2)
+{
+    MOZ_ASSERT(str1->isAtom());
+    MOZ_ASSERT(!str2->isAtom());
+    MOZ_ASSERT(str1->length() == str2->length());
+
+    JSLinearString* str2Linear = str2->ensureLinear(nullptr);
+    if (!str2Linear)
+        return false;
+
+    return EqualChars(&str1->asLinear(), str2Linear);
+}
+
+bool
+ProxyGetProperty(JSContext* cx, HandleObject proxy, HandleId id, MutableHandleValue vp)
+{
+    RootedValue receiver(cx, ObjectValue(*proxy));
+    return Proxy::get(cx, proxy, receiver, id, vp);
+}
+
+bool
+ProxyGetPropertyByValue(JSContext* cx, HandleObject proxy, HandleValue idVal,
+                        MutableHandleValue vp)
+{
+    RootedId id(cx);
+    if (!ToPropertyKey(cx, idVal, &id))
+        return false;
+    RootedValue receiver(cx, ObjectValue(*proxy));
+    return Proxy::get(cx, proxy, receiver, id, vp);
+}
+
 } // namespace jit
 } // namespace js
+
+bool
+jit::CallNativeSetter(JSContext* cx, HandleFunction callee, HandleObject obj, HandleValue rhs)
+{
+    MOZ_ASSERT(callee->isNative());
+    JSNative natfun = callee->native();
+
+    JS::AutoValueArray<3> vp(cx);
+    vp[0].setObject(*callee.get());
+    vp[1].setObject(*obj.get());
+    vp[2].set(rhs);
+
+    return natfun(cx, 1, vp.begin());
+}

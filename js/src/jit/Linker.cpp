@@ -29,10 +29,16 @@ Linker::newCode(JSContext* cx, CodeKind kind, bool hasPatchableBackedges /* = fa
     // ExecutableAllocator requires bytesNeeded to be word-size aligned.
     bytesNeeded = AlignBytes(bytesNeeded, sizeof(void*));
 
+#ifdef XP_MORPHOS
+    MorphOSStage(MORPHOS_STAGE_LK_ENTER, (uint32_t)bytesNeeded);
+#endif
     ExecutableAllocator& execAlloc = hasPatchableBackedges
         ? cx->runtime()->jitRuntime()->backedgeExecAlloc()
         : cx->runtime()->jitRuntime()->execAlloc();
     uint8_t* result = (uint8_t*)execAlloc.alloc(bytesNeeded, &pool, kind);
+#ifdef XP_MORPHOS
+    MorphOSStage(MORPHOS_STAGE_LK_ALLOC, (uint32_t)(uintptr_t)result);
+#endif
     if (!result)
         return fail(cx);
 
@@ -50,7 +56,13 @@ Linker::newCode(JSContext* cx, CodeKind kind, bool hasPatchableBackedges /* = fa
         return fail(cx);
     awjc.emplace(result, bytesNeeded);
     code->copyFrom(masm);
+#ifdef XP_MORPHOS
+    MorphOSStage(MORPHOS_STAGE_LK_COPY, 0);
+#endif
     masm.link(code);
+#ifdef XP_MORPHOS
+    MorphOSStage(MORPHOS_STAGE_LK_LINK, 0);
+#endif
     if (masm.embedsNurseryPointers())
         cx->runtime()->gc.storeBuffer.putWholeCell(code);
     return code;

@@ -234,7 +234,7 @@ class IonBuilder
 
     JSFunction* getSingleCallTarget(TemporaryTypeSet* calleeTypes);
     [[nodiscard]] bool getPolyCallTargets(TemporaryTypeSet* calleeTypes, bool constructing,
-                                         ObjectVector& targets, uint32_t maxTargets);
+                                         InliningTargets& targets, uint32_t maxTargets);
 
     void popCfgStack();
     DeferredEdge* filterDeadDeferredEdges(DeferredEdge* edge);
@@ -446,7 +446,7 @@ class IonBuilder
     [[nodiscard]] bool getPropTryUnboxed(bool* emitted, MDefinition* obj, PropertyName* name,
                                         BarrierKind barrier, TemporaryTypeSet* types);
     [[nodiscard]] bool getPropTryCommonGetter(bool* emitted, MDefinition* obj, PropertyName* name,
-                                             TemporaryTypeSet* types);
+                                             TemporaryTypeSet* types, bool innerized = false);
     [[nodiscard]] bool getPropTryInlineAccess(bool* emitted, MDefinition* obj, PropertyName* name,
                                              BarrierKind barrier, TemporaryTypeSet* types);
     [[nodiscard]] bool getPropTryTypedObject(bool* emitted, MDefinition* obj, PropertyName* name);
@@ -833,7 +833,7 @@ class IonBuilder
     // Oracles.
     InliningDecision canInlineTarget(JSFunction* target, CallInfo& callInfo);
     InliningDecision makeInliningDecision(JSObject* target, CallInfo& callInfo);
-    [[nodiscard]] bool selectInliningTargets(const ObjectVector& targets, CallInfo& callInfo,
+    [[nodiscard]] bool selectInliningTargets(const InliningTargets& targets, CallInfo& callInfo,
                                             BoolVector& choiceSet, uint32_t* numInlineable);
 
     // Native inlining helpers.
@@ -874,6 +874,7 @@ class IonBuilder
     InliningStatus inlineStrFromCharCode(CallInfo& callInfo);
     InliningStatus inlineStrFromCodePoint(CallInfo& callInfo);
     InliningStatus inlineStrCharAt(CallInfo& callInfo);
+    InliningStatus inlineStringConvertCase(CallInfo& callInfo, MStringConvertCase::Mode mode);
 
     // String intrinsics.
     InliningStatus inlineStringReplaceString(CallInfo& callInfo);
@@ -964,8 +965,8 @@ class IonBuilder
     InliningStatus inlineSingleCall(CallInfo& callInfo, JSObject* target);
 
     // Call functions
-    InliningStatus inlineCallsite(const ObjectVector& targets, CallInfo& callInfo);
-    [[nodiscard]] bool inlineCalls(CallInfo& callInfo, const ObjectVector& targets,
+    InliningStatus inlineCallsite(const InliningTargets& targets, CallInfo& callInfo);
+    [[nodiscard]] bool inlineCalls(CallInfo& callInfo, const InliningTargets& targets,
                                   BoolVector& choiceSet, MGetPropertyCache* maybeCache);
 
     // Inlining helpers.

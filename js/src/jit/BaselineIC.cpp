@@ -18,6 +18,8 @@
 #include "gc/Policy.h"
 #include "jit/BaselineDebugModeOSR.h"
 #include "jit/BaselineJIT.h"
+#include "jit/BaselineCacheIRCompiler.h"
+#include "jit/CacheIR.h"
 #include "jit/InlinableNatives.h"
 #include "jit/JitSpewer.h"
 #include "jit/Linker.h"
@@ -280,6 +282,44 @@ DoTypeUpdateFallback(JSContext* cx, BaselineFrame* frame, ICUpdatedStub* stub, H
     RootedId id(cx);
 
     switch(stub->kind()) {
+      case ICStub::CacheIR_Updated: {
+        ICCacheIR_Updated* updated = stub->toCacheIR_Updated();
+        id = updated->updateStubId();
+        MOZ_ASSERT(id != JSID_EMPTY);
+
+        // If we're storing null/undefined to a typed object property, check if
+        // we want to include it in this property's type information.
+        if (MOZ_UNLIKELY(obj->is<TypedObject>()) && value.isNullOrUndefined()) {
+            StructTypeDescr* structDescr = &obj->as<TypedObject>().typeDescr().as<StructTypeDescr>();
+            size_t fieldIndex;
+            MOZ_ALWAYS_TRUE(structDescr->fieldIndex(id, &fieldIndex));
+
+            TypeDescr* fieldDescr = &structDescr->fieldDescr(fieldIndex);
+            ReferenceTypeDescr::Type type = fieldDescr->as<ReferenceTypeDescr>().type();
+            if (type == ReferenceTypeDescr::TYPE_ANY) {
+                // Ignore undefined values, which are included implicitly in type
+                // information for this property.
+                if (value.isUndefined())
+                    break;
+            } else {
+                MOZ_ASSERT(type == ReferenceTypeDescr::TYPE_OBJECT);
+
+                // Ignore null values being written here. Null is included
+                // implicitly in type information for this property. Note that
+                // non-object, non-null values are not possible here, these
+                // should have been filtered out by the IR emitter.
+                if (value.isNull())
+                    break;
+            }
+        }
+
+        RootedObjectGroup group(cx, updated->updateStubGroup());
+        MOZ_ASSERT(group);
+        MOZ_ASSERT(obj->is<UnboxedExpandoObject>() || obj->group() == group);
+        JSObject* singleton = obj->isSingleton() ? obj.get() : nullptr;
+        AddTypePropertyId(cx, group, singleton, id, value);
+        break;
+      }
       case ICStub::SetElem_DenseOrUnboxedArray:
       case ICStub::SetElem_DenseOrUnboxedArrayAdd: {
         id = JSID_VOID;
@@ -815,6 +855,10 @@ IsCacheableSetPropCall(JSContext* cx, JSObject* obj, JSObject* holder, Shape* sh
 
     JSFunction* func = &shape->setterObject()->as<JSFunction>();
 
+    // Bug 1376547: a class constructor must throw when called as a setter.
+    if (func->isClassConstructor())
+        return false;
+
     if (IsWindow(obj)) {
         if (!func->isNative())
             return false;
@@ -1300,7 +1344,7 @@ TryAttachNativeGetAccessorElemStub(JSContext* cx, HandleScript script, jsbytecod
     return true;
 }
 
-static bool
+bool
 IsPrimitiveArrayTypedObject(JSObject* obj)
 {
     if (!obj->is<TypedObject>())
@@ -1318,7 +1362,7 @@ PrimitiveArrayTypedObjectType(JSObject* obj)
     return descr.as<ArrayTypeDescr>().elementType().as<ScalarTypeDescr>().type();
 }
 
-static Scalar::Type
+Scalar::Type
 TypedThingElementType(JSObject* obj)
 {
     return obj->is<TypedArrayObject>()
@@ -1326,7 +1370,7 @@ TypedThingElementType(JSObject* obj)
            : PrimitiveArrayTypedObjectType(obj);
 }
 
-static bool
+bool
 TypedThingRequiresFloatingPoint(JSObject* obj)
 {
     Scalar::Type type = TypedThingElementType(obj);
@@ -1549,8 +1593,24 @@ DoGetElemFallback(JSContext* cx, BaselineFrame* frame, ICGetElem_Fallback* stub_
         attached = true;
     }
 
-    // Try to attach an optimized getter stub.
+    // Try CacheIR and the remaining optimized getter stubs.
     bool isTemporarilyUnoptimizable = false;
+    if (!attached && !JitOptions.disableCacheIR) {
+        GetPropIRGenerator gen(cx, pc, CacheKind::GetElem, ICStubEngine::Baseline,
+                               &isTemporarilyUnoptimizable, lhs, rhs);
+        if (gen.tryAttachStub()) {
+            ICStub* newStub = AttachBaselineCacheIRStub(cx, gen.writerRef(), gen.cacheKind(),
+                                                          ICStubEngine::Baseline, frame->script(), stub);
+            if (newStub) {
+                attached = true;
+                if (gen.shouldNotePreliminaryObjectStub())
+                    newStub->toCacheIR_Monitored()->notePreliminaryObject();
+                else if (gen.shouldUnlinkPreliminaryObjectStubs())
+                    StripPreliminaryObjectStubs(cx, stub);
+            }
+        }
+    }
+
     if (!attached && lhs.isObject() && lhs.toObject().isNative()){
         if (rhs.isString()) {
             RootedScript rootedScript(cx, frame->script());
@@ -1576,7 +1636,7 @@ DoGetElemFallback(JSContext* cx, BaselineFrame* frame, ICGetElem_Fallback* stub_
     }
 
     if (!isOptimizedArgs) {
-        if (!GetElementOperation(cx, op, &lhsCopy, rhs, res))
+        if (!GetElementOperation(cx, op, lhsCopy, rhs, res))
             return false;
         TypeScript::Monitor(cx, frame->script(), pc, res);
     }
@@ -2129,7 +2189,7 @@ ICGetElem_UnboxedArray::Compiler::generateStubCode(MacroAssembler& masm)
 // GetElem_TypedArray
 //
 
-static void
+void
 LoadTypedThingLength(MacroAssembler& masm, TypedThingLayout layout, Register obj, Register result)
 {
     switch (layout) {
@@ -2529,6 +2589,40 @@ DoSetElemFallback(JSContext* cx, BaselineFrame* frame, ICSetElem_Fallback* stub_
         return false;
 
     RootedShape oldShape(cx, obj->maybeShape());
+    RootedObjectGroup oldGroup(cx, JSObject::getGroup(cx, obj));
+    if (!oldGroup)
+        return false;
+    if (obj->is<UnboxedPlainObject>()) {
+        MOZ_ASSERT(!oldShape);
+        if (UnboxedExpandoObject* expando = obj->as<UnboxedPlainObject>().maybeExpando())
+            oldShape = expando->lastProperty();
+    }
+
+
+    bool isTemporarilyUnoptimizable = false;
+    bool attached = false;
+    if (stub->numOptimizedStubs() < ICSetElem_Fallback::MAX_OPTIMIZED_STUBS &&
+        !JitOptions.disableCacheIR) {
+        SetPropIRGenerator gen(cx, pc, CacheKind::SetElem, &isTemporarilyUnoptimizable,
+                               objv, index, rhs);
+        if (gen.tryAttachStub()) {
+            ICStub* newStub = AttachBaselineCacheIRStub(cx, gen.writerRef(), gen.cacheKind(),
+                ICStubEngine::Baseline, frame->script(), stub);
+            if (newStub) {
+                attached = true;
+                if (gen.needUpdateStub()) {
+                    newStub->toCacheIR_Updated()->updateStubGroup() = gen.updateStubGroup();
+                    newStub->toCacheIR_Updated()->updateStubId() = gen.updateStubId();
+                }
+                if (gen.shouldNotePreliminaryObjectStub())
+                    newStub->toCacheIR_Updated()->notePreliminaryObject();
+                else if (gen.shouldUnlinkPreliminaryObjectStubs())
+                    StripPreliminaryObjectStubs(cx, stub);
+                if (gen.attachedTypedArrayOOBStub())
+                    stub->noteHasTypedArrayOOB();
+            }
+        }
+    }
 
     // Check the old capacity
     uint32_t oldCapacity = 0;
@@ -2570,10 +2664,27 @@ DoSetElemFallback(JSContext* cx, BaselineFrame* frame, ICSetElem_Fallback* stub_
     if (stub.invalid())
         return true;
 
+    if (attached)
+        return true;
+
     if (stub->numOptimizedStubs() >= ICSetElem_Fallback::MAX_OPTIMIZED_STUBS) {
         // TODO: Discard all stubs in this IC and replace with inert megamorphic stub.
         // But for now we just bail.
         return true;
+    }
+
+    if (!JitOptions.disableCacheIR) {
+        SetPropIRGenerator gen(cx, pc, CacheKind::SetElem, &isTemporarilyUnoptimizable,
+                               objv, index, rhs);
+        if (gen.tryAttachAddSlotStub(oldGroup, oldShape)) {
+            ICStub* newStub = AttachBaselineCacheIRStub(cx, gen.writerRef(), gen.cacheKind(),
+                ICStubEngine::Baseline, frame->script(), stub);
+            if (newStub) {
+                newStub->toCacheIR_Updated()->updateStubGroup() = gen.updateStubGroup();
+                newStub->toCacheIR_Updated()->updateStubId() = gen.updateStubId();
+                return true;
+            }
+        }
     }
 
     // Try to generate new stubs.
@@ -2746,9 +2857,8 @@ BaselineScript::noteArrayWriteHole(uint32_t pcOffset)
 // SetElem_DenseOrUnboxedArray
 //
 
-template <typename T>
 void
-EmitUnboxedPreBarrierForBaseline(MacroAssembler &masm, T address, JSValueType type)
+EmitUnboxedPreBarrierForBaseline(MacroAssembler &masm, const BaseIndex& address, JSValueType type)
 {
     if (type == JSVAL_TYPE_OBJECT)
         EmitPreBarrier(masm, address, MIRType::Object);
@@ -3155,14 +3265,11 @@ ICSetElemDenseOrUnboxedArrayAddCompiler::generateStubCode(MacroAssembler& masm)
 // Write an arbitrary value to a typed array or typed object address at dest.
 // If the value could not be converted to the appropriate format, jump to
 // failure or failureModifiedScratch.
-template <typename T>
-static void
-StoreToTypedArray(JSContext* cx, MacroAssembler& masm, Scalar::Type type, Address value, T dest,
-                  Register scratch, Label* failure, Label* failureModifiedScratch
-#if defined(JS_CODEGEN_PPC_OSX)
-                  , bool nativeFloats = false
-#endif
-                  )
+template <typename S, typename T>
+void
+BaselineStoreToTypedArray(JSContext* cx, MacroAssembler& masm, Scalar::Type type, const S& value, const T& dest,
+                  Register scratch, Label* failure, Label* failureModifiedScratch,
+                  bool nativeFloats)
 {
     Label done;
 
@@ -3235,6 +3342,11 @@ StoreToTypedArray(JSContext* cx, MacroAssembler& masm, Scalar::Type type, Addres
     masm.bind(&done);
 }
 
+template void BaselineStoreToTypedArray(JSContext*, MacroAssembler&, Scalar::Type, const Address&, const BaseIndex&, Register, Label*, Label*, bool);
+template void BaselineStoreToTypedArray(JSContext*, MacroAssembler&, Scalar::Type, const Address&, const Address&, Register, Label*, Label*, bool);
+template void BaselineStoreToTypedArray(JSContext*, MacroAssembler&, Scalar::Type, const ValueOperand&, const Address&, Register, Label*, Label*, bool);
+template void BaselineStoreToTypedArray(JSContext*, MacroAssembler&, Scalar::Type, const ValueOperand&, const BaseIndex&, Register, Label*, Label*, bool);
+
 bool
 ICSetElem_TypedArray::Compiler::generateStubCode(MacroAssembler& masm)
 {
@@ -3299,7 +3411,7 @@ ICSetElem_TypedArray::Compiler::generateStubCode(MacroAssembler& masm)
     Register secondScratch = regs.takeAny();
 
     Label failureModifiedSecondScratch;
-    StoreToTypedArray(cx, masm, type_, value, dest,
+    BaselineStoreToTypedArray(cx, masm, type_, value, dest,
                       secondScratch, &failure, &failureModifiedSecondScratch);
     EmitReturnFromIC(masm);
 
@@ -3402,7 +3514,7 @@ TryAttachNativeInDoesNotExistStub(JSContext* cx, HandleScript outerScript,
     RootedPropertyName name(cx, JSID_TO_ATOM(id)->asPropertyName());
     RootedObject lastProto(cx);
     size_t protoChainDepth = SIZE_MAX;
-    if (!CheckHasNoSuchProperty(cx, obj.get(), name.get(), lastProto.address(), &protoChainDepth))
+    if (!CheckHasNoSuchProperty(cx, obj.get(), id, lastProto.address(), &protoChainDepth))
         return true;
     MOZ_ASSERT(protoChainDepth < SIZE_MAX);
 
@@ -3996,6 +4108,8 @@ DoGetNameFallback(JSContext* cx, BaselineFrame* frame, ICGetName_Fallback* stub_
     MOZ_ASSERT(op == JSOP_GETNAME || op == JSOP_GETGNAME);
 
     RootedPropertyName name(cx, script->getName(pc));
+    bool isGlobal = IsGlobalOp(JSOp(*pc)) && !script->hasNonSyntacticScope();
+
     bool attached = false;
     bool isTemporarilyUnoptimizable = false;
 
@@ -4005,7 +4119,15 @@ DoGetNameFallback(JSContext* cx, BaselineFrame* frame, ICGetName_Fallback* stub_
         attached = true;
     }
 
-    if (!attached && IsGlobalOp(JSOp(*pc)) && !script->hasNonSyntacticScope()) {
+    if (!attached && !JitOptions.disableCacheIR) {
+        GetNameIRGenerator gen(cx, pc, script, envChain, name);
+        if (gen.tryAttachStub(/* getterOnly = */ true)) {
+            attached = AttachBaselineCacheIRStub(cx, gen.writerRef(), gen.cacheKind(),
+                                                  ICStubEngine::Baseline, info.outerScript(cx), stub);
+        }
+    }
+
+    if (!attached && isGlobal) {
         if (!TryAttachGlobalNameAccessorStub(cx, script, pc, stub,
                                              envChain.as<LexicalEnvironmentObject>(),
                                              name, &attached, &isTemporarilyUnoptimizable))
@@ -4036,7 +4158,17 @@ DoGetNameFallback(JSContext* cx, BaselineFrame* frame, ICGetName_Fallback* stub_
     if (attached)
         return true;
 
-    if (IsGlobalOp(JSOp(*pc)) && !script->hasNonSyntacticScope()) {
+    if (!JitOptions.disableCacheIR) {
+        GetNameIRGenerator gen(cx, pc, script, envChain, name);
+        if (gen.tryAttachStub()) {
+            attached = AttachBaselineCacheIRStub(cx, gen.writerRef(), gen.cacheKind(),
+                                                  ICStubEngine::Baseline, info.outerScript(cx), stub);
+        }
+    }
+    if (attached)
+        return true;
+
+    if (isGlobal) {
         Handle<LexicalEnvironmentObject*> globalLexical = envChain.as<LexicalEnvironmentObject>();
         if (!TryAttachGlobalNameValueStub(cx, script, pc, stub, globalLexical, name, &attached))
             return false;
@@ -4527,8 +4659,8 @@ TryAttachTypedObjectSetPropStub(JSContext* cx, HandleScript script,
 }
 
 static bool
-DoSetPropFallback(JSContext* cx, BaselineFrame* frame, ICSetProp_Fallback* stub_,
-                  HandleValue lhs, HandleValue rhs, MutableHandleValue res)
+DoSetPropFallback(JSContext* cx, BaselineFrame* frame, ICSetProp_Fallback* stub_, Value* stack,
+                  HandleValue lhs, HandleValue rhs)
 {
     // This fallback stub may trigger debug mode toggling.
     DebugModeOSRVolatileStub<ICSetProp_Fallback*> stub(frame, stub_);
@@ -4579,13 +4711,40 @@ DoSetPropFallback(JSContext* cx, BaselineFrame* frame, ICSetProp_Fallback* stub_
     // failed to attach a stub is one of those temporary reasons, since we might
     // end up attaching a stub for the exact same access later.
     bool isTemporarilyUnoptimizable = false;
-    if (stub->numOptimizedStubs() < ICSetProp_Fallback::MAX_OPTIMIZED_STUBS &&
-        lhs.isObject() &&
+    auto tryAttachCacheIR = [&](bool addingSlot) {
+        if (!attached && stub->numOptimizedStubs() < ICSetProp_Fallback::MAX_OPTIMIZED_STUBS &&
+            !JitOptions.disableCacheIR) {
+            RootedValue idVal(cx, StringValue(name));
+            SetPropIRGenerator gen(cx, pc, CacheKind::SetProp, &isTemporarilyUnoptimizable,
+                                   lhs, idVal, rhs);
+            if (addingSlot ? gen.tryAttachAddSlotStub(oldGroup, oldShape) : gen.tryAttachStub()) {
+                ICStub* newStub = AttachBaselineCacheIRStub(cx, gen.writerRef(), gen.cacheKind(),
+                    ICStubEngine::Baseline, frame->script(), stub);
+                if (newStub) {
+                    attached = true;
+                    if (gen.needUpdateStub()) {
+                        newStub->toCacheIR_Updated()->updateStubGroup() = gen.updateStubGroup();
+                        newStub->toCacheIR_Updated()->updateStubId() = gen.updateStubId();
+                    }
+                    if (gen.shouldNotePreliminaryObjectStub())
+                        newStub->toCacheIR_Updated()->notePreliminaryObject();
+                    else if (gen.shouldUnlinkPreliminaryObjectStubs())
+                        StripPreliminaryObjectStubs(cx, stub);
+                }
+            }
+        }
+    };
+    tryAttachCacheIR(false);
+
+    // Init ops define the property ([[DefineOwnProperty]]): never call a setter.
+    if (!attached && stub->numOptimizedStubs() < ICSetProp_Fallback::MAX_OPTIMIZED_STUBS &&
+        lhs.isObject() && !IsPropertyInitOp(op) &&
         !TryAttachSetAccessorPropStub(cx, script, pc, stub, obj, oldGuard, name, id,
                                       rhs, &attached, &isTemporarilyUnoptimizable))
     {
         return false;
     }
+
 
     if (op == JSOP_INITPROP ||
         op == JSOP_INITLOCKEDPROP ||
@@ -4621,8 +4780,9 @@ DoSetPropFallback(JSContext* cx, BaselineFrame* frame, ICSetProp_Fallback* stub_
         }
     }
 
-    // Leave the RHS on the stack.
-    res.set(rhs);
+    // Replace the decompiler object with the RHS retained by the caller.
+    MOZ_ASSERT(stack[1] == lhs);
+    stack[1] = rhs;
 
     // Check if debug mode toggling made the stub invalid.
     if (stub.invalid())
@@ -4632,6 +4792,8 @@ DoSetPropFallback(JSContext* cx, BaselineFrame* frame, ICSetProp_Fallback* stub_
         // TODO: Discard all stubs in this IC and replace with generic setprop stub.
         return true;
     }
+
+    tryAttachCacheIR(true);
 
     if (!attached &&
         lhs.isObject() &&
@@ -4668,11 +4830,11 @@ DoSetPropFallback(JSContext* cx, BaselineFrame* frame, ICSetProp_Fallback* stub_
     return true;
 }
 
-typedef bool (*DoSetPropFallbackFn)(JSContext*, BaselineFrame*, ICSetProp_Fallback*,
-                                    HandleValue, HandleValue, MutableHandleValue);
+typedef bool (*DoSetPropFallbackFn)(JSContext*, BaselineFrame*, ICSetProp_Fallback*, Value*,
+                                    HandleValue, HandleValue);
 static const VMFunction DoSetPropFallbackInfo =
     FunctionInfo<DoSetPropFallbackFn>(DoSetPropFallback, "DoSetPropFallback", TailCall,
-                                      PopValues(2));
+                                      PopValues(1));
 
 bool
 ICSetProp_Fallback::Compiler::generateStubCode(MacroAssembler& masm)
@@ -4682,13 +4844,16 @@ ICSetProp_Fallback::Compiler::generateStubCode(MacroAssembler& masm)
 
     EmitRestoreTailCallReg(masm);
 
-    // Ensure stack is fully synced for the expression decompiler.
-    masm.pushValue(R0);
+    // Keep the original RHS slot, temporarily storing the object for the decompiler.
+    masm.storeValue(R0, Address(masm.getStackPointer(), 0));
     masm.pushValue(R1);
 
     // Push arguments.
     masm.pushValue(R1);
     masm.pushValue(R0);
+    masm.computeEffectiveAddress(Address(masm.getStackPointer(), 2 * sizeof(Value)),
+                                 R0.scratchReg());
+    masm.push(R0.scratchReg());
     masm.push(ICStubReg);
     pushStubPayload(masm, R0.scratchReg());
 
@@ -4711,8 +4876,6 @@ ICSetProp_Fallback::Compiler::generateStubCode(MacroAssembler& masm)
 
     leaveStubFrame(masm, true);
 
-    // Retrieve the stashed initial argument from the caller's frame before returning
-    EmitUnstowICValues(masm, 1);
     EmitReturnFromIC(masm);
 
     return true;
@@ -5122,7 +5285,7 @@ ICSetProp_TypedObject::Compiler::generateStubCode(MacroAssembler& masm)
 
     if (fieldDescr_->is<ScalarTypeDescr>()) {
         Scalar::Type type = fieldDescr_->as<ScalarTypeDescr>().type();
-        StoreToTypedArray(cx, masm, type, value, dest,
+        BaselineStoreToTypedArray(cx, masm, type, value, dest,
                           secondScratch, &failurePopRHS, &failurePopRHS
 #if defined(JS_CODEGEN_PPC_OSX)
                           , /* nativeFloats = */ true
@@ -5293,15 +5456,7 @@ ICSetProp_CallScripted::Compiler::generateStubCode(MacroAssembler& masm)
 static bool
 DoCallNativeSetter(JSContext* cx, HandleFunction callee, HandleObject obj, HandleValue val)
 {
-    MOZ_ASSERT(callee->isNative());
-    JSNative natfun = callee->native();
-
-    JS::AutoValueArray<3> vp(cx);
-    vp[0].setObject(*callee.get());
-    vp[1].setObject(*obj.get());
-    vp[2].set(val);
-
-    return natfun(cx, 1, vp.begin());
+    return CallNativeSetter(cx, callee, obj, val);
 }
 
 typedef bool (*DoCallNativeSetterFn)(JSContext*, HandleFunction, HandleObject, HandleValue);
@@ -6317,8 +6472,10 @@ ICCallStubCompiler::guardFunApply(MacroAssembler& masm, AllocatableGeneralRegist
     if (checkNative) {
         masm.branchIfInterpreted(target, failure);
     } else {
-        masm.branchIfFunctionHasNoScript(target, failure);
         Register temp = regs.takeAny();
+        masm.branchIfFunctionHasNoScript(target, failure);
+        masm.branchFunctionKind(Assembler::Equal, JSFunction::ClassConstructor,
+                                target, temp, failure);
         masm.loadPtr(Address(target, JSFunction::offsetOfNativeOrScript()), temp);
         masm.loadBaselineOrIonRaw(temp, temp, failure);
         regs.add(temp);
@@ -6964,7 +7121,8 @@ ICCall_Native::Compiler::generateStubCode(MacroAssembler& masm)
 
     // Load the callee in R1.
     if (isSpread_) {
-        masm.loadValue(Address(masm.getStackPointer(), ICStackValueOffset + 2 * sizeof(Value)), R1);
+        unsigned skipToCallee = (2 + isConstructing_) * sizeof(Value);
+        masm.loadValue(Address(masm.getStackPointer(), skipToCallee + ICStackValueOffset), R1);
     } else {
         unsigned nonArgsSlots = (1 + isConstructing_) * sizeof(Value);
         BaseValueIndex calleeSlot(masm.getStackPointer(), argcReg, ICStackValueOffset + nonArgsSlots);
@@ -7379,6 +7537,8 @@ ICCall_ScriptedFunCall::Compiler::generateStubCode(MacroAssembler& masm)
     masm.branchTestObjClass(Assembler::NotEqual, callee, regs.getAny(), &JSFunction::class_,
                             &failure);
     masm.branchIfFunctionHasNoScript(callee, &failure);
+    masm.branchFunctionKind(Assembler::Equal, JSFunction::ClassConstructor,
+                            callee, regs.getAny(), &failure);
     masm.loadPtr(Address(callee, JSFunction::offsetOfNativeOrScript()), callee);
 
     // Load the start of the target JitCode.

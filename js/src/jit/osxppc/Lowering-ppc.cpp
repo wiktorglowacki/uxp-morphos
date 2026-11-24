@@ -15,6 +15,7 @@
 using namespace js;
 using namespace js::jit;
 
+using mozilla::Abs;
 using mozilla::FloorLog2;
 
 LBoxAllocation
@@ -440,6 +441,20 @@ LIRGeneratorPPC::lowerDivI(MDiv *div)
             define(lir, div);
             return;
         }
+
+        // Everything else that is neither zero nor +/- a power of two is a
+        // reciprocal multiply, which beats divw by a wide margin (divw is 19+
+        // cycles and not pipelined on the 7450). INT_MIN stays on the slow
+        // path: |d| has to fit in 31 bits for computeDivisionConstants.
+        uint32_t absd = Abs(rhs);
+        if (rhs != 0 && absd < 0x80000000u && (absd & (absd - 1)) != 0) {
+            LDivOrModConstantI *lir = new(alloc())
+                LDivOrModConstantI(useRegister(div->lhs()), rhs, temp(), temp());
+            if (div->fallible())
+                assignSnapshot(lir, Bailout_DoubleOutput);
+            define(lir, div);
+            return;
+        }
     }
 
     LDivI *lir = new(alloc()) LDivI(useRegister(div->lhs()), useRegister(div->rhs()), temp());
@@ -472,6 +487,17 @@ LIRGeneratorPPC::lowerModI(MMod *mod)
             LModPowTwoI *lir = new(alloc()) LModPowTwoI(useRegister(mod->lhs()), shift);
             if (mod->fallible())
             	assignSnapshot(lir, Bailout_DoubleOutput);
+            define(lir, mod);
+            return;
+        }
+
+        // Same reciprocal-multiply path as lowerDivI.
+        uint32_t absd = Abs(rhs);
+        if (rhs != 0 && absd < 0x80000000u && (absd & (absd - 1)) != 0) {
+            LDivOrModConstantI *lir = new(alloc())
+                LDivOrModConstantI(useRegister(mod->lhs()), rhs, temp(), temp());
+            if (mod->fallible())
+                assignSnapshot(lir, Bailout_DoubleOutput);
             define(lir, mod);
             return;
         }

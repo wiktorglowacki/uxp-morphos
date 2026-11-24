@@ -15,7 +15,7 @@ namespace jit {
 
 class RegionLock;
 
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
 template<typename T> struct AtomicPPCUnsigned;
 template<> struct AtomicPPCUnsigned<int8_t> { typedef uint8_t Type; };
 template<> struct AtomicPPCUnsigned<uint8_t> { typedef uint8_t Type; };
@@ -277,7 +277,7 @@ class AtomicOperations
 
     template<typename T>
     static T loadSeqCst(SharedMem<T*> addr) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         return AtomicPPCLittleEndian(loadSeqCst(addr.unwrap()));
 #else
         return loadSeqCst(addr.unwrap());
@@ -286,7 +286,7 @@ class AtomicOperations
 
     template<typename T>
     static void storeSeqCst(SharedMem<T*> addr, T val) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         return storeSeqCst(addr.unwrap(), AtomicPPCLittleEndian(val));
 #else
         return storeSeqCst(addr.unwrap(), val);
@@ -295,7 +295,7 @@ class AtomicOperations
 
     template<typename T>
     static T exchangeSeqCst(SharedMem<T*> addr, T val) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         return AtomicPPCLittleEndian(exchangeSeqCst(addr.unwrap(), AtomicPPCLittleEndian(val)));
 #else
         return exchangeSeqCst(addr.unwrap(), val);
@@ -304,7 +304,7 @@ class AtomicOperations
 
     template<typename T>
     static T compareExchangeSeqCst(SharedMem<T*> addr, T oldval, T newval) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         return AtomicPPCLittleEndian(compareExchangeSeqCst(addr.unwrap(),
                                                           AtomicPPCLittleEndian(oldval),
                                                           AtomicPPCLittleEndian(newval)));
@@ -315,7 +315,7 @@ class AtomicOperations
 
     template<typename T>
     static T fetchAddSeqCst(SharedMem<T*> addr, T val) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         T* rawAddr = addr.unwrap();
         T oldRaw = loadSeqCst(rawAddr);
         for (;;) {
@@ -333,7 +333,7 @@ class AtomicOperations
 
     template<typename T>
     static T fetchSubSeqCst(SharedMem<T*> addr, T val) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         T* rawAddr = addr.unwrap();
         T oldRaw = loadSeqCst(rawAddr);
         for (;;) {
@@ -351,7 +351,7 @@ class AtomicOperations
 
     template<typename T>
     static T fetchAndSeqCst(SharedMem<T*> addr, T val) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         T* rawAddr = addr.unwrap();
         T oldRaw = loadSeqCst(rawAddr);
         for (;;) {
@@ -369,7 +369,7 @@ class AtomicOperations
 
     template<typename T>
     static T fetchOrSeqCst(SharedMem<T*> addr, T val) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         T* rawAddr = addr.unwrap();
         T oldRaw = loadSeqCst(rawAddr);
         for (;;) {
@@ -387,7 +387,7 @@ class AtomicOperations
 
     template<typename T>
     static T fetchXorSeqCst(SharedMem<T*> addr, T val) {
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         T* rawAddr = addr.unwrap();
         T oldRaw = loadSeqCst(rawAddr);
         for (;;) {
