@@ -6,6 +6,8 @@
 #ifndef WindowSurfaceMorphOS_h__
 #define WindowSurfaceMorphOS_h__
 
+#include <stddef.h>
+
 #include "mozilla/RefPtr.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/Types.h"
@@ -55,8 +57,9 @@ public:
   bool Lock();
   void Unlock();
 
-  // Upload a completed, in-bounds dirty rectangle before the native blit.
+  // Upload one or more completed, in-bounds dirty rectangles before the native blit.
   bool UploadRect(const mozilla::gfx::IntRect& aRect);
+  bool UploadRects(const mozilla::gfx::IntRect* aRects, size_t aCount);
 
   // Native alpha windows consume straight ARGB; keep Cairo's retained buffer
   // premultiplied and convert only damaged pixels into a separate bitmap.

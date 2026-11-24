@@ -26,6 +26,7 @@
 #include "nsDebug.h"
 #include "nsMathUtils.h"
 #include "nsString.h"
+#include "nsTArray.h"
 #include "nsNativeCharsetUtils.h"
 #include "nsReadableUtils.h"
 
@@ -3233,24 +3234,59 @@ nsWindow::BlitRegionLocked(const LayoutDeviceIntRegion& aRegion,
    * puts the key back on the bitmap for IDCMP_REFRESHWINDOW and for the first
    * frame after a detach. */
   if (needsUpload) {
-    for (auto iter = uploadRegion.RectIter(); !iter.Done(); iter.Next()) {
+    if (!mIsTransparent) {
       if (mNativeSnapshotGeneration != snapshotGeneration) {
         InvalidateNativeSnapshot();
         // The key may not have reached the glass: no pushes until a paint.
         mOverlayLive = false;
         return;
       }
-      const LayoutDeviceIntRect& rect = iter.Get();
-      if (rect.IsEmpty()) {
-        continue;
+      AutoTArray<IntRect, 8> dirtyRects;
+      for (auto iter = uploadRegion.RectIter(); !iter.Done(); iter.Next()) {
+        const LayoutDeviceIntRect& rect = iter.Get();
+        if (rect.IsEmpty()) {
+          continue;
+        }
+        if (PaintWallEnabled()) {
+          // Uploaded rects and pixels: this is the region the 2a predicate leaves
+          // after subtracting the key, not the whole damage.
+          PaintWallDamage(rect.width, rect.height);
+        }
+        dirtyRects.AppendElement(rect.ToUnknownRect());
+        if (rect.x == 0 && rect.y == 0 && rect.width == mSurface.Width() &&
+            rect.height == mSurface.Height()) {
+          uploadedFullImage = true;
+        }
       }
-      if (PaintWallEnabled()) {
-        // Uploaded rects and pixels: this is the region the 2a predicate leaves
-        // after subtracting the key, not the whole damage.
-        PaintWallDamage(rect.width, rect.height);
+      if (!dirtyRects.IsEmpty()) {
+        bool uploaded;
+        {
+          // UploadRects takes and releases the surface's bitmap lock itself, so
+          // both clock reads here land outside any lock.
+          AutoPaintWall upload(sUploadWall);
+          uploaded = mSurface.UploadRects(dirtyRects.Elements(),
+                                          dirtyRects.Length());
+        }
+        if (!uploaded) {
+          failed = true;
+          MorphOSTrace("blit: dirty upload failed");
+        }
       }
-      WindowSurfaceMorphOS* surface = &mSurface;
-      if (mIsTransparent) {
+    } else {
+      for (auto iter = uploadRegion.RectIter(); !iter.Done(); iter.Next()) {
+        if (mNativeSnapshotGeneration != snapshotGeneration) {
+          InvalidateNativeSnapshot();
+          // The key may not have reached the glass: no pushes until a paint.
+          mOverlayLive = false;
+          return;
+        }
+        const LayoutDeviceIntRect& rect = iter.Get();
+        if (rect.IsEmpty()) {
+          continue;
+        }
+        if (PaintWallEnabled()) {
+          PaintWallDamage(rect.width, rect.height);
+        }
         // Intuition consumes straight ARGB, while Cairo must retain premultiplied
         // pixels for subsequent paints. Never unpremultiply the drawing buffer.
         if (!mSurface.CopyStraightAlphaRect(mAlphaSurface,
@@ -3259,23 +3295,20 @@ nsWindow::BlitRegionLocked(const LayoutDeviceIntRegion& aRegion,
           MorphOSTrace("blit: straight-alpha copy failed");
           continue;
         }
-        surface = &mAlphaSurface;
-      }
-      bool uploaded;
-      {
-        // UploadRect takes and releases the surface's bitmap lock itself, so
-        // both clock reads here land outside any lock.
-        AutoPaintWall upload(sUploadWall);
-        uploaded = surface->UploadRect(rect.ToUnknownRect());
-      }
-      if (!uploaded) {
-        failed = true;
-        MorphOSTrace("blit: dirty upload failed");
-        continue;
-      }
-      if (rect.x == 0 && rect.y == 0 && rect.width == mSurface.Width() &&
-          rect.height == mSurface.Height()) {
-        uploadedFullImage = true;
+        bool uploaded;
+        {
+          AutoPaintWall upload(sUploadWall);
+          uploaded = mAlphaSurface.UploadRect(rect.ToUnknownRect());
+        }
+        if (!uploaded) {
+          failed = true;
+          MorphOSTrace("blit: dirty upload failed");
+          continue;
+        }
+        if (rect.x == 0 && rect.y == 0 && rect.width == mSurface.Width() &&
+            rect.height == mSurface.Height()) {
+          uploadedFullImage = true;
+        }
       }
     }
   }

@@ -235,11 +235,23 @@ WindowSurfaceMorphOS::LockPixels(uint8_t** aData, int32_t* aStride)
 bool
 WindowSurfaceMorphOS::UploadRect(const IntRect& aRect)
 {
-  if (!mBitMap || mLocked || aRect.IsEmpty() ||
-      aRect.x < 0 || aRect.y < 0 || aRect.x >= mWidth ||
-      aRect.y >= mHeight || aRect.width > mWidth - aRect.x ||
-      aRect.height > mHeight - aRect.y) {
+  return UploadRects(&aRect, 1);
+}
+
+bool
+WindowSurfaceMorphOS::UploadRects(const IntRect* aRects, size_t aCount)
+{
+  if (!mBitMap || mLocked || !aRects || aCount == 0) {
     return false;
+  }
+  for (size_t i = 0; i < aCount; ++i) {
+    const IntRect& r = aRects[i];
+    if (r.IsEmpty() ||
+        r.x < 0 || r.y < 0 || r.x >= mWidth ||
+        r.y >= mHeight || r.width > mWidth - r.x ||
+        r.height > mHeight - r.y) {
+      return false;
+    }
   }
   if (mGPU) {
     // The GPU already drew into mBitMap; only its completion is owed. One
@@ -276,10 +288,13 @@ WindowSurfaceMorphOS::UploadRect(const IntRect& aRect)
     WaitBlit();
     // Native readback found this count unreliable; OWB ignores it as well.
     // Treat it like the existing void native blit, after validating all bounds.
-    (void)WritePixelArray(source,
-      uint16_t(aRect.x), uint16_t(aRect.y), uint16_t(sourceStride), &upload,
-      uint16_t(aRect.x), uint16_t(aRect.y),
-      uint16_t(aRect.width), uint16_t(aRect.height), RECTFMT_ARGB);
+    for (size_t i = 0; i < aCount; ++i) {
+      const IntRect& r = aRects[i];
+      (void)WritePixelArray(source,
+        uint16_t(r.x), uint16_t(r.y), uint16_t(sourceStride), &upload,
+        uint16_t(r.x), uint16_t(r.y),
+        uint16_t(r.width), uint16_t(r.height), RECTFMT_ARGB);
+    }
     // Complete native access before releasing the borrowed source. The
     // reported count is not a usable error/status channel.
     WaitBlit();
@@ -289,10 +304,6 @@ WindowSurfaceMorphOS::UploadRect(const IntRect& aRect)
   // Cache all Cairo/geometry values and finish preceding blits before mapping.
   // No virtual calls, allocation, logging, clock, memcpy or SDK copy may occur
   // between the native lock and unlock below.
-  const uint32_t xBytes = uint32_t(aRect.x) * 4;
-  const uint32_t yFirst = uint32_t(aRect.y);
-  const uint32_t rows = uint32_t(aRect.height);
-  const uint32_t words = uint32_t(aRect.width);
   const uint32_t minStride = uint32_t(mWidth) * 4;
   const size_t maxStride = SIZE_MAX / uint32_t(mHeight);
   WaitBlit();
@@ -314,16 +325,29 @@ WindowSurfaceMorphOS::UploadRect(const IntRect& aRect)
     pixFmt == PIXFMT_ARGB32 && stride <= INT32_MAX && !(stride & 3) &&
     stride >= minStride && stride <= maxStride;
   if (valid) {
-    for (uint32_t y = 0; y < rows; ++y) {
-      const uint8_t* srcRow = source + size_t(yFirst + y) * sourceStride + xBytes;
-      uint8_t* dstRow = static_cast<uint8_t*>(base) +
-                        size_t(yFirst + y) * stride + xBytes;
-      const uint32_t* src = reinterpret_cast<const uint32_t*>(srcRow);
-      // Volatile word stores keep this bounded copy from becoming an out-of-
-      // line memcpy call, including in the non-AltiVec e5500 build.
-      volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(dstRow);
-      for (uint32_t x = 0; x < words; ++x) {
-        dst[x] = src[x];
+    uint8_t* const dstBase = static_cast<uint8_t*>(base);
+    for (size_t i = 0; i < aCount; ++i) {
+      const uint32_t xBytes = uint32_t(aRects[i].x) * 4;
+      const uint32_t yFirst = uint32_t(aRects[i].y);
+      const uint32_t rows = uint32_t(aRects[i].height);
+      const uint32_t words = uint32_t(aRects[i].width);
+      for (uint32_t y = 0; y < rows; ++y) {
+        const uint8_t* srcRow = source + size_t(yFirst + y) * sourceStride + xBytes;
+        uint8_t* dstRow = dstBase + size_t(yFirst + y) * stride + xBytes;
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(srcRow);
+        // Volatile word stores keep this bounded copy from becoming an out-of-
+        // line memcpy call, including in the non-AltiVec e5500 build.
+        volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(dstRow);
+        uint32_t x = 0;
+        for (; x + 4 <= words; x += 4) {
+          dst[x]     = src[x];
+          dst[x + 1] = src[x + 1];
+          dst[x + 2] = src[x + 2];
+          dst[x + 3] = src[x + 3];
+        }
+        for (; x < words; ++x) {
+          dst[x] = src[x];
+        }
       }
     }
   }
