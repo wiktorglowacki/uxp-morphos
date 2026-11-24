@@ -206,13 +206,7 @@ xpc::ErrorReport::Init(JSErrorReport* aReport, const char* aToStringResult,
     }
 
     mSourceLine.Assign(aReport->linebuf(), aReport->linebufLength());
-    const JSErrorFormatString* efs = js::GetErrorMessage(nullptr, aReport->errorNumber);
-
-    if (efs == nullptr) {
-        mErrorMsgName.AssignASCII("");
-    } else {
-        mErrorMsgName.AssignASCII(efs->name);
-    }
+    mErrorMsgName.AssignASCII(aReport->errorMessageName ? aReport->errorMessageName : "");
 
     mFlags = aReport->flags;
     mIsMuted = aReport->isMuted;

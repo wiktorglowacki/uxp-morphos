@@ -252,11 +252,10 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=933681
   gConstructorProperties['ArrayBuffer'] =
     constructorProps(["isView", "slice", Symbol.species]);
 
-  if (!isReleaseOrBeta) {
+  // Off by default (javascript.options.shared_memory).
+  if (typeof SharedArrayBuffer != "undefined") {
     gPrototypeProperties['SharedArrayBuffer'] = ["constructor", "slice", "byteLength", Symbol.toStringTag];
     gConstructorProperties['SharedArrayBuffer'] = constructorProps([Symbol.species]);
-  } else {
-    is(typeof SharedArrayBuffer, "undefined", "Enable tests!");
   }
 
   // Sort an array that may contain symbols as well as strings.
@@ -896,7 +895,7 @@ for (var prop of props) {
   function testArrayBuffer() {
     let constructors = ['ArrayBuffer'];
 
-    if (!isReleaseOrBeta) {
+    if (typeof SharedArrayBuffer != "undefined") {
       constructors.push('SharedArrayBuffer');
     }
 

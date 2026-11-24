@@ -1035,12 +1035,16 @@ class WatchdogManager : public nsIObserver
         // thread, which isn't great to do in a destructor. So we require
         // consumers to shut it down manually before releasing it.
         MOZ_ASSERT(!mWatchdog);
+    }
+
+  public:
+
+    void Shutdown()
+    {
         mozilla::Preferences::RemoveObserver(this, "dom.use_watchdog");
         mozilla::Preferences::RemoveObserver(this, PREF_MAX_SCRIPT_RUN_TIME_CONTENT);
         mozilla::Preferences::RemoveObserver(this, PREF_MAX_SCRIPT_RUN_TIME_CHROME);
     }
-
-  public:
 
     NS_IMETHOD Observe(nsISupports* aSubject, const char* aTopic,
                        const char16_t* aData) override
@@ -1420,6 +1424,7 @@ ReloadPrefsCallback(const char* pref, void* data)
                                                               "throw_on_asmjs_validation_failure");
     bool useNativeRegExp = Preferences::GetBool(JS_OPTIONS_DOT_STR "native_regexp") && !safeMode;
 
+
     bool parallelParsing = Preferences::GetBool(JS_OPTIONS_DOT_STR "parallel_parsing");
     bool offthreadIonCompilation = Preferences::GetBool(JS_OPTIONS_DOT_STR
                                                        "ion.offthread_compilation");
@@ -1472,6 +1477,15 @@ ReloadPrefsCallback(const char* pref, void* data)
                              .setStreams(streams)
                              .setWeakRefs(weakRefs);
 
+#if defined(XP_MORPHOS)
+    JS::ApplyMorphOSJitOptions(JS::ContextOptionsRef(cx));
+    MorphOSTrace("prefs cx=%p baseline=%d ion=%d asmjs=%d wasm=%d regexp=%d eager=%d opts=%p",
+                 (void*)cx, (int)JS::ContextOptionsRef(cx).baseline(),
+                 (int)JS::ContextOptionsRef(cx).ion(), (int)useAsmJS, (int)useWasm,
+                 (int)JS::ContextOptionsRef(cx).nativeRegExp(), (int)useBaselineEager,
+                 (void*)&JS::ContextOptionsRef(cx));
+#endif
+
     JS_SetParallelParsingEnabled(cx, parallelParsing);
     JS_SetOffthreadIonCompilationEnabled(cx, offthreadIonCompilation);
     JS_SetGlobalJitCompilerOption(cx, JSJITCOMPILER_BASELINE_WARMUP_TRIGGER,
@@ -1509,6 +1523,7 @@ XPCJSContext::~XPCJSContext()
 
     if (mWatchdogManager->GetWatchdog())
         mWatchdogManager->StopWatchdog();
+    mWatchdogManager->Shutdown();
 
     if (mCallContext)
         mCallContext->SystemIsBeingShutDown();
@@ -3254,9 +3269,16 @@ XPCJSContext::Initialize()
     const size_t kUncappedStackQuota = 7 * 1024 * 1024;
     const size_t kTrustedScriptBuffer = 180 * 1024;
 
-#elif defined(XP_LINUX) || defined(XP_SOLARIS)
+#elif defined(XP_LINUX) || defined(XP_SOLARIS) || defined(XP_MORPHOS)
     // Most Linux distributions set default stack size to 8MB.  Use it as the
     // maximum value.
+    //
+    // MorphOS: without this branch the catch-all below gives the JS engine a
+    // 512 KB quota (452 KB for trusted script).  Evaluating the self-hosted
+    // builtins exceeds that in the non-JIT build and JS::InitSelfHostedCode()
+    // fails with "too much recursion", aborting nsXPConnect::InitStatics().
+    // getrlimit(RLIMIT_STACK) reports the size the loader gave us via
+    // __stack (see morphoscompat), so the usual cap applies.
     // Solaris uses 8 or 10 MB, depending, so this is a safe max there too.
     const size_t kStackQuotaMax = 8 * 1024 * 1024;
 #if defined(MOZ_ASAN) || defined(DEBUG)

@@ -26,6 +26,8 @@ class JSScript;
 
 namespace JS {
 
+class ReadOnlyCompileOptions;
+
 // typedef mozilla::Vector<uint8_t> TranscodeBuffer;
 using TranscodeBuffer = mozilla::Vector<uint8_t>;
 
@@ -56,6 +58,11 @@ EncodeInterpretedFunction(JSContext* cx, TranscodeBuffer& buffer, JS::HandleObje
 
 extern JS_PUBLIC_API(TranscodeResult)
 DecodeScript(JSContext* cx, TranscodeBuffer& buffer, JS::MutableHandleScript scriptp,
+             size_t cursorIndex = 0);
+
+extern JS_PUBLIC_API(TranscodeResult)
+DecodeScript(JSContext* cx, const ReadOnlyCompileOptions& options,
+             TranscodeBuffer& buffer, JS::MutableHandleScript scriptp,
              size_t cursorIndex = 0);
 
 extern JS_PUBLIC_API(TranscodeResult)

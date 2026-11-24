@@ -3,9 +3,12 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-GeckoProgram('xpcshell', linkage='dependent')
+# MorphOS: skipped for now -- it links both libxul's blob (which contains
+# NSS statically) and the static NSS lists, duplicating every NSS symbol.
+if CONFIG['OS_TARGET'] != 'MorphOS':
+    GeckoProgram('xpcshell', linkage='dependent')
 
-if CONFIG['COMPILE_ENVIRONMENT']:
+if CONFIG['COMPILE_ENVIRONMENT'] and CONFIG['OS_TARGET'] != 'MorphOS':
     SDK_FILES.bin += [
         '!xpcshell%s' % CONFIG['BIN_SUFFIX'],
     ]

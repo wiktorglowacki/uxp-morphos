@@ -23,7 +23,7 @@ class FilteringWrapper : public Base {
     constexpr explicit FilteringWrapper(unsigned flags) : Base(flags) {}
 
     virtual bool enter(JSContext* cx, JS::Handle<JSObject*> wrapper, JS::Handle<jsid> id,
-                       js::Wrapper::Action act, bool* bp) const override;
+                       js::Wrapper::Action act, bool mayThrow, bool* bp) const override;
 
     virtual bool getOwnPropertyDescriptor(JSContext* cx, JS::Handle<JSObject*> wrapper,
                                           JS::Handle<jsid> id,
@@ -79,6 +79,10 @@ class CrossOriginXrayWrapper : public SecurityXrayDOM {
     virtual bool getPropertyDescriptor(JSContext* cx, JS::Handle<JSObject*> wrapper,
                                        JS::Handle<jsid> id,
                                        JS::MutableHandle<JS::PropertyDescriptor> desc) const override;
+
+    virtual bool setPrototype(JSContext* cx, JS::HandleObject wrapper,
+                              JS::HandleObject proto,
+                              JS::ObjectOpResult& result) const override;
 };
 
 // Check whether the given jsid is a symbol whose value can be gotten

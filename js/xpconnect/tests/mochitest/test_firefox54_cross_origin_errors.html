@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cross-origin Window and Location denials are DOM SecurityError</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+(async function() {
+  "use strict";
+  var frame=document.createElement("iframe");frame.setAttribute("sandbox", "");
+  try {
+    await new Promise(function(resolve,reject) {
+      var timer=setTimeout(function(){reject(Error("Opaque frame load timeout"));},10000);
+      frame.onload=function(){clearTimeout(timer);resolve();};
+      frame.srcdoc="<!doctype html><title>opaque child</title>";
+      document.body.appendChild(frame);
+    });
+    var target=frame.contentWindow, location=target.location;
+    var operations=[
+      ["window document getter",function(){return target.document;}],
+      ["window unknown getter",function(){return target.blockedProperty;}],
+      ["window property setter",function(){target.blockedProperty=1;}],
+      ["window define",function(){Object.defineProperty(target,"blockedProperty",{value:1});}],
+      ["window delete",function(){delete target.blockedProperty;}],
+      ["window descriptor",function(){Object.getOwnPropertyDescriptor(target,"blockedProperty");}],
+      ["location getter",function(){return location.href;}],
+      ["unknown symbol",function(){return target[Symbol("blocked")];}]
+    ];
+    operations.forEach(function(test) {
+      var error;
+      try{test[1]();}catch(caught){error=caught;}
+      is(error&&error.name,"SecurityError",test[0]+" reports SecurityError");
+      is(error&&error.code,DOMException.SECURITY_ERR,test[0]+" has native DOM security code");
+      ok(error instanceof DOMException,test[0]+" is a native DOMException");
+    });
+    is(frame.contentDocument,null,"Opaque frame document remains inaccessible");
+    is(target.closed,false,"Permitted cross-origin window property remains accessible");
+    is(Object.keys(target).length,0,"Enumeration remains silent with no enumerable cross-origin properties");
+    for(var symbol of [Symbol.toStringTag,Symbol.hasInstance,Symbol.isConcatSpreadable]){
+      is(target[symbol],undefined,"Whitelisted symbol read remains allowed and undefined");
+    }
+  } finally {frame.remove();}
+})().catch(function(error){ok(false,"Cross-origin error regression: "+error);})
+    .then(function(){SimpleTest.finish();});
+</script>
