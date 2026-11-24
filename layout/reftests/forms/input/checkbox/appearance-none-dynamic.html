@@ -1,0 +1,29 @@
+<!doctype html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Static and dynamic plain CSS checkbox/radio geometry and marks</title>
+<style>body { margin:0; background:white; font-size:0 }
+input { margin:0; padding:0; border:0; background:lime; color:black; vertical-align:top }
+.none { appearance:none; -moz-appearance:none; width:auto; height:auto }
+.sized { width:20px; height:20px }
+</style>
+<input type="checkbox" checked class="none">
+<input type="radio" checked class="none">
+<input type="checkbox" checked class="dynamic">
+<input type="radio" checked class="dynamic">
+<input type="checkbox" checked class="dynamic sized">
+<input type="radio" checked class="dynamic sized">
+
+<script>
+const dynamic = document.querySelectorAll(".dynamic");
+for (let input of dynamic) { input.getBoundingClientRect(); }
+for (let input of dynamic) { input.classList.add("none"); }
+requestAnimationFrame(function() {
+  for (let input of dynamic) {
+    if (!input.classList.contains("sized") && input.getBoundingClientRect().width !== 0) {
+      document.body.style.background = "red";
+    }
+  }
+  document.documentElement.classList.remove("reftest-wait");
+});
+</script>

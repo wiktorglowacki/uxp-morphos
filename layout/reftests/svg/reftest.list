@@ -278,6 +278,7 @@ fuzzy-if(skiaContent,1,5) == pattern-scale-01a.svg pattern-scale-01-ref.svg
 fuzzy-if(skiaContent,3,5) == pattern-scale-01c.svg pattern-scale-01-ref.svg
 == pattern-transform-presence-01.svg pattern-transform-presence-01-ref.svg
 == pattern-transformed-01.svg pattern-transformed-01-ref.svg
+!= mask-root-svg.svg about:blank
 == polygon-01.svg polygon-01-ref.svg
 == polygon-marker-01.svg pass.svg
 == polygon-points-negative-01.svg pass.svg
@@ -468,3 +469,6 @@ fails == mask-on-outflowElement-01b.html clipPath-on-outflowElement-01-ref.html
 
 == mask-contains-inner-svg-01.svg pass.svg
 == mask-contains-inner-svg-02.svg pass.svg
+
+# Firefox54 SVG image decode policy and rapid replacement guard.
+== image-decode-visibility-replacement.html image-decode-visibility-replacement-ref.html

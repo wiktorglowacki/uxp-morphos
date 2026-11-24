@@ -1,0 +1,41 @@
+<!doctype html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Synchronous fixed, sticky, transformed and top-layer clips</title>
+<link rel="match" href="firefox54-sync-clips-ref.html">
+<style>
+html, body { margin: 0; background: white; }
+#fixed-clip { position: absolute; left: 20px; top: 20px; width: 20px; height: 20px; overflow: hidden; }
+#fixed { position: fixed; left: 20px; top: 20px; width: 40px; height: 40px; background: green; }
+#transformed { position: absolute; left: 100px; top: 20px; width: 20px; height: 20px; overflow: hidden; transform: translate(0); }
+#contained-fixed { position: fixed; left: 0; top: 0; width: 40px; height: 40px; background: green; }
+#scroll { position: absolute; left: 180px; top: 20px; width: 40px; height: 40px; overflow: hidden; background: blue; }
+#sticky { position: sticky; top: 0; width: 40px; height: 20px; background: green; }
+#spacer { height: 120px; background: blue; }
+#overflow { position: absolute; left: 20px; top: 100px; width: 40px; height: 40px; overflow: hidden; }
+#translated { width: 40px; height: 40px; background: green; transform: translate(20px, 20px); }
+#modal-parent { position: absolute; width: 1px; height: 1px; overflow: hidden; transform: translate(1px, 1px); }
+#cover { position: fixed; left: 100px; top: 100px; width: 40px; height: 40px; background: red; z-index: 2147483647; }
+#modal { position: fixed; left: 100px; top: 100px; right: auto; bottom: auto; width: 40px; height: 40px; margin: 0; padding: 0; border: 0; border-radius: 0; outline: 0; background: green; }
+#modal::backdrop { background: transparent; }
+#background { position: absolute; left: 180px; top: 100px; width: 40px; height: 40px; background-image: linear-gradient(to bottom, red 100px, green 100px, green 140px, red 140px); background-attachment: fixed; background-size: 400px 400px; background-position: 0 0; }
+</style>
+<div id="fixed-clip"><div id="fixed"></div></div>
+<div id="transformed"><div id="contained-fixed"></div></div>
+<div id="scroll"><div id="sticky"></div><div id="spacer"></div></div>
+<div id="overflow"><div id="translated"></div></div>
+<div id="cover"></div>
+<div id="modal-parent"><dialog id="modal"></dialog></div>
+<div id="background"></div>
+<script>
+addEventListener("load", function() {
+  document.getElementById("scroll").scrollTop = 30;
+  document.getElementById("modal").showModal();
+  requestAnimationFrame(function() {
+    requestAnimationFrame(function() {
+      document.documentElement.classList.remove("reftest-wait");
+    });
+  });
+});
+</script>
+</html>

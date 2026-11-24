@@ -1,0 +1,19 @@
+# Shipped default is enabled since 2026-11-14; the first test pins the pref off.
+pref(layout.css.shape-outside.enabled,false) == shape-outside-disabled.html shape-outside-disabled-ref.html
+
+default-preferences pref(layout.css.shape-outside.enabled,true) pref(layout.css.clip-path-shapes.enabled,true)
+== shape-outside-margin-box-001.html shape-outside-margin-box-001-ref.html
+== shape-outside-border-box-001.html shape-outside-border-box-001-ref.html
+== shape-outside-margin-box-border-radius-001.html shape-outside-margin-box-border-radius-001-ref.html
+== shape-outside-border-box-border-radius-009.html shape-outside-border-box-border-radius-009-ref.html
+== shape-outside-circle-037.html shape-outside-circle-036-ref.html
+== shape-outside-circle-038.html shape-outside-circle-036-ref.html
+== shape-outside-circle-043.html shape-outside-circle-042-ref.html
+== shape-outside-ellipse-032.html shape-outside-ellipse-032-ref.html
+== shape-outside-ellipse-037.html shape-outside-ellipse-037-ref.html
+== shape-outside-ellipse-046.html shape-outside-ellipse-046-ref.html
+== shape-outside-ellipse-050.html shape-outside-ellipse-050-ref.html
+== shape-outside-inset-016.html shape-outside-inset-016-ref.html
+== shape-outside-inset-020.html shape-outside-inset-020-ref.html
+== shape-outside-inset-024.html shape-outside-inset-024-ref.html
+== shape-outside-inset-026.html shape-outside-inset-026-ref.html

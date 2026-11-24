@@ -12,3 +12,7 @@
 != indeterminate-native-unchecked.html indeterminate-native-unchecked-notref.html
 == indeterminate-selector.html indeterminate-selector-ref.html
 skip-if(!gtkWidget) == gtk-theme-width-height.html gtk-theme-width-height-ref.html
+
+# Firefox54 plain CSS sizing; retain native fallback marks without a theme.
+skip-if(Android) == appearance-none-dynamic.html appearance-none-dynamic-ref.html
+!= native-fallback-checked.html native-fallback-unchecked.html
