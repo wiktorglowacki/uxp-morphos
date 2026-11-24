@@ -48,7 +48,7 @@ set_config('L10NBASEDIR', l10n_base)
 # reason.
 option('--enable-default-toolkit', nargs=1,
        choices=('cairo-windows', 'cairo-gtk2', 'cairo-gtk2-x11', 'cairo-gtk3',
-                'cairo-cocoa', 'cairo-uikit'),
+                'cairo-cocoa', 'cairo-uikit', 'cairo-morphos'),
        help='Select default toolkit')
 
 @depends('--enable-default-toolkit', target, '--help')
@@ -62,6 +62,8 @@ def toolkit(value, target, _):
         platform_choices = ('cairo-cocoa',)
     elif target.os == 'iOS':
         platform_choices = ('cairo-uikit',)
+    elif target.os == 'MorphOS':
+        platform_choices = ('cairo-morphos',)
     else:
         platform_choices = ('cairo-gtk3', 'cairo-gtk2', 'cairo-gtk2-x11')
 
@@ -163,9 +165,12 @@ def pdf_printing(toolkit):
     if toolkit in ('windows', 'gtk2', 'gtk3'):
         return True
 
-@depends(pdf_printing)
-def pdf_surface_feature(pdf_printing):
-    if pdf_printing:
+@depends(pdf_printing, toolkit)
+def pdf_surface_feature(pdf_printing, toolkit):
+    if pdf_printing or toolkit == 'morphos':
+        # The cairo PDF backend sources are built unconditionally
+        # (gfx/cairo/cairo/src/moz.build); the feature must match even
+        # though print-to-PDF UI stays off (MOZ_PDF_PRINTING).
         return '#define CAIRO_HAS_PDF_SURFACE 1'
     else:
         # CONFIGURE_SUBST_FILES need explicit empty values.

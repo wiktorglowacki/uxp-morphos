@@ -2161,8 +2161,82 @@ this.DownloadCopySaver.prototype = {
     let targetPath = this.download.target.path;
     let partFilePath = this.download.target.partFilePath;
 
-    if (partFilePath) {
+    if (!partFilePath) {
+      return;
+    }
+
+    // The legacy path always leaves an empty placeholder at the target
+    // (validateLeafName creates it), so the move can legitimately land on an
+    // existing name, and a cross-volume move is a copy followed by deleting
+    // the source.  Record the placeholder state so a failure can be judged by
+    // what actually arrived at the target instead of being trusted blindly.
+    let placeholderSize = null;
+    try {
+      if (yield OS.File.exists(targetPath)) {
+        placeholderSize = (yield OS.File.stat(targetPath)).size;
+      }
+    } catch (ex) {
+      placeholderSize = null;
+    }
+
+    try {
       yield OS.File.move(partFilePath, targetPath);
+      return;
+    } catch (ex) {
+      // Some MorphOS handlers refuse a rename onto an existing name; retry
+      // once without the placeholder, but only while the placeholder is still
+      // empty -- once the copy has landed, that data must not be removed.
+      let targetSize = null;
+      try {
+        targetSize = (yield OS.File.exists(targetPath))
+                     ? (yield OS.File.stat(targetPath)).size
+                     : null;
+      } catch (exStat) {
+        targetSize = null;
+      }
+      if (placeholderSize === 0 && targetSize === 0) {
+        try {
+          yield OS.File.remove(targetPath);
+          yield OS.File.move(partFilePath, targetPath);
+          Cu.reportError("Moved " + partFilePath + " to " + targetPath +
+                         " only after removing the empty placeholder (first attempt: " +
+                         ex + ")");
+          return;
+        } catch (ex2) {
+          ex = ex2;
+        }
+      }
+
+      // A cross-volume move copies first and then deletes the source; when the
+      // delete is what failed (a file that another thread of the process has
+      // only just closed still reports "in use" on MorphOS), the download has
+      // actually arrived and must not be reported as failed.
+      if (placeholderSize === 0) {
+        try {
+          let sourceSize = (yield OS.File.stat(partFilePath)).size;
+          let movedSize = (yield OS.File.stat(targetPath)).size;
+          if (sourceSize > 0 && movedSize === sourceSize) {
+            Cu.reportError("Download data reached " + targetPath +
+                           " but removing " + partFilePath + " failed (" + ex +
+                           "); treating the download as complete");
+            try {
+              yield OS.File.remove(partFilePath);
+            } catch (exRemove) {
+              // Leaving the temporary copy behind is not a failure.
+            }
+            return;
+          }
+        } catch (exStat) {
+          // Fall through to the failure below.
+        }
+      }
+
+      // In the console, because the panel only says "Failed": this is the
+      // last step of a legacy download, where the data may already be complete.
+      Cu.reportError("Cannot move " + partFilePath + " to " + targetPath +
+                     ": " + ex +
+                     (ex.unixErrno !== undefined ? " (errno " + ex.unixErrno + ")" : ""));
+      throw ex;
     }
   }),
 
@@ -2406,6 +2480,13 @@ this.DownloadLegacySaver.prototype = {
     if (Components.isSuccessCode(aStatus)) {
       this.deferExecuted.resolve();
     } else {
+      // The panel only shows "Failed"; name the failing status so a file-system
+      // error can be told apart from a network one (this is what nsITransfer
+      // delivers, and a BackgroundFileSaver failure shows up here as a plain
+      // NS_ERROR_FAILURE).
+      Cu.reportError("DownloadLegacy: transfer finished with status 0x" +
+                     aStatus.toString(16) + " for " +
+                     this.download.source.url);
       // Infer the origin of the error from the failure code, because more
       // specific data is not available through the nsITransfer implementation.
       let properties = { result: aStatus, inferCause: true };

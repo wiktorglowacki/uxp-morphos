@@ -32,6 +32,17 @@ var gFilePickerBundle;
 // for next call of newDir() in case something goes wrong with creation
 var gNewDirName = { value: "" };
 
+// MorphOS native paths are volume-qualified ("Work:dir/file", "PROGDIR:x")
+// and have no leading slash.  nsIFile::appendRelativePath() rejects a colon on
+// MorphOS, so such an entry has to go through initWithPath() instead.
+function isVolumeQualifiedPath(path) {
+  var colon = path.indexOf(':');
+  if (colon <= 0)
+    return false;
+  var slash = path.indexOf('/');
+  return slash == -1 || colon < slash;
+}
+
 function filepickerLoad() {
   gFilePickerBundle = document.getElementById("bundle_filepicker");
 
@@ -138,10 +149,17 @@ function filepickerLoad() {
 
 function setInitialDirectory(directory)
 {
-  // Start in the user's home directory
-  var dirService = Components.classes[NS_DIRECTORYSERVICE_CONTRACTID]
-                             .getService(nsIProperties);
-  homeDir = dirService.get("Home", Components.interfaces.nsIFile);
+  // Start in the user's home directory.  "Home" is not guaranteed to resolve
+  // (a MorphOS install has no $HOME), so a failed lookup must not stop the
+  // dialog from opening.
+  homeDir = null;
+  try {
+    var dirService = Components.classes[NS_DIRECTORYSERVICE_CONTRACTID]
+                               .getService(nsIProperties);
+    homeDir = dirService.get("Home", Components.interfaces.nsIFile);
+  } catch (ex) {
+    homeDir = null;
+  }
 
   if (directory) {
     sfile.initWithPath(directory);
@@ -149,7 +167,9 @@ function setInitialDirectory(directory)
       directory = false;
   }
   if (!directory) {
-    sfile.initWithPath(homeDir.path);
+    // MorphOS has no $HOME; the program directory is the fallback this port
+    // uses everywhere else.
+    sfile.initWithPath(homeDir ? homeDir.path : "PROGDIR:");
   }
 
   gotoDirectory(sfile);
@@ -629,7 +649,8 @@ function goUp() {
 }
 
 function goHome() {
-  gotoDirectory(homeDir);
+  if (homeDir)
+    gotoDirectory(homeDir);
 }
 
 function newDir() {
@@ -796,6 +817,7 @@ function processPathEntry(path, fileArray)
   var tilde_file = file.clone();
   tilde_file.append("~");
   if (path[0] == '~' &&                        // Expand ~ to $HOME, except:
+      homeDir &&                               // (no home directory: no expansion)
       !(path == "~" && tilde_file.exists()) && // If ~ was entered and such a file exists, don't expand
       (path.length == 1 || path[1] == "/"))    // We don't want to expand ~file to ${HOME}file
     filePath = homeDir.path + path.substring(1);
@@ -805,7 +827,8 @@ function processPathEntry(path, fileArray)
   // Unescape quotes
   filePath = filePath.replace(/\\\"/g, "\"");
 
-  if (filePath[0] == '/')   /* an absolute path was entered */
+  if (filePath[0] == '/' || isVolumeQualifiedPath(filePath))
+    /* an absolute path was entered */
     file.initWithPath(filePath);
   else if ((filePath.indexOf("/../") > 0) ||
            (filePath.substr(-3) == "/..") ||

@@ -249,22 +249,51 @@ nsUnknownContentTypeDialog.prototype = {
     }
 
     Task.spawn(function() {
+      // Retrieve the user's default download directory once.  This both backs
+      // the auto-download path and the picker's initial directory, and it is
+      // also the fallback target when no picker is available, so a failure
+      // here must not reject the task and silently drop the download.
+      let preferredDir = null;
+      try {
+        preferredDir = yield Downloads.getPreferredDownloadsDirectory();
+      } catch (ex) {
+        Cu.reportError("Cannot determine the default download directory: " + ex);
+      }
+
+      // When even the directory service cannot name a downloads folder (no
+      // $HOME and an unusable DfltDwnld on MorphOS), the profile drawer is the
+      // one place this browser is known to be able to write to, so use it
+      // rather than dropping straight to the save-as dialog.
+      if (!preferredDir) {
+        preferredDir = this.getProfileDownloadsDirectory();
+      }
+
       if (!aForcePrompt) {
         // Check to see if the user wishes to auto save to the default download
         // folder without prompting. Note that preference might not be set.
         let autodownload = prefs.getBoolPref(PREF_BD_USEDOWNLOADDIR, false);
 
-        if (autodownload) {
-          // Retrieve the user's default download directory
-          let preferredDir = yield Downloads.getPreferredDownloadsDirectory();
+        if (autodownload && preferredDir) {
           let defaultFolder = new FileUtils.File(preferredDir);
 
           try {
             result = this.validateLeafName(defaultFolder, aDefaultFile, aSuggestedFileExtension);
           }
           catch (ex) {
-            // When the default download directory is write-protected,
-            // prompt the user for a different target file.
+            // validateLeafName first asks nsIFile::isWritable(), which on
+            // MorphOS is libnix access(W_OK): a protection-bit probe that can
+            // report "not writable" for a drawer that accepts files.  The
+            // honest test is creating the target, so try that before falling
+            // back to the prompt.  A genuinely read-only drawer fails here too
+            // and still falls through to the picker.
+            if (ex.result == Components.results.NS_ERROR_FILE_ACCESS_DENIED) {
+              try {
+                result = this.createTargetFile(defaultFolder, aDefaultFile,
+                                               aSuggestedFileExtension);
+              } catch (ex2) {
+                Cu.reportError("Cannot auto-save into " + preferredDir + ": " + ex2);
+              }
+            }
           }
 
           // Check to make sure we have a valid directory, otherwise, prompt
@@ -276,9 +305,32 @@ nsUnknownContentTypeDialog.prototype = {
         }
       }
 
-      // Use file picker to show dialog.
+      // Use file picker to show dialog.  The component can be absent (there is
+      // no native picker on every toolkit) or fail to open; in that case save
+      // to the downloads directory rather than leaving the launcher waiting
+      // for a destination that never arrives.
       var nsIFilePicker = Components.interfaces.nsIFilePicker;
-      var picker = Components.classes["@mozilla.org/filepicker;1"].createInstance(nsIFilePicker);
+      var picker = null;
+      try {
+        picker = Components.classes["@mozilla.org/filepicker;1"].createInstance(nsIFilePicker);
+      } catch (ex) {
+        Cu.reportError("No file picker available: " + ex);
+      }
+
+      if (!picker) {
+        let fallback = null;
+        if (preferredDir) {
+          try {
+            fallback = this.validateLeafName(new FileUtils.File(preferredDir),
+                                             aDefaultFile, aSuggestedFileExtension);
+          } catch (ex) {
+            Cu.reportError("Cannot create a file in the downloads directory: " + ex);
+          }
+        }
+        aLauncher.saveDestinationAvailable(fallback);
+        return;
+      }
+
       var windowTitle = bundle.GetStringFromName("saveDialogTitle");
       picker.init(parent, windowTitle, nsIFilePicker.modeSave);
       picker.defaultString = aDefaultFile;
@@ -303,16 +355,23 @@ nsUnknownContentTypeDialog.prototype = {
       picker.appendFilters( nsIFilePicker.filterAll );
 
       // Default to lastDir if it is valid, otherwise use the user's default
-      // downloads directory.  getPreferredDownloadsDirectory should always
-      // return a valid directory path, so we can safely default to it.
-      let preferredDir = yield Downloads.getPreferredDownloadsDirectory();
-      picker.displayDirectory = new FileUtils.File(preferredDir);
+      // downloads directory.
+      if (preferredDir)
+        picker.displayDirectory = new FileUtils.File(preferredDir);
 
       gDownloadLastDir.getFileAsync(aLauncher.source, function LastDirCallback(lastDir) {
         if (lastDir && isUsableDirectory(lastDir))
           picker.displayDirectory = lastDir;
 
-        if (picker.show() == nsIFilePicker.returnCancel) {
+        var pickerResult;
+        try {
+          pickerResult = picker.show();
+        } catch (ex) {
+          Cu.reportError("The save-as dialog failed: " + ex);
+          pickerResult = nsIFilePicker.returnCancel;
+        }
+
+        if (pickerResult == nsIFilePicker.returnCancel) {
           // null result means user cancelled.
           aLauncher.saveDestinationAvailable(null);
           return;
@@ -373,6 +432,42 @@ nsUnknownContentTypeDialog.prototype = {
       aLeafName = "unnamed" + (aFileExt ? "." + aFileExt : "");
 
     return aLeafName;
+  },
+
+  /**
+   * Performs what validateLeafName does, minus the isWritable() pre-check:
+   * creating the file is the only reliable write test on this platform, and a
+   * failure here (NS_ERROR_FILE_ACCESS_DENIED from the create) means the
+   * folder really is not writable.
+   */
+  createTargetFile: function (aLocalFolder, aLeafName, aFileExt)
+  {
+    var folder = aLocalFolder.clone();
+    folder.append(this.getFinalLeafName(aLeafName, aFileExt));
+    return DownloadPaths.createNiceUniqueFile(folder);
+  },
+
+  /**
+   * Returns the path of a "Downloads" drawer inside the profile, creating it
+   * if needed, or null when the profile directory is not available yet.
+   */
+  getProfileDownloadsDirectory: function ()
+  {
+    try {
+      var dirService = Components.classes["@mozilla.org/file/directory_service;1"]
+                                 .getService(Components.interfaces.nsIProperties);
+      var dir = dirService.get("ProfD", Components.interfaces.nsIFile).clone();
+      dir.append("Downloads");
+      if (!dir.exists()) {
+        dir.create(Components.interfaces.nsIFile.DIRECTORY_TYPE, 0755);
+      }
+      if (dir.isDirectory()) {
+        return dir.path;
+      }
+    } catch (ex) {
+      Cu.reportError("Cannot use the profile as a downloads directory: " + ex);
+    }
+    return null;
   },
 
   /**

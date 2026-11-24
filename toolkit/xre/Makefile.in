@@ -18,3 +18,9 @@ $(call errorIfEmpty,GRE_MILESTONE MOZ_BUILDID)
 $(srcdir)/nsAppRunner.cpp: $(DEPTH)/buildid.h $(milestone_txt)
 
 nsAppRunner.$(OBJ_SUFFIX): DEFINES += -DMOZ_BUILDID=$(MOZ_BUILDID)
+
+# MorphOS port: the browser is one static binary that is relinked on every
+# build anyway, so the rebuild the note above avoids costs nothing here, and
+# without it the platform build ID (user agent date, search and session
+# upgrade stamps) is the date nsAppRunner.cpp was last compiled.
+nsAppRunner.$(OBJ_SUFFIX): $(DEPTH)/buildid.h

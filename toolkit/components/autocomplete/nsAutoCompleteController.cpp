@@ -1165,13 +1165,14 @@ nsAutoCompleteController::ClosePopup()
 
   bool isOpen = false;
   input->GetPopupOpen(&isOpen);
-  if (!isOpen)
-    return NS_OK;
 
   nsCOMPtr<nsIAutoCompletePopup> popup;
   input->GetPopup(getter_AddRefs(popup));
   NS_ENSURE_TRUE(popup != nullptr, NS_ERROR_FAILURE);
+  // Empty searches must clear hidden selection or Enter waits for more results.
   popup->SetSelectedIndex(-1);
+  if (!isOpen)
+    return NS_OK;
   return input->SetPopupOpen(false);
 }
 

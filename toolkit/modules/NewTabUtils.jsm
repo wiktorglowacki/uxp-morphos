@@ -1341,6 +1341,15 @@ this.NewTabUtils = {
     }
   },
 
+  /**
+   * Initializes the module on first use. init() connects to Places, which is
+   * too expensive to do during startup for a browser that never opens the new
+   * tab page; the public entry points that need the providers call this.
+   */
+  _ensureInitialized: function NewTabUtils_ensureInitialized() {
+    this.init();
+  },
+
   initWithoutProviders: function NewTabUtils_initWithoutProviders() {
     if (!this._initialized) {
       this._initialized = true;
@@ -1351,6 +1360,8 @@ this.NewTabUtils = {
   },
 
   getProviderLinks: function(aProvider) {
+    this._ensureInitialized();
+
     let cache = Links._providers.get(aProvider);
     if (cache && cache.sortedLinks) {
       return cache.sortedLinks;
@@ -1359,6 +1370,8 @@ this.NewTabUtils = {
   },
 
   isTopSiteGivenProvider: function(aSite, aProvider) {
+    this._ensureInitialized();
+
     let cache = Links._providers.get(aProvider);
     if (cache && cache.siteMap) {
       return cache.siteMap.has(aSite);
@@ -1374,6 +1387,8 @@ this.NewTabUtils = {
    * Restores all sites that have been removed from the grid.
    */
   restore: function NewTabUtils_restore() {
+    this._ensureInitialized();
+
     Storage.clear();
     Links.resetCache();
     PinnedLinks.resetCache();
@@ -1390,13 +1405,32 @@ this.NewTabUtils = {
    * @param aCallback the callback method.
    */
   undoAll: function NewTabUtils_undoAll(aCallback) {
+    this._ensureInitialized();
+
     Storage.remove("blockedLinks");
     Links.resetCache();
     BlockedLinks.resetCache();
     Links.populateCache(aCallback, true);
   },
 
-  links: Links,
+  /**
+   * The link registry. Reading this is the first thing the new tab page does
+   * with the module, so it is the place that brings the providers up.
+   */
+  get links() {
+    this._ensureInitialized();
+    return Links;
+  },
+
+  /**
+   * Whether init() has run, i.e. whether Links holds links that a caller could
+   * cache anything for. Callers that only want the current top sites use this
+   * to avoid connecting to Places on behalf of a page that was never shown.
+   */
+  get initialized() {
+    return this._initialized;
+  },
+
   allPages: AllPages,
   linkChecker: LinkChecker,
   pinnedLinks: PinnedLinks,

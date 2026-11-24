@@ -1162,8 +1162,10 @@ ScopedXPCOMStartup::Initialize()
 
   nsresult rv;
 
+  MorphOSTrace("xre-scoped-init-enter");
   rv = NS_InitXPCOM2(&mServiceManager, gDirServiceProvider->GetAppDir(),
                      gDirServiceProvider);
+  MorphOSTrace("xre-scoped-init rv=%d", (int)rv);
   if (NS_FAILED(rv)) {
     NS_ERROR("Couldn't start xpcom!");
     mServiceManager = nullptr;
@@ -1561,6 +1563,33 @@ private:
 
 } // namespace
 
+#if defined(XP_MORPHOS)
+/* The prompt this dialog needs is the chrome alert (nsPrompter ->
+ * commonDialog.xul), and the port has no chrome before the browser starts:
+ * XRE would initialise XPCOM from inside XRE_mainStartup and then block instead
+ * of showing anything.  A second launch on a profile that is already open is
+ * reported on the console and refused, which leaves the running instance and
+ * the desktop intact. */
+static ReturnAbortOnError
+ProfileLockedDialog(nsIFile* aProfileDir, nsIFile* aProfileLocalDir,
+                    nsIProfileUnlocker* aUnlocker,
+                    nsINativeAppSupport* aNative, nsIProfileLock* *aResult)
+{
+  nsAutoCString lockPath;
+  aProfileDir->GetNativePath(lockPath);
+  MorphOSTrace("xre-profilelocked [%s]", lockPath.get());
+  printf("\n%s is already running with this profile:\n  %s\n"
+         "Quit that copy, or start this one with a different -profile.\n\n",
+         gAppData->name, lockPath.get());
+  fflush(stdout);
+  fflush(stderr);
+  /* Nothing has been initialised yet: no XPCOM, no window, no server, and the
+   * profile lock of the running copy is not ours.  End the process here
+   * instead of unwinding back through XRE_mainStartup/XRE_main/main, which
+   * has let the refused copy stay alive afterwards. */
+  exit(1);
+}
+#else
 static ReturnAbortOnError
 ProfileLockedDialog(nsIFile* aProfileDir, nsIFile* aProfileLocalDir,
                     nsIProfileUnlocker* aUnlocker,
@@ -1643,6 +1672,7 @@ ProfileLockedDialog(nsIFile* aProfileDir, nsIFile* aProfileLocalDir,
     return NS_ERROR_ABORT;
   }
 }
+#endif
 
 static nsresult
 ProfileMissingDialog(nsINativeAppSupport* aNative)
@@ -1969,6 +1999,18 @@ SelectProfile(nsIProfileLock* *aResult, nsIToolkitProfileService* aProfileSvc, n
 
     nsCOMPtr<nsIFile> lf;
     rv = XRE_GetFileFromPath(arg, getter_AddRefs(lf));
+    MorphOSTrace("xre-getfile rv=%d arg=[%s]", (int)rv, arg);
+#if defined(XP_MORPHOS)
+    if (NS_FAILED(rv)) {
+      /* XRE_GetFileFromPath() is realpath(), and this port's realpath() only
+       * resolves paths that already exist -- which makes the Create() below
+       * unreachable (the same dead code exists upstream on Unix).  Build the
+       * local file directly so "-profile <new-dir>" behaves as documented. */
+      rv = NS_NewNativeLocalFile(nsDependentCString(arg), true,
+                                 getter_AddRefs(lf));
+      MorphOSTrace("xre-getfile fallback rv=%d", (int)rv);
+    }
+#endif
     NS_ENSURE_SUCCESS(rv, rv);
 
     nsCOMPtr<nsIProfileUnlocker> unlocker;
@@ -1978,15 +2020,18 @@ SelectProfile(nsIProfileLock* *aResult, nsIToolkitProfileService* aProfileSvc, n
     lf->Exists(&exists);
     if (!exists) {
         rv = lf->Create(nsIFile::DIRECTORY_TYPE, 0700);
+        MorphOSTrace("xre-profile-create rv=%d", (int)rv);
         NS_ENSURE_SUCCESS(rv, rv);
     }
 
     // If a profile path is specified directory on the command line, then
     // assume that the temp directory is the same as the given directory.
     rv = NS_LockProfilePath(lf, lf, getter_AddRefs(unlocker), aResult);
+    MorphOSTrace("xre-lockpath rv=%d", (int)rv);
     if (NS_SUCCEEDED(rv))
       return rv;
 
+    MorphOSTrace("xre-profilelocked");
     return ProfileLockedDialog(lf, lf, unlocker, aNative, aResult);
   }
 
@@ -2411,6 +2456,16 @@ RemoveComponentRegistries(nsIFile* aProfileDir, nsIFile* aLocalProfileDir,
   file->Remove(false);
 
   file->SetNativeLeafName(NS_LITERAL_CSTRING("startupCache"));
+  // A profile that has never run has no startupCache directory yet, and the
+  // caller records a failure here as InvalidateCaches=1 in compatibility.ini:
+  // the profile is then tainted and the startup cache is never read again.
+  // Nothing to remove means nothing was invalidated, so ask the file system
+  // instead of relying on the error code that a missing path maps to.
+  bool exists = false;
+  file->Exists(&exists);
+  if (!exists) {
+    return true;
+  }
   nsresult rv = file->Remove(true);
   return NS_SUCCEEDED(rv) || rv == NS_ERROR_FILE_TARGET_DOES_NOT_EXIST;
 }
@@ -3411,6 +3466,7 @@ XREMain::XRE_mainStartup(bool* aExitFlag)
 
   if (NS_FAILED(rv)) {
     // We failed to choose or create profile - notify user and quit
+    MorphOSTrace("xre-selectprofile rv=%d", (int)rv);
     ProfileMissingDialog(mNativeApp);
     return 1;
   }
@@ -3546,7 +3602,9 @@ XREMain::XRE_mainRun()
   }
 #endif
 
+  MorphOSTrace("xre-setwincreator");
   rv = mScopedXPCOM->SetWindowCreator(mNativeApp);
+  MorphOSTrace("xre-setwincreator rv=%d", (int)rv);
   NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
 
   if (mStartOffline) {
@@ -3566,6 +3624,7 @@ XREMain::XRE_mainRun()
 
   nsCOMPtr<nsIAppStartup> appStartup
     (do_GetService(NS_APPSTARTUP_CONTRACTID));
+  MorphOSTrace("xre-appstartup=%p", (void*)appStartup.get());
   NS_ENSURE_TRUE(appStartup, NS_ERROR_FAILURE);
 
   if (gDoMigration) {
@@ -3663,7 +3722,9 @@ XREMain::XRE_mainRun()
     }
   }
 
+  MorphOSTrace("xre-dostartup");
   mDirProvider.DoStartup();
+  MorphOSTrace("xre-dostartup done");
 
   // As FilePreferences need the profile directory, we must initialize right here.
   mozilla::FilePreferences::InitDirectoriesWhitelist();
@@ -3721,7 +3782,58 @@ XREMain::XRE_mainRun()
   SaveToEnv("XRE_BINARY_PATH=");
 
   if (!mShuttingDown) {
+    {
+      /* Diagnostic: can the GRE resource alias be resolved and opened?  The
+       * hidden window aborts on the first built-in stylesheet when this
+       * fails, with only the file error visible. */
+      nsCOMPtr<nsIIOService> probIO = do_GetService(NS_IOSERVICE_CONTRACTID);
+      nsCOMPtr<nsIURI> probURI;
+      nsresult probRv = probIO
+        ? probIO->NewURI(NS_LITERAL_CSTRING("resource://gre-resources/counterstyles.css"),
+                         nullptr, nullptr, getter_AddRefs(probURI))
+        : NS_ERROR_FAILURE;
+      nsAutoCString probSpec;
+      if (probURI) {
+        probURI->GetSpec(probSpec);
+      }
+      MorphOSTrace("probe uri rv=%d spec=[%s]", (int)probRv, probSpec.get());
+      if (probURI) {
+        nsCOMPtr<nsIChannel> probChan;
+        probRv = probIO->NewChannelFromURI2(probURI, nullptr, nullptr, nullptr,
+                                            0, 0, getter_AddRefs(probChan));
+        MorphOSTrace("probe chan rv=%d", (int)probRv);
+        if (probChan) {
+          nsCOMPtr<nsIInputStream> probIn;
+          probRv = probChan->Open(getter_AddRefs(probIn));
+          MorphOSTrace("probe open rv=%d", (int)probRv);
+          if (probIn) {
+            uint64_t probAvail = 0;
+            nsresult probAvailRv = probIn->Available(&probAvail);
+            MorphOSTrace("probe avail rv=%d n=%d", (int)probAvailRv,
+                         (int)probAvail);
+          }
+        }
+      }
+    }
+
+    {
+      /* Does the socket transport service actually run?  This dispatches one
+       * runnable to its thread; if the pollable-event wakeup is broken the
+       * runnable never runs and the trace stays silent. */
+      nsCOMPtr<nsIEventTarget> sts =
+        do_GetService("@mozilla.org/network/socket-transport-service;1");
+      MorphOSTrace("sts-probe target=%p", (void*)sts.get());
+      if (sts) {
+        nsresult drv = sts->Dispatch(NS_NewRunnableFunction([]() {
+          MorphOSTrace("sts-probe ran");
+        }), NS_DISPATCH_NORMAL);
+        MorphOSTrace("sts-probe dispatch rv=%d", (int)drv);
+      }
+    }
+
+    MorphOSTrace("xre-createhidden");
     rv = appStartup->CreateHiddenWindow();
+    MorphOSTrace("xre-createhidden rv=%d", (int)rv);
     NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
 
 #if defined(HAVE_DESKTOP_STARTUP_ID) && defined(MOZ_WIDGET_GTK)
@@ -3747,10 +3859,12 @@ XREMain::XRE_mainRun()
     NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
 #endif
 
+    MorphOSTrace("xre-final-ui");
     nsCOMPtr<nsIObserverService> obsService =
       mozilla::services::GetObserverService();
     if (obsService)
       obsService->NotifyObservers(nullptr, "final-ui-startup", nullptr);
+    MorphOSTrace("xre-final-ui done");
 
     (void)appStartup->DoneStartingUp();
 
@@ -3758,6 +3872,7 @@ XREMain::XRE_mainRun()
   }
 
   if (!mShuttingDown) {
+    MorphOSTrace("xre-cmdline-run");
     rv = cmdLine->Run();
     NS_ENSURE_SUCCESS_LOG(rv, NS_ERROR_FAILURE);
 
@@ -3789,7 +3904,16 @@ XREMain::XRE_mainRun()
 #endif /* MOZ_INSTRUMENT_EVENT_LOOP */
 
   {
+    MorphOSTrace("xre-appstartup-run");
+
+#if defined(XP_MORPHOS)
+    MorphOSStage(50, 0);
+#endif
     rv = appStartup->Run();
+#if defined(XP_MORPHOS)
+    MorphOSStage(51, (uint32_t)rv);
+#endif
+    MorphOSTrace("xre-appstartup-run-done rv=%d", (int)rv);
     if (NS_FAILED(rv)) {
       NS_ERROR("failed to run appstartup");
       gLogConsoleErrors = true;
@@ -3872,28 +3996,36 @@ XREMain::XRE_main(int argc, char* argv[], const nsXREAppData* aAppData)
 #endif
 
   // init
+  MorphOSTrace("xre-main-enter");
   bool exit = false;
   int result = XRE_mainInit(&exit);
+  MorphOSTrace("xre-init rv=%d exit=%d", result, (int)exit);
   if (result != 0 || exit)
     return result;
 
   // startup
   result = XRE_mainStartup(&exit);
+  MorphOSTrace("xre-startup rv=%d exit=%d", result, (int)exit);
   if (result != 0 || exit)
     return result;
 
   bool appInitiatedRestart = false;
 
   // Start the real application
+  MorphOSTrace("xre-scoped-new");
   mScopedXPCOM = MakeUnique<ScopedXPCOMStartup>();
   if (!mScopedXPCOM)
     return 1;
+  MorphOSTrace("xre-scoped-created");
 
   rv = mScopedXPCOM->Initialize();
+  MorphOSTrace("xre-xpcom rv=%d", (int)rv);
   NS_ENSURE_SUCCESS(rv, 1);
 
   // run!
+  MorphOSTrace("xre-mainrun-enter");
   rv = XRE_mainRun();
+  MorphOSTrace("xre-mainrun rv=%d", (int)rv);
 
 #ifdef MOZ_INSTRUMENT_EVENT_LOOP
   mozilla::ShutdownEventTracing();

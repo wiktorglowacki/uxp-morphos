@@ -31,6 +31,7 @@ importScripts("resource://gre/modules/workers/require.js");
  * loss of information.
  */
 const EXCEPTION_NAMES = {
+  Error: "Error",
   EvalError: "EvalError",
   InternalError: "InternalError",
   RangeError: "RangeError",
@@ -153,7 +154,7 @@ AbstractWorker.prototype = {
       } else {
         this.postMessage({ok: result, id:id, durationMs: durationMs});
       }
-    } else if (exn.constructor.name in EXCEPTION_NAMES) {
+    } else if (typeof exn.toMsg !== "function" && exn.constructor.name in EXCEPTION_NAMES) {
       // Rather than letting the DOM mechanism [de]serialize built-in
       // JS errors, which loses lots of information (in particular,
       // the constructor name, the moduleName and the moduleStack),
@@ -164,7 +165,7 @@ AbstractWorker.prototype = {
         message: exn.message,
         fileName: exn.moduleName || exn.fileName,
         lineNumber: exn.lineNumber,
-        stack: exn.moduleStack
+        stack: exn.moduleStack || exn.stack
       };
       this.postMessage({fail: error, id: id, durationMs: durationMs});
     } else if (exn == StopIteration) {

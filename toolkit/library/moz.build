@@ -12,7 +12,17 @@ def Libxul_defines():
 
 @template
 def Libxul(name):
-    if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('cocoa', 'uikit'):
+    if CONFIG['OS_TARGET'] == 'MorphOS':
+        # Everything-static: the engine's objects are linked straight into
+        # the program through libxul_s.a's descriptor.  A shared/ET_REL
+        # "blob" would resolve every intra-blob reference itself (the
+        # MorphOS linker rejects undefined symbols in a -shared link), which
+        # gives the engine private copies of the crt0 runtime -- SysBase,
+        # DOSBase and friends -- that no startup code initialises.  Linking
+        # the objects into the program keeps a single, crt0-initialised copy
+        # of every runtime symbol.
+        Library(name)
+    elif CONFIG['MOZ_WIDGET_TOOLKIT'] in ('cocoa', 'uikit'):
         # This is going to be a framework named "XUL", not an ordinary library named
         # "libxul.dylib"
         GeckoFramework(name, linkage=None)
@@ -111,6 +121,19 @@ USE_LIBS += [
     'zlib',
 ]
 
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # Everything-static model: libxul's blob has no dynamic resolution, so
+    # the libraries that MOZ_GLUE_IN_PROGRAM normally leaves to the program
+    # (mfbt, mozglue and its misc/ objects, fallible) must be in the blob.
+    # The program still links them (the same objects are simply not pulled
+    # a second time).
+    USE_LIBS += [
+        'fallible',
+        'mfbt',
+        'morphoscompat',
+        'mozglue',
+    ]
+
 if CONFIG['USE_ICU']:
     USE_LIBS += [
         'icu',
@@ -194,7 +217,7 @@ if CONFIG['MOZ_SYSTEM_JPEG']:
 
 if CONFIG['MOZ_SYSTEM_HUNSPELL']:
     OS_LIBS += CONFIG['MOZ_HUNSPELL_LIBS']
-elif CONFIG['OS_TARGET'] != 'SunOS':
+elif CONFIG['OS_TARGET'] not in ('SunOS', 'MorphOS'):
     USE_LIBS += [ 'hunspell' ]
 
 if not CONFIG['MOZ_TREE_PIXMAN']:
@@ -294,7 +317,7 @@ if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'windows':
         'oleaut32',
     ]
 
-if CONFIG['COMPILE_ENVIRONMENT']:
+if CONFIG['COMPILE_ENVIRONMENT'] and CONFIG['OS_TARGET'] != 'MorphOS':
     if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('cocoa', 'uikit'):
         full_libname = SHARED_LIBRARY_NAME
     else:

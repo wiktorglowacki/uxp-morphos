@@ -18,6 +18,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
+#if defined(XP_MORPHOS)
+#include <dos/dos.h>
+#include <proto/dos.h>
+extern "C" int MorphOSPathIsSafe(const char* aPath, const char* aWhat);
+#endif
+
 #ifdef XP_UNIX
 #include <unistd.h>
 #include <fcntl.h>
@@ -518,6 +524,41 @@ nsresult nsProfileLock::Lock(nsIFile* aProfileDir,
         }
         rv = NS_OK; // Don't propagate error from OpenNSPRFileDesc.
     }
+#elif defined(XP_MORPHOS)
+    // MorphOS: libnix fcntl() has no F_GETLK/F_SETLK, and the RAM: handler has
+    // neither symlinks nor record-lock packets, so the Unix record and symlink
+    // strategies cannot lock anything here.  dos.library hands the exclusive
+    // lock of a file to one process only, and only Open() with MODE_NEWFILE
+    // takes it: keeping that handle open is the whole lock.  libnix's
+    // open(O_TRUNC) is not that open -- measured on 3.21 it succeeds while
+    // another process holds MODE_NEWFILE on the same file, and its failure
+    // leaves errno at 0 with IoErr() carrying the reason.
+    {
+      nsAutoCString lockPath;
+      rv = lockFile->GetNativePath(lockPath);
+      if (NS_FAILED(rv)) {
+        return rv;
+      }
+      lockFile->GetLastModifiedTime(&mReplacedLockTime);
+      // A direct DOS call: ask the path guard as the libnix calls do.
+      // When it refuses, Open() is not called and IoErr() is whatever an
+      // earlier call left: a stale ERROR_OBJECT_IN_USE must not be read as
+      // "profile in use".
+      bool pathOk = MorphOSPathIsSafe(lockPath.get(), "profile-lock");
+      BPTR handle = pathOk ? Open(lockPath.get(), MODE_NEWFILE) : 0;
+      if (handle) {
+        mLockFileDesc = (int)handle;
+        rv = NS_OK;
+      }
+      else if (pathOk && IoErr() == ERROR_OBJECT_IN_USE) {
+        return NS_ERROR_FILE_ACCESS_DENIED;
+      }
+      else {
+        // Any other failure (read-only or unusual profile media) must leave
+        // the browser able to start, as it did without a lock.
+        rv = NS_OK;
+      }
+    }
 #elif defined(XP_UNIX)
     // Get the old lockfile name
     nsCOMPtr<nsIFile> oldLockFile;
@@ -605,6 +646,13 @@ nsresult nsProfileLock::Unlock(bool aFatalSignal)
         {
             CloseHandle(mLockFileHandle);
             mLockFileHandle = INVALID_HANDLE_VALUE;
+        }
+#elif defined (XP_MORPHOS)
+        if (mLockFileDesc != -1)
+        {
+            Close((BPTR)mLockFileDesc);
+            mLockFileDesc = -1;
+            // Don't remove it
         }
 #elif defined (XP_UNIX)
         if (mPidLockFileName)

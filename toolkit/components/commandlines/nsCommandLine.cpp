@@ -28,6 +28,11 @@
 #include "plstr.h"
 #include "mozilla/Attributes.h"
 
+#ifdef XP_MORPHOS
+#include "nsIComponentRegistrar.h"
+#include "nsXPCOM.h"
+#endif
+
 #ifdef MOZ_WIDGET_COCOA
 #include <CoreFoundation/CoreFoundation.h>
 #include "nsILocalFileMac.h"
@@ -348,9 +353,6 @@ nsCommandLine::ResolveURI(const nsAString& aArgument, nsIURI* *aResult)
 {
   nsresult rv;
 
-  // First, we try to init the argument as an absolute file path. If this doesn't
-  // work, it is an absolute or relative URI.
-
   nsCOMPtr<nsIIOService> io = do_GetIOService();
   NS_ENSURE_TRUE(io, NS_ERROR_OUT_OF_MEMORY);
 
@@ -359,6 +361,27 @@ nsCommandLine::ResolveURI(const nsAString& aArgument, nsIURI* *aResult)
     io->NewFileURI(mWorkingDir, getter_AddRefs(workingDirURI));
   }
 
+#ifdef XP_MORPHOS
+  // Registered URI schemes must not be probed as DOS volume names.
+  nsAutoCString spec = NS_ConvertUTF16toUTF8(aArgument);
+  nsAutoCString scheme;
+  if (NS_SUCCEEDED(io->ExtractScheme(spec, scheme))) {
+    ToLowerCase(scheme);
+    nsCOMPtr<nsIComponentRegistrar> registrar;
+    rv = NS_GetComponentRegistrar(getter_AddRefs(registrar));
+    NS_ENSURE_SUCCESS(rv, rv);
+    nsAutoCString contractID(NS_NETWORK_PROTOCOL_CONTRACTID_PREFIX);
+    contractID.Append(scheme);
+    bool registered = false;
+    rv = registrar->IsContractIDRegistered(contractID.get(), &registered);
+    NS_ENSURE_SUCCESS(rv, rv);
+    if (registered) {
+      return io->NewURI(spec, nullptr, workingDirURI, aResult);
+    }
+  }
+#endif
+
+  // Try an absolute file path before an absolute or relative URI.
   nsCOMPtr<nsIFile> lf (do_CreateInstance(NS_LOCAL_FILE_CONTRACTID));
   rv = lf->InitWithPath(aArgument);
   if (NS_SUCCEEDED(rv)) {
@@ -523,8 +546,11 @@ nsCommandLine::EnumerateHandlers(EnumerateHandlersCallback aCallback, void *aClo
     if (NS_FAILED(rv))
       continue;
 
+    MorphOSTrace("cmdline-handler entry=[%s] contract=[%s]", entry.get(),
+                 contractID.get());
     nsCOMPtr<nsICommandLineHandler> clh(do_GetService(contractID.get()));
     if (!clh) {
+      MorphOSTrace("cmdline-handler create failed");
       LogConsoleMessage(u"Contract ID '%s' was registered as a command line handler for entry '%s', but could not be created.",
                         contractID.get(), entry.get());
       continue;
@@ -592,7 +618,10 @@ EnumValidate(nsICommandLineValidator* aValidator, nsICommandLine* aThis, void*)
 static nsresult
 EnumRun(nsICommandLineHandler* aHandler, nsICommandLine* aThis, void*)
 {
-  return aHandler->Handle(aThis);
+  MorphOSTrace("cmdline-handle enter");
+  nsresult rv = aHandler->Handle(aThis);
+  MorphOSTrace("cmdline-handle rv=%d", (int)rv);
+  return rv;
 }  
 
 NS_IMETHODIMP

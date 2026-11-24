@@ -1,0 +1,28 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+/* ===== filepicker.css =================================================
+  == Styles for the XUL file picker on non-GTK toolkits (MorphOS).
+  == The Linux sheet draws its tree icons and up/home/new-directory buttons
+  == from GTK stock icons, which do not exist here, so it is not reused;
+  == the XUL buttons carry plain labels instead.
+  ======================================================================= */
+
+@import url("chrome://global/skin/");
+
+@namespace url("http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul");
+
+/* ::::: column widths ::::: */
+
+#FilenameColumn {
+  width: 220px;
+}
+
+#FileSizeColumn {
+  width: 80px;
+}
+
+#LastModifiedColumn {
+  width: 120px;
+}

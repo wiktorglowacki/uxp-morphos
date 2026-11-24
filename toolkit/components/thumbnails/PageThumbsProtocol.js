@@ -122,7 +122,13 @@ Protocol.prototype = {
   resolveURI(resURI) {
     let {url} = parseURI(resURI);
     let path = PageThumbsStorage.getFilePathForURL(url);
-    return OS.Path.toFileURI(path);
+    // OS.Path.toFileURI assumes a POSIX root: it prefixes "file://" and leaves
+    // the path alone. MorphOS profile paths are volume-relative ("PROGDIR:..."),
+    // which that turns into the unusable file://PROGDIR:... (the colon ends the
+    // host name), so every moz-page-thumb load failed with FILE_NOT_FOUND and
+    // the new tab page showed empty tiles. Let nsIFile, which knows the native
+    // path grammar, produce the URI.
+    return Services.io.newFileURI(new FileUtils.File(path)).spec;
   },
 
   // xpcom machinery

@@ -6,4 +6,9 @@
 if 'gtk' in CONFIG['MOZ_WIDGET_TOOLKIT']:
   DEFINES['MOZ_GTK'] = True
 
+# toolkit/components/filepicker is built for GTK and MorphOS; its locale DTD
+# has to be packaged wherever the dialog exists.
+if 'gtk' in CONFIG['MOZ_WIDGET_TOOLKIT'] or CONFIG['MOZ_WIDGET_TOOLKIT'] == 'morphos':
+  DEFINES['MOZ_FILEPICKER'] = True
+
 JAR_MANIFESTS += ['jar.mn']

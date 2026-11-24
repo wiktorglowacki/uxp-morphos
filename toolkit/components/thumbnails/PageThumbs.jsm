@@ -146,6 +146,17 @@ this.PageThumbs = {
     }
   },
 
+  /**
+   * Initializes the service on first use. init() connects to Places, which is
+   * expensive, and a browser that never shows a thumbnail should not pay for it
+   * during startup; the entry points that need the store call this instead.
+   */
+  _ensureInitialized: function PageThumbs_ensureInitialized() {
+    if (!this._initialized) {
+      this.init();
+    }
+  },
+
   uninit: function PageThumbs_uninit() {
     if (this._initialized) {
       this._initialized = false;
@@ -158,6 +169,7 @@ this.PageThumbs = {
    * @return The thumbnail image's url.
    */
   getThumbnailURL: function PageThumbs_getThumbnailURL(aUrl) {
+    this._ensureInitialized();
     return this.scheme + "://" + this.staticHost +
            "/?url=" + encodeURIComponent(aUrl) +
            "&revision=" + PageThumbsStorage.getRevision(aUrl);
@@ -172,6 +184,7 @@ this.PageThumbs = {
     * @return The path of the thumbnail file.
     */
    getThumbnailPath: function PageThumbs_getThumbnailPath(aUrl) {
+     this._ensureInitialized();
      return PageThumbsStorage.getFilePathForURL(aUrl);
    },
 
@@ -187,6 +200,8 @@ this.PageThumbs = {
     if (!this._prefEnabled()) {
       return null;
     }
+
+    this._ensureInitialized();
 
     let deferred = Promise.defer();
 
@@ -215,6 +230,9 @@ this.PageThumbs = {
    *   fullScale - request that a non-downscaled image be returned.
    */
   captureToCanvas: function (aBrowser, aCanvas, aCallback, aArgs) {
+    // Painting into a canvas neither reads nor writes the thumbnail store, so
+    // this deliberately does not initialize the service; the callers that then
+    // store the result go through captureAndStore.
     let args = {
       fullScale: aArgs ? aArgs.fullScale : false
     };
@@ -366,6 +384,8 @@ this.PageThumbs = {
       return;
     }
 
+    this._ensureInitialized();
+
     let url = aBrowser.currentURI.spec;
     let originalURL;
     let channelError = false;
@@ -445,6 +465,8 @@ this.PageThumbs = {
    * @return {Promise}
    */
   _store: function PageThumbs__store(aOriginalURL, aFinalURL, aData, aNoOverwrite) {
+    this._ensureInitialized();
+
     return Task.spawn(function* () {
       yield PageThumbsStorage.writeData(aFinalURL, aData, aNoOverwrite);
 

@@ -1,0 +1,102 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="MorphOS Places GUID regression" width="900" height="400"
+        onload="runTests()">
+  <description id="result" value="Checking actual Places GUID callers..."/>
+  <script type="application/javascript"><![CDATA[
+function runTests() {
+  Components.utils.import("resource://gre/modules/Services.jsm");
+  Components.utils.import("resource://gre/modules/PlacesUtils.jsm");
+  var Cc = Components.classes, Ci = Components.interfaces;
+  var file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+  file.initWithPath("XFER:places-guid-probe.txt");
+  var output = Cc["@mozilla.org/network/file-output-stream;1"]
+                 .createInstance(Ci.nsIFileOutputStream);
+  output.init(file, 0x02 | 0x08 | 0x20, 0o600, 0); output.close();
+  var guids = new Set(), folders = [], failures = 0;
+  var historyURI = Services.io.newURI("https://places-guid.morphos.invalid/" + Date.now(), null, null);
+  var bookmarkURI = Services.io.newURI(historyURI.spec + "/bookmark", null, null);
+  function log(kind, detail) {
+    var line = "MORPHOS-PLACES-GUID " + kind + " " + JSON.stringify(detail) + "\n";
+    dump(line);
+    output.init(file, 0x02 | 0x08 | 0x10, 0o600, 0);
+    output.write(line, line.length); output.close();
+  }
+  function checkGuid(guid, caller) {
+    if (!/^[A-Za-z0-9_-]{12}$/.test(guid) || guids.has(guid)) {
+      throw new Error(caller + " returned an invalid or repeated GUID: " + guid);
+    }
+    guids.add(guid); log("PASS", {caller:caller, guid:guid});
+  }
+  function insertHistory() {
+    return new Promise(function(resolve, reject) {
+      var seen = false;
+      PlacesUtils.asyncHistory.updatePlaces({uri:historyURI, visits:[{
+        transitionType:Ci.nsINavHistoryService.TRANSITION_LINK,
+        visitDate:Date.now()*1000
+      }]}, {
+        handleError:function(result) { reject(new Error("History error " + result)); },
+        handleResult:function(place) {
+          try { checkGuid(place.guid, "background History::InsertPlace"); seen = true; }
+          catch (error) { reject(error); }
+        },
+        handleCompletion:function() {
+          if (seen) resolve(); else reject(new Error("No history result"));
+        }
+      });
+    });
+  }
+  // Exercise SQL/worker GUID creation before any explicit main-thread GUID call.
+  PlacesUtils.withConnectionWrapper("MorphOS first-worker GUID", function(db) {
+    return db.execute("WITH RECURSIVE samples(n) AS (SELECT 1 UNION ALL " +
+      "SELECT n+1 FROM samples WHERE n<32) SELECT GENERATE_GUID() AS guid FROM samples");
+  }).then(function(rows) {
+    if (rows.length !== 32) throw new Error("Missing SQL GUID rows");
+    rows.forEach(function(row) { checkGuid(row.getResultByName("guid"), "SQL generate_guid"); });
+    var folder = PlacesUtils.bookmarks.createFolder(
+      PlacesUtils.unfiledBookmarksFolderId, "MorphOS GUID probe",
+      PlacesUtils.bookmarks.DEFAULT_INDEX);
+    folders.push(folder);
+    return PlacesUtils.promiseItemGuid(folder);
+  }).then(function(guid) {
+    checkGuid(guid, "main-thread createFolder");
+    var bookmark = PlacesUtils.bookmarks.insertBookmark(folders[0], bookmarkURI,
+      PlacesUtils.bookmarks.DEFAULT_INDEX, "MorphOS native bookmark");
+    return Promise.all([PlacesUtils.promiseItemGuid(bookmark),
+      PlacesUtils.withConnectionWrapper("MorphOS native history GUID", function(db) {
+        return db.executeCached("SELECT guid FROM moz_places WHERE url = :url",
+          {url:bookmarkURI.spec});
+      })]);
+  }).then(function(values) {
+    checkGuid(values[0], "main-thread insertBookmark");
+    if (values[1].length !== 1) throw new Error("Missing native bookmark page");
+    checkGuid(values[1][0].getResultByName("guid"), "main-thread GetOrCreateIdForPage");
+    return insertHistory();
+  }).then(function() {
+    return PlacesUtils.bookmarks.insert({parentGuid:PlacesUtils.bookmarks.unfiledGuid,
+      type:PlacesUtils.bookmarks.TYPE_FOLDER, title:"MorphOS async GUID probe"});
+  }).then(function(bookmark) {
+    checkGuid(bookmark.guid, "async Bookmarks.insert");
+    return PlacesUtils.bookmarks.remove(bookmark.guid);
+  }).catch(function(error) {
+    ++failures; log("FAIL", {message:String(error), stack:error.stack || ""});
+  }).then(function() {
+    folders.forEach(function(id) {
+      try { PlacesUtils.bookmarks.removeItem(id); }
+      catch (error) { ++failures; log("cleanup-FAIL", {message:String(error)}); }
+    });
+    return PlacesUtils.history.remove([historyURI.spec, bookmarkURI.spec]);
+  }).catch(function(error) {
+    ++failures; log("cleanup-FAIL", {message:String(error)});
+  }).then(function() {
+    var verdict = "MORPHOS-PLACES-GUID:" + (failures ? "FAIL" : "PASS");
+    log(verdict, {failures:failures, uniqueGUIDs:guids.size});
+    document.title = verdict;
+    document.getElementById("result").setAttribute("value", verdict);
+    if (/[?&]quit=1(?:&|$)/.test(document.location.search)) {
+      window.setTimeout(function() { Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit); }, 1000);
+    }
+  });
+}
+  ]]></script>
+</window>

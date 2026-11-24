@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="MorphOS persistent profile regression" width="900" height="250"
+        onload="runPersistentProfileTest()">
+  <description id="result" value="Checking actual profile paths and persistent storage..."/>
+  <script type="application/javascript" src="persistent-profile.js"/>
+</window>

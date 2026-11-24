@@ -1426,8 +1426,8 @@ var Barriers = {
       shutdown: Scheduler.shutdown,
       worker: !!Scheduler._worker,
       pendingReset: !!Scheduler.resetTimer,
-      latestSent: Scheduler.Debugging.latestSent,
-      latestReceived: Scheduler.Debugging.latestReceived,
+      latestSent: Scheduler.Debugging.latestSent && Scheduler.Debugging.latestSent.slice(),
+      latestReceived: Scheduler.Debugging.latestReceived && Scheduler.Debugging.latestReceived.slice(),
       messagesSent: Scheduler.Debugging.messagesSent,
       messagesReceived: Scheduler.Debugging.messagesReceived,
       messagesQueued: Scheduler.Debugging.messagesQueued,
@@ -1436,7 +1436,7 @@ var Barriers = {
     // Convert dates to strings for better readability
     for (let key of ["latestSent", "latestReceived"]) {
       if (result[key] && typeof result[key][0] == "number") {
-        result[key][0] = Date(result[key][0]);
+        result[key][0] = new Date(result[key][0]).toString();
       }
     }
     return result;

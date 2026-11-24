@@ -36,6 +36,10 @@
 
 #include "nsXULAppAPI.h"
 
+#ifdef XP_MORPHOS
+#include "nsIRandomGenerator.h"
+#endif
+
 // Time between corrupt database backups.
 #define RECENT_BACKUP_TIME_MICROSEC (int64_t)86400 * PR_USEC_PER_SEC // 24H
 
@@ -433,6 +437,17 @@ Database::Init()
   nsCOMPtr<mozIStorageService> storage =
     do_GetService(MOZ_STORAGE_SERVICE_CONTRACTID);
   NS_ENSURE_STATE(storage);
+
+#ifdef XP_MORPHOS
+  // NSS must initialize on the main thread before database workers need GUIDs.
+  {
+    nsresult rv;
+    nsCOMPtr<nsIRandomGenerator> generator =
+      do_GetService("@mozilla.org/security/random-generator;1", &rv);
+    NS_ENSURE_SUCCESS(rv, rv);
+    NS_ENSURE_TRUE(generator, NS_ERROR_FAILURE);
+  }
+#endif
 
   // Init the database file and connect to it.
   bool databaseCreated = false;

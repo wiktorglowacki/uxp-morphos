@@ -124,8 +124,12 @@ document === this.ownerDocument
             this.mYearField.setAttribute("typeBuffer", "");
           }
 
-          if (!aFromInputElement && this.mInputElement.value) {
-            this.mInputElement.setUserInput("");
+          if (!aFromInputElement) {
+            if (this.mInputElement.value) {
+              this.mInputElement.setUserInput("");
+            } else if (this.mBadInputEnabled) {
+              this.mInputElement.updateValidityState();
+            }
           }
 
           this.updateResetButtonVisibility();
@@ -189,6 +193,32 @@ document === this.ownerDocument
       <method name="setInputValueFromFields">
         <body>
         <![CDATA[
+          if (this.mBadInputEnabled) {
+            if (this.isAnyFieldEmpty()) {
+              // Clear input element's value if any of the field has been
+              // cleared, otherwise update the validity state, since it may
+              // become "not" invalid if fields are not complete.
+              if (this.mInputElement.value) {
+                this.mInputElement.setUserInput("");
+              } else {
+                this.mInputElement.updateValidityState();
+              }
+              this.notifyPicker();
+              return;
+            }
+
+            // Set the value even when it is not a valid date and let the
+            // input element sanitize it; hasBadInput() reports the result.
+            let enteredDate = [this.mYearField.value, this.mMonthField.value,
+                               this.mDayField.value].join("-");
+            if (enteredDate != this.mInputElement.value) {
+              this.log("setInputValueFromFields: " + enteredDate);
+              this.notifyPicker();
+              this.mInputElement.setUserInput(enteredDate);
+            }
+            return;
+          }
+
           if (!this.isAnyValueAvailable(false) && this.mInputElement.value) {
             // Values in the input box was cleared, clear the input element's
             // value if not empty.
@@ -461,6 +491,16 @@ document === this.ownerDocument
         </body>
       </method>
 
+      <method name="isAnyFieldEmpty">
+        <body>
+        <![CDATA[
+          return this.isEmpty(this.mMonthField.value) ||
+                 this.isEmpty(this.mDayField.value) ||
+                 this.isEmpty(this.mYearField.value);
+        ]]>
+        </body>
+      </method>
+
     </implementation>
   </binding>
 
@@ -659,18 +699,24 @@ document === this.ownerDocument
       <method name="setInputValueFromFields">
         <body>
         <![CDATA[
-          if (!this.isAnyValueAvailable(false) && this.mInputElement.value) {
+          if (!this.mBadInputEnabled &&
+              !this.isAnyValueAvailable(false) && this.mInputElement.value) {
             // Values in the input box was cleared, clear the input element's
             // value if not empty.
             this.mInputElement.setUserInput("");
             return;
           }
 
-          if (this.isEmpty(this.mHourField.value) ||
-              this.isEmpty(this.mMinuteField.value) ||
-              (this.mDayPeriodField && this.isEmpty(this.mDayPeriodField.value)) ||
-              (this.mSecondField && this.isEmpty(this.mSecondField.value)) ||
-              (this.mMillisecField && this.isEmpty(this.mMillisecField.value))) {
+          if (this.isAnyFieldEmpty()) {
+            if (this.mBadInputEnabled) {
+              // Clear input element's value if any of the field has been
+              // cleared, otherwise update the validity state.
+              if (this.mInputElement.value) {
+                this.mInputElement.setUserInput("");
+              } else {
+                this.mInputElement.updateValidityState();
+              }
+            }
             // We still need to notify picker in case any of the field has
             // changed. If we can set input element value, then notifyPicker
             // will be called in setFieldsFromInputValue().
@@ -706,6 +752,11 @@ document === this.ownerDocument
           }
 
           this.log("setInputValueFromFields: " + time);
+          if (this.mBadInputEnabled) {
+            // The input element does not write a user-set value back to the
+            // box then, which is what notified the picker.
+            this.notifyPicker();
+          }
           this.mInputElement.setUserInput(time);
         ]]>
         </body>
@@ -777,8 +828,12 @@ document === this.ownerDocument
             this.mDayPeriodField.value = "";
           }
 
-          if (!aFromInputElement && this.mInputElement.value) {
-            this.mInputElement.setUserInput("");
+          if (!aFromInputElement) {
+            if (this.mInputElement.value) {
+              this.mInputElement.setUserInput("");
+            } else if (this.mBadInputEnabled) {
+              this.mInputElement.updateValidityState();
+            }
           }
 
           this.updateResetButtonVisibility();
@@ -993,6 +1048,18 @@ document === this.ownerDocument
         </body>
       </method>
 
+      <method name="isAnyFieldEmpty">
+        <body>
+        <![CDATA[
+          return this.isEmpty(this.mHourField.value) ||
+                 this.isEmpty(this.mMinuteField.value) ||
+                 (this.mDayPeriodField && this.isEmpty(this.mDayPeriodField.value)) ||
+                 (this.mSecondField && this.isEmpty(this.mSecondField.value)) ||
+                 (this.mMillisecField && this.isEmpty(this.mMillisecField.value));
+        ]]>
+        </body>
+      </method>
+
       <method name="getCurrentValue">
         <body>
         <![CDATA[
@@ -1061,6 +1128,12 @@ document === this.ownerDocument
     </content>
 
     <implementation implements="nsIDateTimeInputArea">
+      <!-- True with the pref dom.forms.datetime.bad-input: the input element
+           then has updateValidityState() (bug 1372369). -->
+      <field name="mBadInputEnabled">
+        "updateValidityState" in this.parentNode
+      </field>
+
       <constructor>
       <![CDATA[
         this.DEBUG = false;
@@ -1262,6 +1335,28 @@ document === this.ownerDocument
       <method name="isAnyValueAvailable">
         <body>
           throw Components.results.NS_ERROR_NOT_IMPLEMENTED;
+        </body>
+      </method>
+
+      <method name="isAnyFieldEmpty">
+        <body>
+          throw Components.results.NS_ERROR_NOT_IMPLEMENTED;
+        </body>
+      </method>
+
+      <!-- nsIDateTimeInputArea. Bug 1372369. -->
+      <method name="hasBadInput">
+        <body>
+        <![CDATA[
+          // Incomplete field does not imply bad input.
+          if (this.isAnyFieldEmpty()) {
+            return false;
+          }
+
+          // All fields are available but input element's value is empty
+          // implies it has been sanitized.
+          return !this.mInputElement.value;
+        ]]>
         </body>
       </method>
 

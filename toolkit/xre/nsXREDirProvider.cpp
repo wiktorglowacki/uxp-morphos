@@ -42,6 +42,8 @@
 #include "mozilla/Omnijar.h"
 #include "mozilla/Preferences.h"
 
+#include "GeckoProfiler.h"  // PROFILER_LABEL_FUNC (no-op when profiling is off)
+
 #include <stdlib.h>
 
 #ifdef XP_WIN
@@ -251,6 +253,11 @@ nsXREDirProvider::GetUserProfilesLocalDir(nsIFile** aResult,
 static nsresult
 GetSystemParentDirectory(nsIFile** aFile)
 {
+#ifdef XP_MORPHOS
+  // No /usr/lib/mozilla: on MorphOS that is a name relative to the current
+  // directory, probed on every start.
+  return NS_ERROR_FAILURE;
+#endif
   nsresult rv;
   nsCOMPtr<nsIFile> localDir;
 #if defined(XP_MACOSX)
@@ -439,7 +446,7 @@ nsXREDirProvider::GetFile(const char* aProperty, bool* aPersistent,
 #endif
 #if defined(XP_UNIX) && !defined(XP_MACOSX)
   else if (!strcmp(aProperty, XRE_SYS_SHARE_EXTENSION_PARENT_DIR)) {
-#ifdef ENABLE_SYSTEM_EXTENSION_DIRS
+#if defined(ENABLE_SYSTEM_EXTENSION_DIRS) && !defined(XP_MORPHOS)
 #if defined(__OpenBSD__) || defined(__FreeBSD__)
     static const char *const sysLExtDir = "/usr/local/share/mozilla/extensions";
 #else
@@ -1404,7 +1411,48 @@ nsXREDirProvider::GetUserDataDirectory(nsIFile** aFile, bool aLocal,
                                        const nsACString* aVendorName)
 {
   nsCOMPtr<nsIFile> localDir;
-  nsresult rv = GetUserDataDirectoryHome(getter_AddRefs(localDir), aLocal);
+  nsresult rv;
+#ifdef XP_MORPHOS
+  if (!aProfileName && !aAppName && !aVendorName) {
+    NS_ENSURE_TRUE(gAppData, NS_ERROR_FAILURE);
+    rv = NS_NewNativeLocalFile(NS_LITERAL_CSTRING("PROGDIR:Profiles"), true,
+                               getter_AddRefs(localDir));
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    nsCOMPtr<nsIFile> registry;
+    rv = localDir->Clone(getter_AddRefs(registry));
+    NS_ENSURE_SUCCESS(rv, rv);
+    rv = registry->AppendNative(NS_LITERAL_CSTRING("profiles.ini"));
+    NS_ENSURE_SUCCESS(rv, rv);
+    bool nativeRegistryExists;
+    rv = registry->Exists(&nativeRegistryExists);
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    bool useLegacyRegistry = false;
+    if (!nativeRegistryExists) {
+      // Keep existing registered profiles in place; a new native registry wins.
+      nsCOMPtr<nsIFile> legacyRegistry;
+      nsresult legacyRv = GetUserDataDirectoryHome(getter_AddRefs(legacyRegistry), false);
+      if (NS_SUCCEEDED(legacyRv))
+        legacyRv = AppendProfilePath(legacyRegistry, nullptr, nullptr, nullptr, false);
+      if (NS_SUCCEEDED(legacyRv))
+        legacyRv = legacyRegistry->AppendNative(NS_LITERAL_CSTRING("profiles.ini"));
+      if (NS_SUCCEEDED(legacyRv)) {
+        bool isFile = false;
+        legacyRv = legacyRegistry->IsFile(&isFile);
+        useLegacyRegistry = NS_SUCCEEDED(legacyRv) && isFile;
+      }
+    }
+    if (!useLegacyRegistry) {
+      // Profile-service lookup precedes explicit -profile/environment selection.
+      // Do not require a writable install for those launches. Default profile
+      // creation ensures this directory in GetUserProfilesRootDir instead.
+      localDir.forget(aFile);
+      return NS_OK;
+    }
+  }
+#endif
+  rv = GetUserDataDirectoryHome(getter_AddRefs(localDir), aLocal);
   NS_ENSURE_SUCCESS(rv, rv);
 
   rv = AppendProfilePath(localDir, aProfileName, aAppName, aVendorName, aLocal);

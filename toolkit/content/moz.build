@@ -3,14 +3,22 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+# ponytail: the shipped about:buildconfig names no build-machine path:
+# absolute tools become basenames; options whose value is an absolute path
+# (--with-external-source-dir, --cache-file, MAKE, -f*-prefix-map) are dropped.
+# CXXFLAGS/CPPFLAGS: Makefile.in.
+def nopaths(value):
+    return ' '.join([w.split('/')[-1] if w.startswith('/') else w
+                     for w in value.split() if '=/' not in w])
+
 for var in ('target',
             'MOZ_CONFIGURE_OPTIONS',
             'CC',
             'CC_VERSION',
             'CXX'):
-    DEFINES[var] = CONFIG[var]
+    DEFINES[var] = nopaths(CONFIG[var])
 
-DEFINES['CFLAGS'] = CONFIG['OS_CFLAGS']
+DEFINES['CFLAGS'] = nopaths(CONFIG['OS_CFLAGS'])
 DEFINES['TOPOBJDIR'] = TOPOBJDIR
 
 JAR_MANIFESTS += ['jar.mn']

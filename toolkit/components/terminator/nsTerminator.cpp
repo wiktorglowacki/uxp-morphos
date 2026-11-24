@@ -34,6 +34,9 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef XP_MORPHOS
+#include <pthread.h>
+#endif
 
 #include "mozilla/ArrayUtils.h"
 #include "mozilla/Attributes.h"
@@ -143,6 +146,11 @@ RunWatchdog(void* arg)
     Sleep(1000 /* ms */);
 #else
     usleep(1000000 /* usec */);
+#ifdef XP_MORPHOS
+    // libpthread cancels remaining system threads after main returns. Its
+    // C++ usleep does not provide the SDK's usual cancellation point.
+    pthread_testcancel();
+#endif
 #endif
 
     if (gHeartbeat++ < timeToLive) {

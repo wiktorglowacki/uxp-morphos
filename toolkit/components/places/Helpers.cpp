@@ -10,6 +10,13 @@
 #include "mozilla/Base64.h"
 #include "mozilla/Services.h"
 
+#ifdef XP_MORPHOS
+#include <stdlib.h>
+#include <string.h>
+#include "nsIRandomGenerator.h"
+#include "nsServiceManagerUtils.h"
+#endif
+
 // The length of guids that are used by history and bookmarks.
 #define GUID_LENGTH 12
 
@@ -218,8 +225,23 @@ nsresult
 GenerateRandomBytes(uint32_t aSize,
                     uint8_t* _buffer)
 {
+#if defined(XP_MORPHOS)
+  nsresult rv;
+  nsCOMPtr<nsIRandomGenerator> generator =
+    do_GetService("@mozilla.org/security/random-generator;1", &rv);
+  NS_ENSURE_SUCCESS(rv, rv);
+  NS_ENSURE_TRUE(generator, NS_ERROR_FAILURE);
+
+  uint8_t* bytes = nullptr;
+  rv = generator->GenerateRandomBytes(aSize, &bytes);
+  NS_ENSURE_SUCCESS(rv, rv);
+  NS_ENSURE_TRUE(bytes, NS_ERROR_FAILURE);
+  memcpy(_buffer, bytes, aSize);
+  free(bytes);
+  return NS_OK;
+
   // On Windows, we'll use its built-in cryptographic API.
-#if defined(XP_WIN)
+#elif defined(XP_WIN)
   HCRYPTPROV cryptoProvider;
   BOOL rc = CryptAcquireContext(&cryptoProvider, 0, 0, PROV_RSA_FULL,
                                 CRYPT_VERIFYCONTEXT | CRYPT_SILENT);

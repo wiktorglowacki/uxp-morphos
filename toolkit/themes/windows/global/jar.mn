@@ -26,6 +26,7 @@ toolkit.jar:
   skin/classic/global/console/console-error-dash.gif       (console/console-error-dash.gif)
   skin/classic/global/console/itemSelected.png             (console/itemSelected.png)
   skin/classic/global/findBar.css
+  skin/classic/global/filepicker.css
 * skin/classic/global/global.css
 * skin/classic/global/inContentUI.css
   skin/classic/global/listbox.css

@@ -88,6 +88,7 @@ const PREF_XPI_UNPACK                 = "extensions.alwaysUnpack";
 const PREF_INSTALL_REQUIREBUILTINCERTS = "extensions.install.requireBuiltInCerts";
 const PREF_INSTALL_REQUIRESECUREORIGIN = "extensions.install.requireSecureOrigin";
 const PREF_INSTALL_DISTRO_ADDONS      = "extensions.installDistroAddons";
+const PREF_DISTRO_ADDONS_BUILD_ID       = "extensions.distroAddons.lastBuildID";
 const PREF_BRANCH_INSTALLED_ADDON     = "extensions.installedDistroAddon.";
 const PREF_SHOWN_SELECTION_UI         = "extensions.shownSelectionUI";
 const PREF_INTERPOSITION_ENABLED      = "extensions.interposition.enabled";
@@ -2652,6 +2653,7 @@ this.XPIProvider = {
       return false;
 
     let changed = false;
+    this.distroAddonInstallFailed = false;
     let profileLocation = this.installLocationsByName[KEY_APP_PROFILE];
 
     let entries = distroDir.directoryEntries
@@ -2739,6 +2741,8 @@ this.XPIProvider = {
       }
       catch (e) {
         logger.error("Failed to install distribution add-on " + entry.path, e);
+        // Tried again on the next start (full or read-only volume).
+        this.distroAddonInstallFailed = true;
       }
     }
 
@@ -3455,14 +3459,29 @@ this.XPIProvider = {
       updateReasons.push("hasPendingChanges");
     }
 
-    // If the application has changed then check for new distribution add-ons
-    if (aAppChanged !== false &&
+    // If the application has changed then check for new distribution add-ons.
+    // The application version of this port is the same for every build, so a
+    // new build is a change too: without this a newer bundled add-on only ever
+    // reached new profiles.
+    let buildChanged = Services.appinfo.appBuildID !=
+                       Preferences.get(PREF_DISTRO_ADDONS_BUILD_ID, "");
+    this.distroAddonInstallFailed = false;
+    if ((aAppChanged !== false || buildChanged) &&
         Preferences.get(PREF_INSTALL_DISTRO_ADDONS, true))
     {
       updated = this.installDistributionAddons(manifests);
       if (updated) {
         updateReasons.push("installDistributionAddons");
       }
+    }
+    // Recorded only after the attempt, and not when an install failed (full
+    // or read-only volume): the next start then tries again instead of
+    // waiting for the next build.  That costs one scan of the distribution
+    // directory per start until the install succeeds; an invalid bundled file
+    // is not a failure and is not retried.
+    if (buildChanged && !this.distroAddonInstallFailed) {
+      Services.prefs.setCharPref(PREF_DISTRO_ADDONS_BUILD_ID,
+                                 Services.appinfo.appBuildID);
     }
 
     let installChanged = XPIStates.getInstallState();
@@ -6069,6 +6088,22 @@ function UpdateChecker(aAddon, aListener, aReason, aAppVersion, aPlatformVersion
   if (!aListener || !aReason)
     throw Cr.NS_ERROR_INVALID_ARG;
 
+  // extensions.<id>.update.enabled=false switches the update check of one
+  // add-on off (a bundled, locally patched add-on must not be replaced by its
+  // upstream release): no request, the listener is told there is no update.
+  if (!Services.prefs.getBoolPref("extensions." + aAddon.id + ".update.enabled",
+                                  true)) {
+    this.addon = aAddon;
+    this.listener = aListener;
+    Promise.resolve().then(() => {
+      this.callListener("onNoCompatibilityUpdateAvailable", createWrapper(aAddon));
+      this.callListener("onNoUpdateAvailable", createWrapper(aAddon));
+      this.callListener("onUpdateFinished", createWrapper(aAddon),
+                        AddonManager.UPDATE_STATUS_NO_ERROR);
+    });
+    return;
+  }
+
   Components.utils.import("resource://gre/modules/addons/AddonUpdateChecker.jsm");
 
   this.addon = aAddon;
@@ -6148,9 +6183,12 @@ UpdateChecker.prototype = {
       ignoreMaxVersion = true;
       ignoreStrictCompat = true;
     } else if (this.addon.type in COMPATIBLE_BY_DEFAULT_TYPES &&
+#ifndef XP_MORPHOS
+               // See AddonInternal.isCompatibleWith.
+               !this.addon.hasBinaryComponents &&
+#endif
                !AddonManager.strictCompatibility &&
-               !this.addon.strictCompatibility &&
-               !this.addon.hasBinaryComponents) {
+               !this.addon.strictCompatibility) {
       ignoreMaxVersion = true;
     }
 
@@ -6349,6 +6387,11 @@ AddonInternal.prototype = {
     if (!app)
       return false;
 
+#ifdef XP_MORPHOS
+    // True when the question is about the running application, not about
+    // some other version a caller asks for.
+    let forRunningApp = !aAppVersion;
+#endif
     if (!aAppVersion)
       aAppVersion = Services.appinfo.version;
     if (!aPlatformVersion)
@@ -6381,8 +6424,14 @@ AddonInternal.prototype = {
     // Only extensions and dictionaries can be compatible by default; themes
     // and language packs always use strict compatibility checking.
     if (this.type in COMPATIBLE_BY_DEFAULT_TYPES &&
-        !AddonManager.strictCompatibility && !this.strictCompatibility &&
-        !this.hasBinaryComponents) {
+#ifndef XP_MORPHOS
+        // Not on MorphOS: no binary component can load there (packed add-ons
+        // are refused, a foreign ABI line is skipped, and dlopen fails for
+        // the rest), so the add-on runs on its script parts, as it did
+        // before, and has nothing that depends on the exact version.
+        !this.hasBinaryComponents &&
+#endif
+        !AddonManager.strictCompatibility && !this.strictCompatibility) {
 
       // The repository can specify compatibility overrides.
       // Note: For now, only blacklisting is supported by overrides.
@@ -6412,6 +6461,17 @@ AddonInternal.prototype = {
 
       return Services.vc.compare(version, app.minVersion) >= 0;
     }
+
+#ifdef XP_MORPHOS
+    // BlueFox went from application version 52.9.0 to 56.0 without changing
+    // what add-ons see.  Themes, language packs and strictCompatibility
+    // add-ons written for Basilisk declare 52.* as their maximum; keep
+    // what was compatible with 52.9.0 for this application's ID compatible.
+    if (forRunningApp && app.id == Services.appinfo.ID &&
+        Services.vc.compare("52.9.0", app.minVersion) >= 0 &&
+        Services.vc.compare("52.9.0", app.maxVersion) <= 0)
+      return true;
+#endif
 
     return (Services.vc.compare(version, app.minVersion) >= 0) &&
            (Services.vc.compare(version, app.maxVersion) <= 0)

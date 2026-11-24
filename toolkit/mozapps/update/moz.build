@@ -7,8 +7,15 @@ XPIDL_MODULE = 'update'
 
 DIRS += [
     'common',
-    'updater',
 ]
+
+# The updater is an in-place update helper (mar/bsdiff with fts(3) and
+# process launching); MorphOS has no in-place update story yet, so the
+# program is not built.
+if CONFIG['OS_TARGET'] != 'MorphOS':
+    DIRS += [
+        'updater',
+    ]
 
 XPIDL_SOURCES += ['nsIUpdateService.idl']
 

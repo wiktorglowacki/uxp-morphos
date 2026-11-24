@@ -283,7 +283,10 @@ nsFilePicker.prototype = {
       return o.retvals.buttonStatus;
     } catch (ex) { dump("unable to open file picker\n" + ex + "\n"); }
 
-    return null;
+    // Callers compare the result with returnOK/returnCancel; returning null
+    // makes a failed dialog look successful and they then dereference a
+    // missing |file|.  Report the cancel that actually happened.
+    return Components.interfaces.nsIFilePicker.returnCancel;
   }
 }
 

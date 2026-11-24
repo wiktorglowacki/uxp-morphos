@@ -74,7 +74,10 @@ if CONFIG['MOZ_FEEDS']:
 
 DIRS += ['autocomplete', 'satchel']
 
-if 'gtk' in CONFIG['MOZ_WIDGET_TOOLKIT']:
+if 'gtk' in CONFIG['MOZ_WIDGET_TOOLKIT'] or CONFIG['MOZ_WIDGET_TOOLKIT'] == 'morphos':
+    # The XUL picker in toolkit/components/filepicker has no GTK dependency;
+    # MorphOS needs the @mozilla.org/filepicker;1 contract for downloads,
+    # "Save link as" and the add-on installer.
     DIRS += ['filepicker']
 
 if CONFIG['MOZ_TOOLKIT_SEARCH'] and not CONFIG['MC_BASILISK'] \

@@ -55,6 +55,11 @@ Queue.prototype = {
  * worker.
  */
 const EXCEPTION_CONSTRUCTORS = {
+  Error: function(error) {
+    let result = new Error(error.message, error.fileName, error.lineNumber);
+    result.stack = error.stack;
+    return result;
+  },
   EvalError: function(error) {
     let result = new EvalError(error.message, error.fileName, error.lineNumber);
     result.stack = error.stack;

@@ -1,0 +1,98 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="MorphOS shutdown regression" width="900" height="400" onload="run()">
+  <description id="result" value="Checking OS.File and normal browser exit..."/>
+  <script type="application/javascript"><![CDATA[
+function run() {
+  var Cc = Components.classes, Ci = Components.interfaces, Cu = Components.utils;
+  var Services = Cu.import("resource://gre/modules/Services.jsm", {}).Services;
+  var OS = Cu.import("resource://gre/modules/osfile.jsm", {}).OS;
+  var Task = Cu.import("resource://gre/modules/Task.jsm", {}).Task;
+  var BasePromiseWorker = Cu.import("resource://gre/modules/PromiseWorker.jsm", {}).BasePromiseWorker;
+  var directory = Services.dirsvc.get("ProfD", Ci.nsIFile);
+  var mode = Services.prefs.getIntPref("shutdown.review.mode");
+  var runNumber = Services.prefs.getIntPref("shutdown.review.run");
+  var lines = [], phase = "initialization";
+  var worker = new BasePromiseWorker("chrome://shutdownreview/content/error-worker.js");
+  function check(condition, message) { if (!condition) throw new Error(message); }
+  function path(leaf) { var f = directory.clone(); f.append(leaf); return f.path; }
+  function report(text) {
+    var line = "SHUTDOWN-REVIEW tier=" + mode + " run=" + runNumber + " " + text;
+    lines.push(line); dump(line + "\n");
+    var file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    file.initWithPath("XFER:shutdown-review-tier" + mode + "-run" + runNumber + ".txt");
+    var out = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+    out.init(file, 0x02 | 0x08 | 0x20, 0o600, 0);
+    var data = lines.join("\n") + "\n"; out.write(data, data.length); out.close();
+  }
+  var exercise = Task.async(function*(name) {
+    phase = name + " Error reply";
+    var rejected = false;
+    try { yield worker.post("fail", [name]); } catch (error) {
+      check(Object.prototype.toString.call(error) == "[object Error]" &&
+            error.name == "Error" && error.message == "shutdown sentinel " + name,
+            "Plain Error type/message lost");
+      check(error.fileName.indexOf("error-worker.js") >= 0 && error.lineNumber > 0,
+            "Plain Error location lost");
+      check(error.stack && error.stack.indexOf("error-worker.js") >= 0, "Plain Error stack lost");
+      rejected = true;
+    }
+    check(rejected, "Worker Error did not reject");
+    check((yield worker.post("echo", [name])) == name, "Worker queue did not recover");
+    report("PASS " + name + " plain Error rejection and next request");
+
+    phase = name + " OS.File error";
+    rejected = false;
+    try { yield OS.File.open(path("missing-" + name)); } catch (error) {
+      check(error instanceof OS.File.Error && error.becauseNoSuchFile,
+            "OS.File error type or errno lost");
+      check(error.operation == "open" && error.path == path("missing-" + name),
+            "OS.File error operation/path lost");
+      rejected = true;
+    }
+    check(rejected, "Missing file unexpectedly opened");
+    report("PASS " + name + " typed OS.File error");
+
+    phase = name + " compressed atomic writes";
+    var file = path("review-" + name + ".jsonlz4");
+    for (var iteration = 0; iteration < 2; iteration++) {
+      var text = JSON.stringify({phase: name, iteration: iteration, data: "MorphOS \u03c0 ".repeat(2048)});
+      var written = yield OS.File.writeAtomic(file, text, {compression: "lz4", tmpPath: file + ".tmp"});
+      check(written > 12, "No compressed payload written");
+      check((yield OS.File.read(file, {compression: "lz4", encoding: "utf-8"})) == text,
+            "Compressed atomic round trip mismatch");
+    }
+    report("PASS " + name + " compressed atomic create/replace/read");
+  });
+  OS.File.profileBeforeChange.addBlocker("MorphOS shutdown regression", Task.async(function*() {
+    try {
+      yield exercise("shutdown");
+      phase = "complete";
+      report("PASS profile-before-change drained");
+    } catch (error) {
+      report("FAIL " + phase + " " + error + " " + error.stack);
+      throw error;
+    }
+  }), function() { return {phase: phase}; });
+  Task.spawn(function*() {
+    if (Services.prefs.getBoolPref("shutdown.review.reopen")) {
+      phase = "reopen previous clean profile";
+      var CrashMonitor = Cu.import("resource://gre/modules/CrashMonitor.jsm", {}).CrashMonitor;
+      var previous = yield CrashMonitor.previousCheckpoints;
+      check(previous && previous["profile-before-change"] && previous["quit-application"],
+            "Previous clean shutdown checkpoints missing");
+      var saved = JSON.parse(yield OS.File.read(path("review-shutdown.jsonlz4"),
+                                              {compression: "lz4", encoding: "utf-8"}));
+      check(saved.phase == "shutdown" && saved.iteration == 1, "Previous shutdown write missing");
+      report("PASS previous exit checkpoint and compressed data persisted");
+    }
+    yield exercise("before");
+    report("REQUEST normal eAttemptQuit");
+    Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit);
+  }).catch(function(error) {
+    report("FAIL " + phase + " " + error + " " + error.stack);
+    document.title = "SHUTDOWN-REVIEW:FAIL";
+  });
+}
+  ]]></script>
+</window>

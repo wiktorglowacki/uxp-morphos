@@ -347,7 +347,41 @@ function openModalWindow(domWin, uri, args) {
         let winUtils = domWin.QueryInterface(Ci.nsIInterfaceRequestor)
                              .getInterface(Ci.nsIDOMWindowUtils);
 
-        if (winUtils && !winUtils.isParentWindowMainWidgetVisible) {
+        let parentVisible = true;
+        try {
+            parentVisible = !winUtils || winUtils.isParentWindowMainWidgetVisible;
+        } catch (e) {
+            // The getter fails when the window has no main widget at all, as
+            // in a windowless browser (an add-on background page, e.g. uBlock
+            // Origin). That is not a hidden window, and such a window cannot
+            // parent a dialog either, so a slow-script prompt for it never
+            // opened and the script was killed. Show the prompt on the active
+            // window instead, with the requesting window held modal.
+            // Only for that one failure, and only for a privileged window:
+            // uBlock's background page is chrome://ublock0/content/
+            // background.html (system principal); a WebExtension page has an
+            // add-on principal. Web content that an add-on loads in a
+            // windowless browser (sdk page-worker) keeps getting the
+            // exception, as the hidden window does, so it cannot put alerts
+            // or auth prompts over the user's window.
+            let principal = domWin.document.nodePrincipal;
+            if (e.result != Cr.NS_ERROR_NOT_AVAILABLE ||
+                !(Services.scriptSecurityManager.isSystemPrincipal(principal) ||
+                  principal.addonId)) {
+                throw e;
+            }
+            // A window without a docshell is gone: keep failing for it.
+            domWin.QueryInterface(Ci.nsIInterfaceRequestor)
+                  .getInterface(Ci.nsIDocShell);
+            winUtils.enterModalState();
+            try {
+                openModalWindow(null, uri, args);
+            } finally {
+                winUtils.leaveModalState();
+            }
+            return;
+        }
+        if (!parentVisible) {
             throw Components.Exception("Cannot call openModalWindow on a hidden window",
                                        Cr.NS_ERROR_NOT_AVAILABLE);
         }
@@ -379,11 +413,10 @@ function openTabPrompt(domWin, tabPrompt, args) {
 
     let winUtils = domWin.QueryInterface(Ci.nsIInterfaceRequestor)
                          .getInterface(Ci.nsIDOMWindowUtils);
-    winUtils.enterModalState();
-
-    let frameMM = docShell.QueryInterface(Ci.nsIInterfaceRequestor)
-                          .getInterface(Ci.nsIContentFrameMessageManager);
-    frameMM.QueryInterface(Ci.nsIDOMEventTarget);
+    // Entered inside the try below, so that a throw before the prompt opens
+    // can never leave the page's events suppressed (see onPromptClose).
+    let modalEntered = false;
+    let frameMM = null;
 
     // We provide a callback so the prompt can close itself. We don't want to
     // wait for this event loop to return... Otherwise the presence of other
@@ -398,14 +431,17 @@ function openTabPrompt(domWin, tabPrompt, args) {
         if (newPrompt)
             tabPrompt.removePrompt(newPrompt);
 
-        frameMM.removeEventListener("pagehide", pagehide, true);
+        if (frameMM)
+            frameMM.removeEventListener("pagehide", pagehide, true);
 
-        winUtils.leaveModalState();
+        if (modalEntered) {
+            modalEntered = false;
+            winUtils.leaveModalState();
+        }
         if (allowFocusSwitch)
           PromptUtils.fireDialogEvent(domWin, "DOMModalDialogClosed");
     }
 
-    frameMM.addEventListener("pagehide", pagehide, true);
     function pagehide(e) {
         // Check whether the event relates to our window or its ancestors
         let window = domWin;
@@ -424,6 +460,14 @@ function openTabPrompt(domWin, tabPrompt, args) {
     }
 
     try {
+        winUtils.enterModalState();
+        modalEntered = true;
+
+        frameMM = docShell.QueryInterface(Ci.nsIInterfaceRequestor)
+                          .getInterface(Ci.nsIContentFrameMessageManager);
+        frameMM.QueryInterface(Ci.nsIDOMEventTarget);
+        frameMM.addEventListener("pagehide", pagehide, true);
+
         let topPrincipal = domWin.top.document.nodePrincipal;
         let promptPrincipal = domWin.document.nodePrincipal;
         args.showAlertOrigin = topPrincipal.equals(promptPrincipal);

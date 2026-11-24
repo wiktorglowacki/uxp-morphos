@@ -91,15 +91,11 @@ this.PropertyListUtils = Object.freeze({
     // We guarantee not to throw directly for any other exceptions, and always
     // call aCallback.
     Services.tm.mainThread.dispatch(function() {
-      let file = aFile;
-      try {
-        if (file instanceof Ci.nsILocalFile) {
-          if (!file.exists())
-            throw new Error("The file pointed by aFile does not exist");
-
-          file = File.createFromNsIFile(file);
-        }
-
+      let reportFailure = function(error) {
+        aCallback(null);
+        Cu.reportError(error);
+      };
+      let readDOMFile = function(file) {
         let fileReader = new FileReader();
         let onLoadEnd = function() {
           let root = null;
@@ -107,19 +103,22 @@ this.PropertyListUtils = Object.freeze({
             fileReader.removeEventListener("loadend", onLoadEnd, false);
             if (fileReader.readyState != fileReader.DONE)
               throw new Error("Could not read file contents: " + fileReader.error);
-
             root = this._readFromArrayBufferSync(fileReader.result);
-          }
-          finally {
+          } finally {
             aCallback(root);
           }
         }.bind(this);
         fileReader.addEventListener("loadend", onLoadEnd, false);
         fileReader.readAsArrayBuffer(file);
-      }
-      catch (ex) {
-        aCallback(null);
-        throw ex;
+      }.bind(this);
+      try {
+        if (aFile instanceof Ci.nsILocalFile) {
+          File.createFromNsIFile(aFile).then(readDOMFile).catch(reportFailure);
+        } else {
+          readDOMFile(aFile);
+        }
+      } catch (error) {
+        reportFailure(error);
       }
     }.bind(this), Ci.nsIThread.DISPATCH_NORMAL);
   },

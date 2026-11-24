@@ -569,7 +569,7 @@ function internalPersist(persistArgs)
     persist.savePrivacyAwareURI(persistArgs.sourceURI,
                                 persistArgs.sourceCacheKey,
                                 persistArgs.sourceReferrer,
-                                Components.interfaces.nsIHttpChannel.REFERRER_POLICY_NO_REFERRER_WHEN_DOWNGRADE,
+                                Components.interfaces.nsIHttpChannel.REFERRER_POLICY_UNSET,
                                 persistArgs.sourcePostData,
                                 null,
                                 targetFileURL,
@@ -685,8 +685,16 @@ function promiseTargetFile(aFpP, /* optional */ aSkipPrompt, /* optional */ aRel
       useDownloadDir = false;
 
     // Default to the user's default downloads directory configured
-    // through download prefs.
-    let dirPath = yield Downloads.getPreferredDownloadsDirectory();
+    // through download prefs.  If that cannot be resolved, fall back to the
+    // home directory: failing here would reject the task and lose the save
+    // without telling the user anything.
+    let dirPath;
+    try {
+      dirPath = yield Downloads.getPreferredDownloadsDirectory();
+    } catch (ex) {
+      Cu.reportError("Cannot determine the default download directory: " + ex);
+      dirPath = Services.dirsvc.get("Home", Components.interfaces.nsIFile).path;
+    }
     let dirExists = yield OS.File.exists(dirPath);
     let dir = new FileUtils.File(dirPath);
 
