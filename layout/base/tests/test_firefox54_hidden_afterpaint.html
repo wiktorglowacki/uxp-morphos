@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Visible paint delivery survives hidden document invalidation and teardown</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<script>
+SimpleTest.waitForExplicitFinish();
+function frame(hidden) {
+  return new Promise(function(resolve) {
+    const f = document.createElement("iframe");
+    f.style.cssText = hidden ? "display:none" : "width:80px;height:80px";
+    f.onload = function() { resolve(f); };
+    f.srcdoc = "<body style='margin:0;background:lime'>paint</body>";
+    document.body.appendChild(f);
+  });
+}
+function paint(f, color) {
+  return new Promise(function(resolve, reject) {
+    // Subdocuments can receive empty rectangles; observe their painted root.
+    const w = f.ownerDocument.defaultView;
+    const timeout = setTimeout(function() {
+      w.removeEventListener("MozAfterPaint", painted);
+      reject(new Error("visible document did not deliver MozAfterPaint"));
+    }, 5000);
+    function painted(event) {
+      if (!SpecialPowers.wrap(event).clientRects.length) {
+        return;
+      }
+      clearTimeout(timeout);
+      w.removeEventListener("MozAfterPaint", painted);
+      ok(true, "visible document delivered nonempty paint rectangles");
+      resolve();
+    }
+    w.addEventListener("MozAfterPaint", painted);
+    f.contentDocument.body.style.background = color;
+  });
+}
+addLoadEvent(function() {
+  SpecialPowers.pushPrefEnv({set:[["dom.send_after_paint_to_content", true]]}, function() {
+    Promise.all([frame(false), frame(true)]).then(function(frames) {
+      const visible = frames[0], hidden = frames[1];
+      return paint(visible, "blue").then(function() {
+        for (let i=0; i<64; ++i) {
+          hidden.contentDocument.body.style.background = i % 2 ? "red" : "lime";
+          hidden.contentDocument.body.textContent = "hidden " + i;
+          hidden.contentDocument.body.getBoundingClientRect();
+        }
+        hidden.remove();
+        return paint(visible, "lime");
+      }).then(function() {
+        visible.remove();
+        SimpleTest.finish();
+      });
+    }).catch(function(error) {
+      ok(false, String(error));
+      SimpleTest.finish();
+    });
+  });
+});
+</script>
+<body></body>

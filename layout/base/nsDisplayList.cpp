@@ -1993,20 +1993,38 @@ already_AddRefed<LayerManager> nsDisplayList::PaintRoot(nsDisplayListBuilder* aB
   aBuilder->SetIsCompositingCheap(temp);
   layerBuilder->DidEndTransaction();
 
+  if (!widgetTransaction && document && document->IsBeingUsedAsImage()) {
+    // An image nested in this SVG image notifies FRAME_UPDATE synchronously
+    // when it is drawn (VectorImage::CreateSurfaceAndShow), i.e. during the
+    // paint above, and nsSVGImageListener::Notify answers with
+    // InvalidateFrame(): the bits cleared before the paint are set again up to
+    // the root. Nothing clears them afterwards, an image document has no
+    // widget paint, and InvalidateFrameInternal stops walking at the first
+    // ancestor that has NS_FRAME_DESCENDANT_NEEDS_PAINT. Every later
+    // invalidation under that ancestor (an image further down that finishes
+    // loading) would then never reach the root's rendering observer, and the
+    // image would keep its first, incomplete rasterisation for good. What was
+    // set during the paint has just been painted.
+    frame->ClearInvalidationStateBits();
+  }
+
   if (document && widgetTransaction) {
     TriggerPendingAnimations(document, layerManager->GetAnimationReadyTime());
   }
 
   nsIntRegion invalid;
+  bool areaOverflowed = false;
   if (props) {
-    invalid = props->ComputeDifferences(root, computeInvalidFunc);
+    if (!props->ComputeDifferences(root, invalid, computeInvalidFunc)) {
+      areaOverflowed = true;
+    }
   } else if (widgetTransaction) {
     LayerProperties::ClearInvalidations(root);
   }
 
   bool shouldInvalidate = layerManager->NeedsWidgetInvalidation();
   if (view) {
-    if (props) {
+    if (props && !areaOverflowed) {
       if (!invalid.IsEmpty()) {
         nsIntRect bounds = invalid.GetBounds();
         nsRect rect(presContext->DevPixelsToAppUnits(bounds.x),
@@ -2156,7 +2174,7 @@ void nsDisplayList::HitTest(nsDisplayListBuilder* aBuilder, const nsRect& aRect,
       (itemType == nsDisplayItem::TYPE_TRANSFORM &&
        static_cast<nsDisplayTransform*>(item)->IsParticipating3DContext()) ||
       (itemType == nsDisplayItem::TYPE_PERSPECTIVE &&
-       item->Frame()->Extend3DContext());
+       static_cast<nsDisplayPerspective*>(item)->TransformFrame()->Extend3DContext());
     if (same3DContext &&
         (itemType != nsDisplayItem::TYPE_TRANSFORM ||
          !static_cast<nsDisplayTransform*>(item)->IsLeafOf3DContext())) {
@@ -3524,8 +3542,8 @@ nsDisplayImageContainer::ConfigureLayer(ImageLayer* aLayer,
                         : IntSize(imageWidth, imageHeight);
   
   const int32_t factor = mFrame->PresContext()->AppUnitsPerDevPixel();
-  const LayoutDeviceRect destRect =
-    LayoutDeviceRect::FromAppUnits(GetDestRect(), factor);
+  const LayoutDeviceRect destRect(
+    LayoutDeviceIntRect::FromAppUnitsToNearest(GetDestRect(), factor));
 
   const LayoutDevicePoint p = destRect.TopLeft();
   Matrix transform = Matrix::Translation(p.x, p.y);
@@ -3585,8 +3603,8 @@ nsDisplayImageContainer::CanOptimizeToImageLayer(LayerManager* aManager,
   }
   
   const int32_t factor = mFrame->PresContext()->AppUnitsPerDevPixel();
-  const LayoutDeviceRect destRect =
-    LayoutDeviceRect::FromAppUnits(GetDestRect(), factor);
+  const LayoutDeviceRect destRect(
+    LayoutDeviceIntRect::FromAppUnitsToNearest(GetDestRect(), factor));
 
   // Calculate the scaling factor for the frame.
   const gfxSize scale = gfxSize(destRect.width / imageWidth,
@@ -6970,7 +6988,18 @@ nsDisplaySVGEffects::HitTest(nsDisplayListBuilder* aBuilder, const nsRect& aRect
 gfxRect
 nsDisplaySVGEffects::BBoxInUserSpace() const
 {
-  return nsSVGUtils::GetBBox(mFrame);
+  // This is the invalidation key.  The mask and clip-path of a
+  // box-decoration-break:clone element are resolved against the box of the
+  // fragment this item paints (reported in the space of the union of all
+  // fragments, so it also follows the union's origin).  Filters always use
+  // the union, and their items are merged over the fragments.
+  uint32_t flags = nsSVGUtils::eBBoxIncludeFillGeometry;
+  if (GetType() == TYPE_MASK &&
+      mFrame->StyleBorder()->mBoxDecorationBreak ==
+        StyleBoxDecorationBreak::Clone) {
+    flags |= nsSVGUtils::eIncludeOnlyCurrentFrameForNonSVGElement;
+  }
+  return nsSVGUtils::GetBBox(mFrame, flags);
 }
 
 gfxPoint
@@ -7175,6 +7204,12 @@ bool nsDisplayMask::TryMerge(nsDisplayItem* aItem)
 {
   if (aItem->GetType() != TYPE_MASK)
     return false;
+
+  // Do not merge items for box-decoration-break:clone elements,
+  // since each box should have its own mask in that case.
+  if (mFrame->StyleBorder()->mBoxDecorationBreak == StyleBoxDecorationBreak::Clone) {
+    return false;
+  }
 
   // items for the same content element should be merged into a single
   // compositing group

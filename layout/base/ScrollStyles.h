@@ -52,7 +52,6 @@ struct ScrollStyles
 
   explicit ScrollStyles(const nsStyleDisplay* aDisplay);
   ScrollStyles(uint8_t aH, uint8_t aV, const nsStyleDisplay* aDisplay);
-  ScrollStyles() {}
   bool operator==(const ScrollStyles& aStyles) const {
     return aStyles.mHorizontal == mHorizontal && aStyles.mVertical == mVertical &&
            aStyles.mScrollBehavior == mScrollBehavior &&

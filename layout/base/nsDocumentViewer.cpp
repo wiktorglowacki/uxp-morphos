@@ -74,6 +74,8 @@
 #include "nsFocusManager.h"
 
 #include "nsIScrollableFrame.h"
+#include "nsIStatefulFrame.h"
+#include "nsPresState.h"
 #include "nsStyleSheetService.h"
 #include "nsRenderingContext.h"
 #include "nsILoadContext.h"
@@ -120,6 +122,7 @@
 #include <stdio.h>
 
 #include "mozilla/dom/Element.h"
+#include "mozilla/dom/ScriptLoader.h"
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -1106,7 +1109,14 @@ nsDocumentViewer::LoadComplete(nsresult aStatus)
     }
   }
 
+  if (mDocument && mDocument->ScriptLoader()) {
+    mDocument->ScriptLoader()->LoadEventFired();
+  }
+
   nsJSContext::LoadEnd();
+
+  nsJSContext::PokeGC(JS::gcreason::LOAD_END,
+                     mDocument ? mDocument->GetWrapperPreserveColor() : nullptr);
 
 #ifdef NS_PRINTING
   // Check to see if someone tried to print during the load
@@ -1126,6 +1136,13 @@ NS_IMETHODIMP
 nsDocumentViewer::GetLoadCompleted(bool *aOutLoadCompleted)
 {
   *aOutLoadCompleted = mLoaded;
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsDocumentViewer::GetIsStopped(bool* aOutIsStopped)
+{
+  *aOutIsStopped = mStopped;
   return NS_OK;
 }
 
@@ -1350,6 +1367,11 @@ nsDocumentViewer::PageHide(bool aIsUnload)
     return NS_ERROR_NULL_POINTER;
   }
 
+  if (aIsUnload) {
+    nsJSContext::PokeGC(JS::gcreason::PAGE_HIDE,
+                       mDocument->GetWrapperPreserveColor(), NS_GC_DELAY * 2);
+  }
+
   mDocument->OnPageHide(!aIsUnload, nullptr);
 
   // inform the window so that the focus state is reset.
@@ -1359,9 +1381,6 @@ nsDocumentViewer::PageHide(bool aIsUnload)
     window->PageHidden();
 
   if (aIsUnload) {
-    // Poke the GC. The window might be collectable garbage now.
-    nsJSContext::PokeGC(JS::gcreason::PAGE_HIDE, NS_GC_DELAY * 2);
-
     // if Destroy() was called during OnPageHide(), mDocument is nullptr.
     NS_ENSURE_STATE(mDocument);
 
@@ -2042,6 +2061,36 @@ nsDocumentViewer::Move(int32_t aX, int32_t aY)
   return NS_OK;
 }
 
+#if defined(XP_MORPHOS)
+/* Show() below may start layout before the document allows it.  That must not
+ * happen to a XUL document whose prototype walk has begun (it has a root
+ * element) but not finished: its content is inserted without notifications
+ * while its stylesheets are still loading, and XULDocument::DoneWalking will
+ * call PresShell::Initialize itself once they are in.  An early Initialize
+ * builds the frame tree from the UA sheets alone -- no chrome skin, no
+ * global.css, toolkit default XBL bindings where browser.css names others --
+ * and DoneWalking then initializes the shell a second time on top of it.  This
+ * is every start that loads the startup cache: the cached prototype is walked
+ * inside the chrome channel's OnStopRequest, and the document-start
+ * notification (TRANSFERRING|IS_DOCUMENT) that shows the window arrives only
+ * after that walk; a parsed prototype gets it before the document has a root.
+ * MOZ_MORPHOS_XUL_EARLY_LAYOUT=1 restores the old behaviour for A/B tests. */
+static bool
+MorphOSLeaveLayoutToXULWalk(nsIDocument* aDocument)
+{
+  static const bool sEarly = [] {
+    const char* env = getenv("MOZ_MORPHOS_XUL_EARLY_LAYOUT");
+    return env && *env == '1';
+  }();
+  bool leave = !sEarly && aDocument->IsXULDocument() &&
+               !aDocument->MayStartLayout() && aDocument->GetRootElement();
+  if (leave) {
+    MorphOSTrace("docviewer-show: XUL walk in progress, layout left to it");
+  }
+  return leave;
+}
+#endif
+
 NS_IMETHODIMP
 nsDocumentViewer::Show(void)
 {
@@ -2141,7 +2190,21 @@ nsDocumentViewer::Show(void)
     if (mPresContext) {
       Hide();
 
-      rv = InitPresentationStuff(mDocument->MayStartLayout());
+      bool mayStartLayout = mDocument->MayStartLayout();
+#if defined(XP_MORPHOS)
+      /* MorphOS shows the window as soon as the document starts loading (the
+       * chrome network load may never reach STOP here), and at that point the
+       * document has not allowed layout yet.  Without an initial reflow the
+       * shell would never build a frame tree -- the window would invalidate
+       * and paint with frame == null forever.  Allow layout now; the shell
+       * observes the document and builds frames as the parser adds content. */
+      if (!mayStartLayout && !MorphOSLeaveLayoutToXULWalk(mDocument)) {
+        mDocument->SetMayStartLayout(true);
+        mayStartLayout = true;
+        MorphOSTrace("docviewer-show: forced MayStartLayout");
+      }
+#endif
+      rv = InitPresentationStuff(mayStartLayout);
     }
 
     // If we get here the document load has already started and the
@@ -2153,6 +2216,28 @@ nsDocumentViewer::Show(void)
       shell->UnsuppressPainting();
     }
   }
+
+#if defined(XP_MORPHOS)
+  /* The window may be shown while the document is still loading, and the shell
+   * may already exist without ever having run its initial reflow (the viewer
+   * was initialised with MayStartLayout() false, or a sticky Hide() kept it).
+   * Without PresShell::Initialize there is no root frame, so every paint sees
+   * frame == nullptr and draws nothing.  Start layout here; the shell then
+   * builds the rest incrementally as content arrives. */
+  if (mPresShell && mPresContext && !mPresShell->DidInitialize() && mDocument &&
+      !MorphOSLeaveLayoutToXULWalk(mDocument)) {
+    mDocument->SetMayStartLayout(true);
+    nsRect visible = mPresContext->GetVisibleArea();
+    MorphOSTrace("docviewer-show: initializing layout %dx%d",
+                 (int)visible.width, (int)visible.height);
+    nsresult rv = mPresShell->Initialize(visible.width, visible.height);
+    MorphOSTrace("docviewer-show: Initialize rv=%d", (int)rv);
+    /* Initialize() sets mPaintingSuppressed; the UnsuppressPainting() above
+     * ran before the shell existed in this path, and waiting for the 250 ms
+     * initial-paint timer means no frame is drawn until it fires. */
+    mPresShell->UnsuppressPainting();
+  }
+#endif
 
   // Notify observers that a new page has been shown. This will get run
   // from the event loop after we actually draw the page.
@@ -2430,6 +2515,11 @@ nsDocumentViewer::CreateStyleSet(nsIDocument* aDocument)
 NS_IMETHODIMP
 nsDocumentViewer::ClearHistoryEntry()
 {
+  if (mDocument) {
+    nsJSContext::PokeGC(JS::gcreason::PAGE_HIDE,
+                       mDocument->GetWrapperPreserveColor(), NS_GC_DELAY * 2);
+  }
+
   mSHEntry = nullptr;
   return NS_OK;
 }
@@ -2443,6 +2533,10 @@ nsDocumentViewer::MakeWindow(const nsSize& aSize, nsView* aContainerView)
     return NS_OK;
 
   bool shouldAttach = ShouldAttachToTopLevel();
+  MorphOSTrace("docviewer-makewindow shouldAttach=%d parent=%p chrome=%d",
+               (int)shouldAttach, (void*)mParentWidget,
+               (int)(mContainer &&
+                     mContainer->ItemType() == nsIDocShellTreeItem::typeChrome));
 
   if (shouldAttach) {
     // If the old view is already attached to our parent, detach
@@ -2500,6 +2594,8 @@ nsDocumentViewer::MakeWindow(const nsSize& aSize, nsView* aContainerView)
   }
 
   // Setup hierarchical relationship in view manager
+  MorphOSTrace("docviewer-makewindow view=%p widget=%p", (void*)view,
+               (void*)view->GetWidget());
   mViewManager->SetRootView(view);
 
   mWindow = view->GetWidget();
@@ -2988,6 +3084,7 @@ nsDocumentViewer::SetTextZoom(float aTextZoom)
     return NS_OK;
   }
 
+  bool textZoomChange = (mTextZoom != aTextZoom);
   mTextZoom = aTextZoom;
 
   // Set the text zoom on all children of mContainer (even if our zoom didn't
@@ -3006,9 +3103,12 @@ nsDocumentViewer::SetTextZoom(float aTextZoom)
   // And do the external resources
   mDocument->EnumerateExternalResources(SetExtResourceTextZoom, &ZoomInfo);
 
-  nsContentUtils::DispatchChromeEvent(mDocument, static_cast<nsIDocument*>(mDocument),
-                                      NS_LITERAL_STRING("TextZoomChange"),
-                                      true, true);
+  // Dispatch TextZoomChange event only if text zoom value has changed.
+  if (textZoomChange) {
+    nsContentUtils::DispatchChromeEvent(mDocument, static_cast<nsIDocument*>(mDocument),
+                                        NS_LITERAL_STRING("TextZoomChange"),
+                                        true, true);
+  }
 
   return NS_OK;
 }
@@ -3450,6 +3550,13 @@ nsDocumentViewer::GetContentSizeInternal(int32_t* aWidth, int32_t* aHeight,
     prefWidth = aMaxWidth;
   }
 
+  nsAutoPtr<nsPresState> frameState;
+  nsIScrollableFrame *scrollFrame = presShell->GetRootScrollFrameAsScrollable();
+  nsIStatefulFrame *statefulFrame = do_QueryFrame(scrollFrame);
+  if (statefulFrame) {
+    statefulFrame->SaveState(getter_Transfers(frameState));
+  }
+
   nsresult rv = presShell->ResizeReflow(prefWidth, NS_UNCONSTRAINEDSIZE);
   NS_ENSURE_SUCCESS(rv, rv);
 
@@ -3465,6 +3572,12 @@ nsDocumentViewer::GetContentSizeInternal(int32_t* aWidth, int32_t* aHeight,
     NS_ENSURE_SUCCESS(rv, rv);
 
     shellArea = presContext->GetVisibleArea();
+
+    // the first reflow reset our scroll, now set it back
+    if (frameState && presShell->GetRootScrollFrameAsScrollable() == scrollFrame) {
+      statefulFrame->RestoreState(frameState);
+      scrollFrame->ScrollToRestoredPosition();
+    }
   }
 
   // Protect against bogus returns here
@@ -3854,11 +3967,15 @@ nsDocumentViewer::Print(nsIPrintSettings*       aPrintSettings,
   if (pDoc)
     return pDoc->Print();
 #endif
-  if (!mPrintEngine) {
+  // Our call to nsPrintEngine::Print() may cause mPrintEngine to be
+  // Release()'d in Destroy().  Therefore, we need to grab the instance with
+  // a local variable, so that it won't be deleted during its own method.
+  RefPtr<nsPrintEngine> printEngine = mPrintEngine;
+  if (!printEngine) {
     NS_ENSURE_STATE(mDeviceContext);
-    mPrintEngine = new nsPrintEngine();
+    printEngine = new nsPrintEngine();
 
-    rv = mPrintEngine->Initialize(this, mContainer, mDocument, 
+    rv = printEngine->Initialize(this, mContainer, mDocument, 
                                   float(mDeviceContext->AppUnitsPerCSSInch()) /
                                   float(mDeviceContext->AppUnitsPerDevPixel()) /
                                   mPageZoom,
@@ -3869,21 +3986,21 @@ nsDocumentViewer::Print(nsIPrintSettings*       aPrintSettings,
 #endif
                                   );
     if (NS_FAILED(rv)) {
-      mPrintEngine->Destroy();
-      mPrintEngine = nullptr;
+      printEngine->Destroy();
       return rv;
     }
+    mPrintEngine = printEngine;
   }
-  if (mPrintEngine->HasPrintCallbackCanvas()) {
+  if (printEngine->HasPrintCallbackCanvas()) {
     // Postpone the 'afterprint' event until after the mozPrintCallback
     // callbacks have been called:
     mAutoBeforeAndAfterPrint = autoBeforeAndAfterPrint;
   }
   dom::Element* root = mDocument->GetRootElement();
   if (root && root->HasAttr(kNameSpaceID_None, nsGkAtoms::mozdisallowselectionprint)) {
-    mPrintEngine->SetDisallowSelectionPrint(true);
+    printEngine->SetDisallowSelectionPrint(true);
   }
-  rv = mPrintEngine->Print(aPrintSettings, aWebProgressListener);
+  rv = printEngine->Print(aPrintSettings, aWebProgressListener);
   if (NS_FAILED(rv)) {
     OnDonePrinting();
   }
@@ -3942,27 +4059,32 @@ nsDocumentViewer::PrintPreview(nsIPrintSettings* aPrintSettings,
   // beforeprint event may have caused ContentViewer to be shutdown.
   NS_ENSURE_STATE(mContainer);
   NS_ENSURE_STATE(mDeviceContext);
-  if (!mPrintEngine) {
-    mPrintEngine = new nsPrintEngine();
 
-    rv = mPrintEngine->Initialize(this, mContainer, doc,
-                                  float(mDeviceContext->AppUnitsPerCSSInch()) /
-                                  float(mDeviceContext->AppUnitsPerDevPixel()) /
-                                  mPageZoom,
+  // Our call to nsPrintEngine::PrintPreview() may cause mPrintEngine to be
+  // Release()'d in Destroy().  Therefore, we need to grab the instance with
+  // a local variable, so that it won't be deleted during its own method.
+  RefPtr<nsPrintEngine> printEngine = mPrintEngine;
+  if (!printEngine) {
+    printEngine = new nsPrintEngine();
+
+    rv = printEngine->Initialize(this, mContainer, doc,
+                                 float(mDeviceContext->AppUnitsPerCSSInch()) /
+                                 float(mDeviceContext->AppUnitsPerDevPixel()) /
+                                 mPageZoom,
 #ifdef DEBUG
-                                  mDebugFile
+                                 mDebugFile
 #else
-                                  nullptr
+                                 nullptr
 #endif
-                                  );
+                                 );
     if (NS_FAILED(rv)) {
-      mPrintEngine->Destroy();
-      mPrintEngine = nullptr;
+      printEngine->Destroy();
       return rv;
     }
+    mPrintEngine = printEngine;
   }
   if (autoBeforeAndAfterPrint &&
-      mPrintEngine->HasPrintCallbackCanvas()) {
+      printEngine->HasPrintCallbackCanvas()) {
     // Postpone the 'afterprint' event until after the mozPrintCallback
     // callbacks have been called:
     mAutoBeforeAndAfterPrint = autoBeforeAndAfterPrint;
@@ -3970,9 +4092,10 @@ nsDocumentViewer::PrintPreview(nsIPrintSettings* aPrintSettings,
   dom::Element* root = doc->GetRootElement();
   if (root && root->HasAttr(kNameSpaceID_None, nsGkAtoms::mozdisallowselectionprint)) {
     PR_PL(("PrintPreview: found mozdisallowselectionprint"));
-    mPrintEngine->SetDisallowSelectionPrint(true);
+    printEngine->SetDisallowSelectionPrint(true);
   }
-  rv = mPrintEngine->PrintPreview(aPrintSettings, aChildDOMWin, aWebProgressListener);
+  rv = printEngine->PrintPreview(aPrintSettings, aChildDOMWin,
+                                 aWebProgressListener);
   mPrintPreviewZoomed = false;
   if (NS_FAILED(rv)) {
     OnDonePrinting();
@@ -4295,7 +4418,7 @@ nsDocumentViewer::ShouldAttachToTopLevel()
   if (nsIWidget::UsePuppetWidgets())
     return true;
 
-#if defined(XP_WIN) || defined(MOZ_WIDGET_GTK)
+#if defined(XP_WIN) || defined(MOZ_WIDGET_GTK) || defined(XP_MORPHOS)
   // On windows, in the parent process we also attach, but just to
   // chrome items
   nsWindowType winType = mParentWidget->WindowType();
@@ -4481,6 +4604,10 @@ void
 nsDocumentViewer::OnDonePrinting() 
 {
 #if defined(NS_PRINTING) && defined(NS_PRINT_PREVIEW)
+  // If Destroy() has been called during calling nsPrintEngine::Print() or
+  // nsPrintEngine::PrintPreview(), mPrintEngine is already nullptr here.
+  // So, the following clean up does nothing in such case.
+  // (Do we need some of this for that case?)
   if (mPrintEngine) {
     RefPtr<nsPrintEngine> pe = mPrintEngine;
     if (GetIsPrintPreview()) {

@@ -112,6 +112,7 @@ EXPORTS.mozilla += [
     'RestyleLogging.h',
     'RestyleManager.h',
     'RestyleManagerBase.h',
+    'ShapeUtils.h',
     'StaticPresData.h',
 ]
 
@@ -158,6 +159,7 @@ UNIFIED_SOURCES += [
     'RestyleManagerBase.cpp',
     'RestyleTracker.cpp',
     'ScrollStyles.cpp',
+    'ShapeUtils.cpp',
     'StackArena.cpp',
     'StaticPresData.cpp',
     'TouchManager.cpp',
