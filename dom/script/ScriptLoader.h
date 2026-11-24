@@ -25,6 +25,7 @@
 #include "mozilla/Vector.h"
 
 class nsIURI;
+class nsICacheInfoChannel;
 
 namespace JS {
   class SourceBufferHolder;
@@ -96,7 +97,7 @@ public:
                     nsIURI* aReferrer);
 
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS
-  NS_DECL_CYCLE_COLLECTION_CLASS(ScriptLoadRequest)
+  NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS(ScriptLoadRequest)
 
   bool IsModuleRequest() const
   {
@@ -136,6 +137,7 @@ public:
 
   enum class Progress {
     Loading,
+    LoadingSource,
     Compiling,
     FetchingImports,
     Ready
@@ -144,12 +146,20 @@ public:
     return mProgress == Progress::Ready;
   }
   bool IsLoading() const {
-    return mProgress == Progress::Loading;
+    return mProgress == Progress::Loading || mProgress == Progress::LoadingSource;
+  }
+  bool IsLoadingSource() const {
+    return mProgress == Progress::LoadingSource;
   }
   bool InCompilingStage() const {
     return mProgress == Progress::Compiling ||
            (IsReadyToRun() && mWasCompiledOMT);
   }
+
+  enum class DataType : uint8_t { Unknown, Source, Bytecode };
+  bool IsUnknownDataType() const { return mDataType == DataType::Unknown; }
+  bool IsSource() const { return mDataType == DataType::Source; }
+  bool IsBytecode() const { return mDataType == DataType::Bytecode; }
 
   enum class ScriptMode : uint8_t {
     eBlocking,
@@ -227,6 +237,7 @@ public:
   void SetScript(JSScript* aScript);
 
   void MaybeCancelOffThreadScript();
+  void DropBytecodeCacheReferences();
 
   using super::getNext;
   using super::isInList;
@@ -234,6 +245,7 @@ public:
   const ScriptKind mKind; // Whether this is a classic script or a module script.
   ScriptMode mScriptMode; // Whether this is a blocking, defer or async script.
   Progress mProgress;     // Are we still waiting for a load to complete?
+  DataType mDataType;
   bool mScriptFromHead;   // Synchronous head script block loading of other non js/css content.
   bool mIsInline;         // Is the script inline or loaded?
   bool mHasSourceMapURL;  // Does the HTTP header have a source map url?
@@ -247,6 +259,14 @@ public:
   nsString mSourceMapURL; // Holds source map url for loaded scripts
   char16_t* mScriptTextBuf; // Holds script text for non-inline scripts. Don't
   size_t mScriptTextLength; // use nsString so we can give ownership to jsapi.
+  mozilla::Vector<uint8_t> mScriptBytecode;
+  uint32_t mBytecodeOffset;
+  // True once mScriptBytecode holds a finished encoding; the source's encoder
+  // is destroyed by the first finish, so it must never be asked twice.
+  bool mBytecodeEncoded;
+  // Bounded retries while the cache entry is not yet writable.
+  uint8_t mBytecodeEncodeAttempts;
+  nsCOMPtr<nsICacheInfoChannel> mCacheInfo;
   const nsCOMPtr<nsIURI> mURI;
   nsCOMPtr<nsIPrincipal> mTriggeringPrincipal;
   nsCOMPtr<nsIPrincipal> mOriginPrincipal;
@@ -494,6 +514,10 @@ public:
                             mozilla::Vector<char16_t> &aString,
                             mozilla::dom::SRICheckDataVerifier* aSRIDataVerifier);
 
+  nsresult RestartLoad(ScriptLoadRequest* aRequest);
+  void LoadEventFired();
+  void Destroy() { GiveUpBytecodeEncoding(); }
+
   /**
    * Processes any pending requests that are ready for processing.
    */
@@ -693,6 +717,19 @@ private:
   void FireScriptEvaluated(nsresult aResult,
                            ScriptLoadRequest* aRequest);
   nsresult EvaluateScript(ScriptLoadRequest* aRequest);
+  nsresult DecodeRequestBytecode(ScriptLoadRequest* aRequest);
+  nsresult SaveSRIHash(ScriptLoadRequest* aRequest,
+                       SRICheckDataVerifier* aSRIDataVerifier) const;
+  static bool ShouldCacheBytecode(ScriptLoadRequest* aRequest);
+  void RegisterForBytecodeEncoding(ScriptLoadRequest* aRequest);
+  void MaybeTriggerBytecodeEncoding();
+  void ScheduleBytecodeEncoding(uint32_t aDelayMs);
+  void EncodeBytecode();
+  // Returns true when the request must be retried because its cache entry is
+  // not writable yet.
+  bool EncodeRequestBytecode(JSContext* aCx, ScriptLoadRequest* aRequest);
+  void GiveUpBytecodeEncoding();
+  bool HasPendingRequests();
 
   already_AddRefed<nsIScriptGlobalObject> GetScriptGlobalObject();
   nsresult FillCompileOptionsForRequest(const mozilla::dom::AutoJSAPI& jsapi,
@@ -754,6 +791,7 @@ private:
   ScriptLoadRequestList mXSLTRequests;
   ScriptLoadRequestList mDynamicImportRequests;
   RefPtr<ScriptLoadRequest> mParserBlockingRequest;
+  ScriptLoadRequestList mBytecodeEncodingQueue;
 
   // In mRequests, the additional information here is stored by the element.
   struct PreloadInfo {
@@ -788,6 +826,14 @@ private:
   bool mDeferEnabled;
   bool mDocumentParsingDone;
   bool mBlockingDOMContentLoaded;
+  bool mLoadEventFired;
+  bool mGiveUpEncoding;
+  // An encode runnable is already pending; new triggers keep the pending one
+  // instead of queueing more, so the queue has at most one owner at a time.
+  bool mEncodingScheduled;
+  // Bounded count of delayed re-checks while requests are still pending, so a
+  // stuck request cannot keep a timer alive for the document's lifetime.
+  uint8_t mEncodingRechecks;
 
   // Module map
   nsRefPtrHashtable<nsURIHashKey, mozilla::GenericPromise::Private> mFetchingModules;

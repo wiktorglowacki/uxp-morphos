@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Firefox54 OfflineResourceList indexed collection length</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script>
+// Firefox54 bug1333480 exposes the existing native indexed collection length.
+const descriptor = Object.getOwnPropertyDescriptor(OfflineResourceList.prototype, "length");
+ok(!!descriptor, "The indexed collection has a length property");
+is(typeof (descriptor && descriptor.get), "function", "Length uses a native getter");
+is(descriptor && descriptor.set, undefined, "Length is readonly");
+is(descriptor && descriptor.enumerable, true, "Length is enumerable");
+is(descriptor && descriptor.configurable, true, "Length is configurable");
+is(typeof applicationCache.length, "number", "Length is an unsigned integer value");
+is(applicationCache.length, 0, "A document without a manifest has no dynamic entries");
+let readonly = false;
+try {
+  (function() { "use strict"; applicationCache.length = 7; })();
+} catch (error) {
+  readonly = error instanceof TypeError;
+}
+ok(readonly, "The readonly collection length rejects assignment");
+</script>

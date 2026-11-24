@@ -512,6 +512,31 @@ function testRequestConsumedByFailedConstructor(){
   ok(!r1.bodyUsed, 'Initial request should not be consumed by failed Request constructor');
 }
 
+// Firefox 54 bug 1341678: a copied body may be replaced without violating
+// InternalRequest::SetBody's no-overwrite assertion in debug builds.
+function testCopiedBodyOverride() {
+  var cases = [
+    {body: "replacement", expected: "replacement"},
+    {body: "", expected: ""},
+    {body: new Uint8Array([65, 66]), expected: "AB"},
+    {body: null, expected: "copied"},
+    {body: undefined, expected: "copied"}
+  ];
+  return Promise.all(cases.map(function(test, index) {
+    var source = new Request("https://example.com/copied-body", {
+      method: "POST", body: "copied"
+    });
+    var request = test.body === undefined ? new Request(source) :
+      new Request(source, {body: test.body});
+    ok(!request.bodyUsed, "Copied or replacement body starts unused: " + index);
+    // This is the historical Firefox 54 consumption contract.
+    is(source.bodyUsed, true, "Constructor consumes the input body: " + index);
+    return request.text().then(function(text) {
+      is(text, test.expected, "Copied body replacement content: " + index);
+    });
+  }));
+}
+
 function runTest() {
   testDefaultCtor();
   testSimpleUrlParse();
@@ -530,6 +555,7 @@ function runTest() {
   return Promise.resolve()
     .then(testBodyCreation)
     .then(testBodyUsed)
+    .then(testCopiedBodyOverride)
     .then(testBodyExtraction)
     .then(testFormDataBodyCreation)
     .then(testFormDataBodyExtraction)

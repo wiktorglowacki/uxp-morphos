@@ -15,7 +15,9 @@
 #include "dirent.h"
 #include "poll.h"
 #include "sys/stat.h"
+#if !defined(XP_MORPHOS)
 #include "sys/statvfs.h"
+#endif
 #include "sys/wait.h"
 #ifdef XP_MACOSX
 #include <AvailabilityMacros.h>
@@ -624,8 +626,18 @@ static const dom::ConstantSpec gLibcProperties[] =
   // The size of |time_t|.
   { "OSFILE_SIZEOF_TIME_T", JS::Int32Value(sizeof (time_t)) },
 
+#if defined(XP_MORPHOS)
+  /* libnix has neither statvfs nor fsblkcnt_t, but osfile_unix_back.jsm reads
+   * these constants unconditionally while building its view types, so their
+   * absence made every OS.File import throw before the hidden window could be
+   * created.  Mirror the NetBSD-compatible layout the SDK ships in
+   * <nbcompat/statvfs.h>: fsblkcnt_t is uint64_t, and struct statvfs is
+   * 2232 bytes with f_bsize at 4 and f_bavail at 32. */
+  { "OSFILE_SIZEOF_FSBLKCNT_T", JS::Int32Value(8) },
+#else
   // The size of |fsblkcnt_t|.
   { "OSFILE_SIZEOF_FSBLKCNT_T", JS::Int32Value(sizeof (fsblkcnt_t)) },
+#endif
 
 #if (defined(MAC_OS_X_VERSION_10_5) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_5) || !defined(XP_MACOSX)
   { "OSFILE_SIZEOF_POSIX_SPAWN_FILE_ACTIONS_T", JS::Int32Value(sizeof (posix_spawn_file_actions_t)) },
@@ -664,7 +676,7 @@ static const dom::ConstantSpec gLibcProperties[] =
 
   // Under MacOS X and BSDs, |dirfd| is a macro rather than a
   // function, so we need a little help to get it to work
-#if defined(dirfd)
+#if defined(dirfd) && !defined(XP_MORPHOS)
   { "OSFILE_SIZEOF_DIR", JS::Int32Value(sizeof (DIR)) },
 
 #if !(defined(XP_MACOSX)) || (defined(MAC_OS_X_VERSION_10_5) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_5)
@@ -699,11 +711,18 @@ static const dom::ConstantSpec gLibcProperties[] =
 #endif // defined(_DARWIN_FEATURE_64_BIT_INODE)
 
   // Defining |statvfs|
-
+#if defined(XP_MORPHOS)
+  /* Same layout as the SDK's NetBSD-compatible struct statvfs (see above). */
+  { "OSFILE_SIZEOF_STATVFS", JS::Int32Value(2232) },
+  { "OSFILE_OFFSETOF_STATVFS_F_BSIZE", JS::Int32Value(4) },
+  { "OSFILE_OFFSETOF_STATVFS_F_BAVAIL", JS::Int32Value(32) },
+#else
+  // libnix has no statvfs (and the ixemul header must not be mixed in).
   { "OSFILE_SIZEOF_STATVFS", JS::Int32Value(sizeof (struct statvfs)) },
 
   { "OSFILE_OFFSETOF_STATVFS_F_BSIZE", JS::Int32Value(offsetof (struct statvfs, f_bsize)) },
   { "OSFILE_OFFSETOF_STATVFS_F_BAVAIL", JS::Int32Value(offsetof (struct statvfs, f_bavail)) },
+#endif
 
 #endif // defined(XP_UNIX)
 

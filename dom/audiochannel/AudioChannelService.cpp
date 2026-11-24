@@ -903,6 +903,26 @@ AudioChannelService::IsAudioChannelActive(mozIDOMWindowProxy* aWindow,
   *aActive = IsAudioChannelActive(window, (AudioChannel)aAudioChannel);
   return NS_OK;
 }
+
+/* static */ bool
+AudioChannelService::IsWindowActive(nsPIDOMWindowOuter* aWindow)
+{
+  MOZ_ASSERT(NS_IsMainThread());
+
+  if (!gAudioChannelService || !aWindow) {
+    return false;
+  }
+
+  nsCOMPtr<nsPIDOMWindowOuter> window = aWindow->GetScriptableTop();
+  if (!window) {
+    return false;
+  }
+
+  AudioChannelWindow* winData =
+    gAudioChannelService->GetWindowData(window->WindowID());
+  return winData && !winData->mAudibleAgents.IsEmpty();
+}
+
 void
 AudioChannelService::SetDefaultVolumeControlChannel(int32_t aChannel,
                                                     bool aVisible)

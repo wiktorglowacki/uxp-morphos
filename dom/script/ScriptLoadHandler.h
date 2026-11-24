@@ -50,6 +50,9 @@ private:
                      const uint8_t* aData, uint32_t aDataLength,
                      bool aEndOfStream);
 
+  nsresult MaybeDecodeSRI();
+  nsresult EnsureKnownDataType(nsIIncrementalStreamLoader* aLoader);
+
   // ScriptLoader which will handle the parsed script.
   RefPtr<ScriptLoader>        mScriptLoader;
 

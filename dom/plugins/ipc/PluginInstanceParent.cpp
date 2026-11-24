@@ -278,6 +278,8 @@ PluginInstanceParent::AnswerNPN_GetValue_NPNVnetscapeWindow(NativeWindowHandle* 
     XID id;
 #elif defined(XP_DARWIN)
     intptr_t id;
+#elif defined(XP_MORPHOS)
+    void* id = nullptr; // no NPAPI plugins on MorphOS
 #else
 #warning Implement me
 #endif

@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>BroadcastChannel preserves opaque origins in data documents</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script>
+SimpleTest.waitForExplicitFinish();
+var frame = document.createElement("iframe");
+frame.setAttribute("sandbox", "allow-scripts");
+function receive(event) {
+  if (event.source !== frame.contentWindow) {
+    return;
+  }
+  removeEventListener("message", receive);
+  is(event.origin, "null", "The sender retains its opaque data-document origin");
+  is(event.data, 42, "Channels in the same opaque document exchange messages");
+  frame.remove();
+  SimpleTest.finish();
+}
+addEventListener("message", receive);
+var code = "var a = new BroadcastChannel('firefox54-data-origin');" +
+  "var b = new BroadcastChannel('firefox54-data-origin');" +
+  "a.onmessage = function(e) { a.close(); b.close(); parent.postMessage(e.data, '*'); };" +
+  "b.postMessage(42);";
+frame.src = "data:text/html,<script>" + encodeURIComponent(code) + "</" + "script>";
+document.documentElement.appendChild(frame);
+</script>

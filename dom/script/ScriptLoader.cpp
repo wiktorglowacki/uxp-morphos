@@ -5,6 +5,7 @@
 
 #include "ScriptLoader.h"
 #include "ScriptLoadHandler.h"
+#include "ScriptTrace.h"
 #include "ModuleLoadRequest.h"
 #include "ModuleScript.h"
 
@@ -26,10 +27,18 @@
 #include "nsIScriptContext.h"
 #include "nsIScriptSecurityManager.h"
 #include "nsIPrincipal.h"
+#include "mozilla/BasePrincipal.h"
+#ifdef XP_MORPHOS
+#include "nsICryptoHash.h"
+#include "nsReadableUtils.h"
+#include <stdio.h>
+#endif
 #include "nsJSPrincipals.h"
 #include "nsContentPolicyUtils.h"
 #include "nsIHttpChannel.h"
 #include "nsIHttpChannelInternal.h"
+#include "nsICacheInfoChannel.h"
+#include "nsIOutputStream.h"
 #include "nsIClassOfService.h"
 #include "nsITimedChannel.h"
 #include "nsIScriptElement.h"
@@ -54,6 +63,7 @@
 #include "mozilla/dom/EncodingUtils.h"
 #include "mozilla/ConsoleReportCollector.h"
 #include "mozilla/CycleCollectedJSContext.h"
+#include "mozilla/ScopeExit.h"
 
 #include "mozilla/Attributes.h"
 #include "mozilla/Unused.h"
@@ -63,6 +73,20 @@ using JS::SourceBufferHolder;
 
 namespace mozilla {
 namespace dom {
+
+static NS_NAMED_LITERAL_CSTRING(kNullMimeType, "javascript/null");
+
+// Compiled bytecode is written after the load event, when the source's cache
+// entry may still be finishing its own write. The deferred work is a delayed
+// normal dispatch, not an idle one: the main-thread idle deadline follows the
+// refresh driver and a busy page can refuse it for the page's whole lifetime.
+// Bounded re-checks keep a queue with pending requests from being stranded
+// without spinning.
+static const uint32_t kBytecodeEncodingBackstopDelayMs = 1000;
+static const uint32_t kBytecodeEncodingRecheckDelayMs = 500;
+static const uint32_t kBytecodeEncodingRetryDelayMs = 250;
+static const uint8_t kMaxBytecodeEncodingRechecks = 20;
+static const uint8_t kMaxBytecodeEncodeAttempts = 6;
 
 void
 ImplCycleCollectionUnlink(ScriptLoadRequestList& aField);
@@ -113,13 +137,18 @@ NS_IMPL_CYCLE_COLLECTION_CLASS(ScriptLoadRequest)
 
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(ScriptLoadRequest)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mFetchOptions)
-  tmp->mScript = nullptr;
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mCacheInfo)
+  tmp->DropBytecodeCacheReferences();
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(ScriptLoadRequest)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mFetchOptions)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mCacheInfo)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
+NS_IMPL_CYCLE_COLLECTION_TRACE_BEGIN(ScriptLoadRequest)
+  NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mScript)
+NS_IMPL_CYCLE_COLLECTION_TRACE_END
 
 ScriptLoadRequest::ScriptLoadRequest(ScriptKind aKind,
                                      nsIURI* aURI,
@@ -129,6 +158,7 @@ ScriptLoadRequest::ScriptLoadRequest(ScriptKind aKind,
   : mKind(aKind),
     mScriptMode(ScriptMode::eBlocking),
     mProgress(Progress::Loading),
+    mDataType(DataType::Unknown),
     mIsInline(true),
     mHasSourceMapURL(false),
     mInDeferList(false),
@@ -140,6 +170,9 @@ ScriptLoadRequest::ScriptLoadRequest(ScriptKind aKind,
     mOffThreadToken(nullptr),
     mScriptTextBuf(nullptr),
     mScriptTextLength(0),
+    mBytecodeOffset(0),
+    mBytecodeEncoded(false),
+    mBytecodeEncodeAttempts(0),
     mURI(aURI),
     mLineNo(1),
     mIntegrity(aIntegrity),
@@ -160,7 +193,7 @@ ScriptLoadRequest::~ScriptLoadRequest()
   // as a fail safe.
   MaybeCancelOffThreadScript();
 
-  DropJSObjects(this);
+  DropBytecodeCacheReferences();
 }
 
 void
@@ -189,6 +222,8 @@ ScriptLoadRequest::MaybeCancelOffThreadScript()
   JSContext* cx = danger::GetJSContext();
   if (IsModuleRequest()) {
     JS::CancelOffThreadModule(cx, mOffThreadToken);
+  } else if (IsBytecode()) {
+    JS::CancelOffThreadScriptDecoder(cx, mOffThreadToken);
   } else {
     JS::CancelOffThreadScript(cx, mOffThreadToken);
   }
@@ -218,6 +253,12 @@ void ScriptLoadRequest::SetScript(JSScript* aScript) {
   MOZ_ASSERT(!mScript);
   mScript = aScript;
   HoldJSObjects(this);
+}
+
+void ScriptLoadRequest::DropBytecodeCacheReferences() {
+  mCacheInfo = nullptr;
+  mScript = nullptr;
+  DropJSObjects(this);
 }
 
 //////////////////////////////////////////////////////////////
@@ -309,7 +350,8 @@ NS_IMPL_CYCLE_COLLECTION(ScriptLoader,
                          mDeferRequests, 
                          mXSLTRequests, 
                          mDynamicImportRequests,
-                         mParserBlockingRequest, 
+                         mParserBlockingRequest,
+                         mBytecodeEncodingQueue,
                          mPreloads, 
                          mPendingChildLoaders, 
                          mFetchedModules)
@@ -326,6 +368,10 @@ ScriptLoader::ScriptLoader(nsIDocument *aDocument)
     mDeferEnabled(false),
     mDocumentParsingDone(false),
     mBlockingDOMContentLoaded(false),
+    mLoadEventFired(false),
+    mGiveUpEncoding(false),
+    mEncodingScheduled(false),
+    mEncodingRechecks(0),
     mReporter(new ConsoleReportCollector())
 {
     EnsureModuleHooksInitialized();
@@ -333,6 +379,7 @@ ScriptLoader::ScriptLoader(nsIDocument *aDocument)
 
 ScriptLoader::~ScriptLoader()
 {
+  GiveUpBytecodeEncoding();
   mObservers.Clear();
 
   if (mParserBlockingRequest) {
@@ -1269,11 +1316,30 @@ ScriptLoader::InstantiateModuleTree(ModuleLoadRequest* aRequest)
 }
 
 nsresult
+ScriptLoader::RestartLoad(ScriptLoadRequest* aRequest)
+{
+  MOZ_ASSERT(aRequest->IsBytecode());
+  MOZ_ASSERT(!aRequest->mOffThreadToken);
+  aRequest->mScriptBytecode.clearAndFree();
+  aRequest->DropBytecodeCacheReferences();
+  aRequest->mBytecodeOffset = 0;
+  aRequest->mWasCompiledOMT = false;
+  TRACE_FOR_TEST(aRequest->Element(), "scriptloader_fallback");
+  aRequest->mProgress = ScriptLoadRequest::Progress::LoadingSource;
+  nsresult rv = StartLoad(aRequest, NS_LITERAL_STRING("text/javascript"), false);
+  if (NS_FAILED(rv)) {
+    return rv;
+  }
+  return NS_BINDING_RETARGETED;
+}
+
+nsresult
 ScriptLoader::StartLoad(ScriptLoadRequest *aRequest, const nsAString &aType,
                         bool aScriptFromHead)
 {
   MOZ_ASSERT(aRequest->IsLoading());
   NS_ENSURE_TRUE(mDocument, NS_ERROR_NULL_POINTER);
+  aRequest->mDataType = ScriptLoadRequest::DataType::Unknown;
 
   // If this document is sandboxed without 'allow-scripts', abort.
   if (mDocument->HasScriptsBlockedBySandbox()) {
@@ -1348,6 +1414,16 @@ ScriptLoader::StartLoad(ScriptLoadRequest *aRequest, const nsAString &aType,
 
   NS_ENSURE_SUCCESS(rv, rv);
 
+  nsCOMPtr<nsICacheInfoChannel> cacheInfo(do_QueryInterface(channel));
+  if (cacheInfo && nsContentUtils::IsBytecodeCacheEnabled() &&
+      !aRequest->IsModuleRequest()) {
+    if (aRequest->IsLoadingSource()) {
+      cacheInfo->PreferAlternativeDataType(kNullMimeType);
+    } else {
+      cacheInfo->PreferAlternativeDataType(nsContentUtils::JSBytecodeMimeType());
+    }
+  }
+
   nsCOMPtr<nsIClassOfService> cos(do_QueryInterface(channel));
 
   if (cos) {
@@ -1376,9 +1452,11 @@ ScriptLoader::StartLoad(ScriptLoadRequest *aRequest, const nsAString &aType,
     }
   }
 
-  nsCOMPtr<nsILoadContext> loadContext(do_QueryInterface(docshell));
+  NeckoOriginAttributes attrs;
+  attrs.InheritFromDocToNecko(
+    BasePrincipal::Cast(mDocument->NodePrincipal())->OriginAttributesRef());
   mozilla::net::PredictorLearn(aRequest->mURI, mDocument->GetDocumentURI(),
-      nsINetworkPredictor::LEARN_LOAD_SUBRESOURCE, loadContext);
+      nsINetworkPredictor::LEARN_LOAD_SUBRESOURCE, attrs);
 
   // Set the initiator type
   nsCOMPtr<nsITimedChannel> timedChannel(do_QueryInterface(httpChannel));
@@ -1883,6 +1961,35 @@ ScriptLoader::ProcessOffThreadRequest(ScriptLoadRequest* aRequest)
   MOZ_ASSERT(aRequest->mProgress == ScriptLoadRequest::Progress::Compiling);
   MOZ_ASSERT(!aRequest->mWasCompiledOMT);
 
+  if (aRequest->IsBytecode()) {
+    nsCOMPtr<nsIDocument> document = mDocument;
+    if (aRequest->IsCanceled() || !document) {
+      aRequest->MaybeCancelOffThreadScript();
+      aRequest->mScriptBytecode.clearAndFree();
+      if (document) {
+        document->UnblockOnload(false);
+      }
+      return NS_OK;
+    }
+    nsresult rv = DecodeRequestBytecode(aRequest);
+    if (rv == NS_ERROR_DOM_JS_DECODING_ERROR) {
+      rv = RestartLoad(aRequest);
+      if (rv == NS_BINDING_RETARGETED) {
+        rv = NS_OK;
+      }
+    } else if (NS_SUCCEEDED(rv)) {
+      aRequest->SetReady();
+      MaybeMoveToLoadedList(aRequest);
+    }
+    if (NS_FAILED(rv)) {
+      aRequest->MaybeCancelOffThreadScript();
+      HandleLoadError(aRequest, rv);
+    }
+    ProcessPendingRequests();
+    document->UnblockOnload(false);
+    return rv;
+  }
+
   aRequest->mWasCompiledOMT = true;
 
   if (aRequest->IsModuleRequest()) {
@@ -1954,8 +2061,8 @@ ScriptLoader::AttemptAsyncScriptCompile(ScriptLoadRequest* aRequest)
   MOZ_ASSERT_IF(!aRequest->IsModuleRequest(), aRequest->IsReadyToRun());
   MOZ_ASSERT(!aRequest->mWasCompiledOMT);
 
-  // Don't off-thread compile inline scripts.
-  if (aRequest->mIsInline) {
+  // Preloads have no element yet; decoded requests already own their script.
+  if (aRequest->mIsInline || aRequest->IsPreload() || aRequest->mScript) {
     return NS_ERROR_FAILURE;
   }
 
@@ -1978,7 +2085,10 @@ ScriptLoader::AttemptAsyncScriptCompile(ScriptLoadRequest* aRequest)
     return rv;
   }
 
-  if (!JS::CanCompileOffThread(cx, options, aRequest->mScriptTextLength)) {
+  size_t inputLength = aRequest->IsBytecode()
+    ? aRequest->mScriptBytecode.length() - aRequest->mBytecodeOffset
+    : aRequest->mScriptTextLength;
+  if (!JS::CanCompileOffThread(cx, options, inputLength)) {
     return NS_ERROR_FAILURE;
   }
 
@@ -1992,13 +2102,22 @@ ScriptLoader::AttemptAsyncScriptCompile(ScriptLoadRequest* aRequest)
                                     static_cast<void*>(runnable))) {
       return NS_ERROR_OUT_OF_MEMORY;
     }
-  } else {
+  } else if (aRequest->IsSource()) {
     if (!JS::CompileOffThread(cx, options,
                               aRequest->mScriptTextBuf, aRequest->mScriptTextLength,
                               OffThreadScriptLoaderCallback,
                               static_cast<void*>(runnable))) {
       return NS_ERROR_OUT_OF_MEMORY;
     }
+  } else {
+    MOZ_ASSERT(aRequest->IsBytecode());
+    if (!JS::DecodeOffThreadScript(cx, options, aRequest->mScriptBytecode,
+                                   aRequest->mBytecodeOffset,
+                                   OffThreadScriptLoaderCallback,
+                                   static_cast<void*>(runnable))) {
+      return NS_ERROR_OUT_OF_MEMORY;
+    }
+    TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_decode_offthread");
   }
 
   mDocument->BlockOnload();
@@ -2150,6 +2269,10 @@ ScriptLoader::ProcessRequest(ScriptLoadRequest* aRequest)
   free(aRequest->mScriptTextBuf);
   aRequest->mScriptTextBuf = nullptr;
   aRequest->mScriptTextLength = 0;
+  if (aRequest->IsBytecode()) {
+    aRequest->mScriptBytecode.clearAndFree();
+    aRequest->DropBytecodeCacheReferences();
+  }
 
   return rv;
 }
@@ -2203,6 +2326,9 @@ ScriptLoader::FireScriptEvaluated(nsresult aResult,
 already_AddRefed<nsIScriptGlobalObject>
 ScriptLoader::GetScriptGlobalObject()
 {
+  if (!mDocument) {
+    return nullptr;
+  }
   nsCOMPtr<nsIDocument> master = mDocument->MasterDocument();
   nsPIDOMWindowInner *pwin = master->GetInnerWindow();
   if (!pwin) {
@@ -2253,11 +2379,10 @@ ScriptLoader::FillCompileOptionsForRequest(
     aOptions->setMutedErrors(!subsumes);
   }
 
-  if (!aRequest->IsModuleRequest()) {
+  if (!aRequest->IsModuleRequest() && aRequest->Element()) {
     // Only do this for classic scripts.
     JSContext* cx = jsapi.cx();
     JS::Rooted<JS::Value> elementVal(cx);
-    MOZ_ASSERT(aRequest->Element());
     if (NS_SUCCEEDED(nsContentUtils::WrapNative(cx, aRequest->Element(),
                                                 &elementVal,
                                                 /* aAllowWrapping = */ true))) {
@@ -2281,6 +2406,71 @@ class MOZ_RAII AutoSetProcessingScriptTag {
 
   ~AutoSetProcessingScriptTag() { mContext->SetProcessingScriptTag(mOldTag); }
 };
+
+bool
+ScriptLoader::ShouldCacheBytecode(ScriptLoadRequest* aRequest)
+{
+  if (!aRequest->mCacheInfo || aRequest->mIsInline ||
+      aRequest->IsModuleRequest() || !aRequest->IsSource()) {
+    return false;
+  }
+
+  int32_t strategy = nsContentUtils::BytecodeCacheStrategy();
+  if (strategy == -2) {
+    return false;
+  }
+  if (strategy == -1) {
+    return true;
+  }
+  if (aRequest->mScriptTextLength < 1024) {
+    return false;
+  }
+
+  int32_t fetchCount = 0;
+  return NS_SUCCEEDED(aRequest->mCacheInfo->GetCacheTokenFetchCount(&fetchCount)) &&
+         fetchCount >= 4;
+}
+
+nsresult
+ScriptLoader::DecodeRequestBytecode(ScriptLoadRequest* aRequest)
+{
+  MOZ_ASSERT(aRequest->IsBytecode());
+  MOZ_ASSERT(!aRequest->mScript);
+  if (!mDocument) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  nsCOMPtr<nsIScriptGlobalObject> globalObject = GetScriptGlobalObject();
+  AutoJSAPI jsapi;
+  if (!globalObject || !jsapi.Init(globalObject)) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  JSContext* cx = jsapi.cx();
+  JS::RootedObject global(cx, globalObject->GetGlobalJSObject());
+  JSAutoCompartment ac(cx, global);
+  JS::CompileOptions options(cx);
+  nsresult rv = FillCompileOptionsForRequest(jsapi, aRequest, global, &options);
+  NS_ENSURE_SUCCESS(rv, rv);
+  JS::RootedScript script(cx);
+  if (aRequest->mOffThreadToken) {
+    script = JS::FinishOffThreadScriptDecoder(cx, aRequest->mOffThreadToken);
+    aRequest->mOffThreadToken = nullptr;
+  } else {
+    JS::TranscodeResult result = JS::DecodeScript(
+      cx, options, aRequest->mScriptBytecode, &script,
+      aRequest->mBytecodeOffset);
+    MOZ_ASSERT((result == JS::TranscodeResult_Ok) == bool(script));
+  }
+
+  if (!script) {
+    // Retry while the request still owns its original place in the load queue.
+    JS_ClearPendingException(cx);
+    return NS_ERROR_DOM_JS_DECODING_ERROR;
+  }
+  aRequest->SetScript(script);
+  aRequest->mScriptBytecode.clearAndFree();
+  return NS_OK;
+}
 
 nsresult
 ScriptLoader::EvaluateScript(ScriptLoadRequest* aRequest)
@@ -2384,8 +2574,24 @@ ScriptLoader::EvaluateScript(ScriptLoadRequest* aRequest)
       rv = FillCompileOptionsForRequest(aes, aRequest, global, &options);
 
       if (NS_SUCCEEDED(rv)) {
-        {
+        if (aRequest->IsBytecode()) {
+          JS::RootedScript script(cx, aRequest->mScript);
+          MOZ_ASSERT(script);
+          RefPtr<ClassicScript> classicScript = new ClassicScript(
+            aRequest->mFetchOptions, aRequest->mBaseURL);
+          classicScript->AssociateWithScript(script);
+          TRACE_FOR_TEST(aRequest->Element(), "scriptloader_execute");
           nsJSUtils::ExecutionContext exec(cx, global);
+          rv = exec.ExecScript(script);
+          if (rv == NS_OK && exec.GetScript()) {
+            TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_bytecode_executed");
+          }
+        } else {
+          JS::Rooted<JSScript*> script(cx);
+          bool encodeBytecode = ShouldCacheBytecode(aRequest);
+          nsJSUtils::ExecutionContext exec(cx, global);
+          exec.SetEncodeBytecode(encodeBytecode);
+          TRACE_FOR_TEST(aRequest->Element(), "scriptloader_execute");
           if (aRequest->mOffThreadToken) {
             rv = exec.JoinCompile(&aRequest->mOffThreadToken);
           } else {
@@ -2394,23 +2600,253 @@ ScriptLoader::EvaluateScript(ScriptLoadRequest* aRequest)
             rv = exec.Compile(options, srcBuf);
           }
           if (rv == NS_OK) {
-             JS::Rooted<JSScript*> script(cx, exec.GetScript());
-             if (script) {
-                 // Create a ClassicScript object and associate it with the
-                 // JSScript.
-                 RefPtr<ClassicScript> classicScript = new ClassicScript(
-                     aRequest->mFetchOptions, aRequest->mBaseURL);
-                 classicScript->AssociateWithScript(script);
-             }
+            script = exec.GetScript();
+            if (script) {
+              RefPtr<ClassicScript> classicScript = new ClassicScript(
+                aRequest->mFetchOptions, aRequest->mBaseURL);
+              classicScript->AssociateWithScript(script);
+            }
+            rv = exec.ExecScript();
+          }
 
-             rv = exec.ExecScript();
+          if (script && encodeBytecode) {
+            aRequest->SetScript(script);
+            TRACE_FOR_TEST(aRequest->Element(), "scriptloader_encode");
+            RegisterForBytecodeEncoding(aRequest);
+          } else {
+            TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_no_encode");
+            aRequest->mCacheInfo = nullptr;
           }
         }
       }
     }
+
+    MaybeTriggerBytecodeEncoding();
   }
 
   return rv;
+}
+
+void
+ScriptLoader::RegisterForBytecodeEncoding(ScriptLoadRequest* aRequest)
+{
+  MOZ_ASSERT(aRequest->mCacheInfo);
+  MOZ_ASSERT(aRequest->mScript);
+  mBytecodeEncodingQueue.AppendElement(aRequest);
+}
+
+void
+ScriptLoader::LoadEventFired()
+{
+  mLoadEventFired = true;
+  MaybeTriggerBytecodeEncoding();
+}
+
+void
+ScriptLoader::ScheduleBytecodeEncoding(uint32_t aDelayMs)
+{
+  if (mEncodingScheduled) {
+    return;
+  }
+
+  MOZ_ASSERT(aDelayMs);
+  nsCOMPtr<nsIRunnable> encoder =
+    NewRunnableMethod(this, &ScriptLoader::EncodeBytecode);
+  nsresult rv =
+    NS_DelayedDispatchToCurrentThread(encoder.forget(), aDelayMs);
+  if (NS_FAILED(rv)) {
+    GiveUpBytecodeEncoding();
+    return;
+  }
+  mEncodingScheduled = true;
+}
+
+void
+ScriptLoader::MaybeTriggerBytecodeEncoding()
+{
+  if (mGiveUpEncoding) {
+    GiveUpBytecodeEncoding();
+    return;
+  }
+  if (!mLoadEventFired || mBytecodeEncodingQueue.isEmpty() ||
+      HasPendingRequests()) {
+    return;
+  }
+
+  // Encoding is deferred until the load event, and the idle runnable that used
+  // to perform it is only delivered when the main thread is granted an idle
+  // deadline (the refresh driver can refuse that for the whole lifetime of a
+  // busy page). Use a delayed normal dispatch instead: it is always delivered,
+  // stays off the load critical path, and ScheduleBytecodeEncoding keeps a
+  // single runnable in flight for the queue.
+  ScheduleBytecodeEncoding(kBytecodeEncodingBackstopDelayMs);
+}
+
+void
+ScriptLoader::EncodeBytecode()
+{
+  mEncodingScheduled = false;
+
+  if (mBytecodeEncodingQueue.isEmpty()) {
+    // A stale runnable that lost its queue must not reset the re-check bound.
+    return;
+  }
+
+  if (HasPendingRequests()) {
+    TRACE_FOR_TEST_NONE(mBytecodeEncodingQueue.getFirst()->Element(),
+                        "scriptloader_bytecode_deferred");
+    // Pending requests may complete silently, so re-check instead of dropping
+    // the queue; bounded so a stuck request cannot spin forever.
+    if (mEncodingRechecks < kMaxBytecodeEncodingRechecks) {
+      mEncodingRechecks++;
+      ScheduleBytecodeEncoding(kBytecodeEncodingRecheckDelayMs);
+    }
+    return;
+  }
+
+  if (!mDocument || !mDocument->GetInnerWindow() ||
+      !mDocument->GetInnerWindow()->IsCurrentInnerWindow()) {
+    // The page went away; encoding into its cache entries would be useless and
+    // the global would no longer match the document.
+    GiveUpBytecodeEncoding();
+    return;
+  }
+
+  nsCOMPtr<nsIScriptGlobalObject> globalObject = GetScriptGlobalObject();
+  if (!globalObject) {
+    GiveUpBytecodeEncoding();
+    return;
+  }
+
+  nsCOMPtr<nsIScriptContext> context = globalObject->GetScriptContext();
+  if (!context) {
+    GiveUpBytecodeEncoding();
+    return;
+  }
+
+  AutoEntryScript aes(globalObject, "encode bytecode", true);
+  nsTArray<RefPtr<ScriptLoadRequest>> retry;
+  while (!mBytecodeEncodingQueue.isEmpty()) {
+    RefPtr<ScriptLoadRequest> request = mBytecodeEncodingQueue.StealFirst();
+    if (EncodeRequestBytecode(aes.cx(), request)) {
+      retry.AppendElement(request);
+      continue;
+    }
+    request->mScriptBytecode.clearAndFree();
+    request->DropBytecodeCacheReferences();
+  }
+  mEncodingRechecks = 0;
+  if (retry.IsEmpty()) {
+    return;
+  }
+  for (auto& request : retry) {
+    mBytecodeEncodingQueue.AppendElement(request.get());
+  }
+  // Retries are bounded per request, not by the pending-request re-check
+  // budget; consuming that budget here could strand them without a timer.
+  ScheduleBytecodeEncoding(kBytecodeEncodingRetryDelayMs);
+}
+
+bool
+ScriptLoader::EncodeRequestBytecode(JSContext* aCx, ScriptLoadRequest* aRequest)
+{
+  MOZ_ASSERT(aRequest->mCacheInfo);
+  auto bytecodeFailed = mozilla::MakeScopeExit([&]() {
+    TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_bytecode_failed");
+  });
+
+  if (!aRequest->mBytecodeEncoded) {
+    JS::RootedScript script(aCx, aRequest->mScript);
+    if (!JS::FinishIncrementalEncoding(aCx, script, aRequest->mScriptBytecode) ||
+        aRequest->mScriptBytecode.length() >= UINT32_MAX) {
+      TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_bytecode_fail_encode");
+      return false;
+    }
+    aRequest->mBytecodeEncoded = true;
+  }
+
+  nsCOMPtr<nsIOutputStream> output;
+  nsresult rv = aRequest->mCacheInfo->OpenAlternativeOutputStream(
+    nsContentUtils::JSBytecodeMimeType(), getter_AddRefs(output));
+  if (NS_FAILED(rv)) {
+    // NS_ERROR_NOT_AVAILABLE means the entry has no data yet, is still writing,
+    // or is doomed. The first two can clear on their own, so retry a bounded
+    // number of times before dropping the compiled bytecode.
+    if (rv == NS_ERROR_NOT_AVAILABLE &&
+        aRequest->mBytecodeEncodeAttempts < kMaxBytecodeEncodeAttempts) {
+      aRequest->mBytecodeEncodeAttempts++;
+      bytecodeFailed.release();
+      return true;
+    }
+    TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_bytecode_fail_stream");
+    return false;
+  }
+
+  auto closeOutStream = mozilla::MakeScopeExit([&]() {
+    Unused << output->Close();
+  });
+
+  uint32_t written;
+  rv = output->Write(reinterpret_cast<char*>(aRequest->mScriptBytecode.begin()),
+                     aRequest->mScriptBytecode.length(), &written);
+  if (NS_FAILED(rv) || written != aRequest->mScriptBytecode.length()) {
+    TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_bytecode_fail_write");
+    return false;
+  }
+
+  rv = output->Close();
+  closeOutStream.release();
+  if (NS_FAILED(rv)) {
+    TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_bytecode_fail_close");
+    return false;
+  }
+
+  bytecodeFailed.release();
+  TRACE_FOR_TEST_NONE(aRequest->Element(), "scriptloader_bytecode_saved");
+  return false;
+}
+
+void
+ScriptLoader::GiveUpBytecodeEncoding()
+{
+  mGiveUpEncoding = true;
+  if (mBytecodeEncodingQueue.isEmpty()) {
+    return;
+  }
+
+  nsCOMPtr<nsIScriptGlobalObject> globalObject = GetScriptGlobalObject();
+  Maybe<AutoEntryScript> aes;
+  if (globalObject) {
+    nsCOMPtr<nsIScriptContext> context = globalObject->GetScriptContext();
+    if (context) {
+      aes.emplace(globalObject, "give-up bytecode encoding", true);
+    }
+  }
+
+  while (!mBytecodeEncodingQueue.isEmpty()) {
+    RefPtr<ScriptLoadRequest> request = mBytecodeEncodingQueue.StealFirst();
+    TRACE_FOR_TEST_NONE(request->Element(), "scriptloader_bytecode_failed");
+    // A request waiting for a cache-entry retry has already finished its
+    // incremental encoding, and finishing it twice would touch a destroyed
+    // encoder.
+    if (aes.isSome() && !request->mBytecodeEncoded) {
+      JS::RootedScript script(aes->cx(), request->mScript);
+      Unused << JS::FinishIncrementalEncoding(aes->cx(), script,
+                                              request->mScriptBytecode);
+    }
+    request->mScriptBytecode.clearAndFree();
+    request->DropBytecodeCacheReferences();
+  }
+}
+
+bool
+ScriptLoader::HasPendingRequests()
+{
+  return mParserBlockingRequest || !mXSLTRequests.isEmpty() ||
+         !mLoadedAsyncRequests.isEmpty() ||
+         !mNonAsyncExternalScriptInsertedRequests.isEmpty() ||
+         !mDeferRequests.isEmpty() || !mDynamicImportRequests.isEmpty() ||
+         !mPendingChildLoaders.IsEmpty();
 }
 
 /* static */ LoadedScript* ScriptLoader::GetActiveScript(JSContext* aCx) {
@@ -2519,6 +2955,11 @@ ScriptLoader::ProcessPendingRequests()
     mDocumentParsingDone = false;
     mDocument->UnblockOnload(true);
   }
+
+  // Requests may finish without evaluating anything (a cancelled load, a
+  // preload match), so the queue needs its own chance to drain here; otherwise
+  // the pending-request gate in MaybeTriggerBytecodeEncoding can strand it.
+  MaybeTriggerBytecodeEncoding();
 }
 
 bool
@@ -2659,6 +3100,36 @@ ScriptLoader::ConvertToUTF16(nsIChannel* aChannel, const uint8_t* aData,
 }
 
 nsresult
+ScriptLoader::SaveSRIHash(ScriptLoadRequest* aRequest,
+                          SRICheckDataVerifier* aSRIDataVerifier) const
+{
+  MOZ_ASSERT(aRequest->IsSource());
+  MOZ_ASSERT(aRequest->mScriptBytecode.empty());
+
+  if (!aRequest->mIntegrity.IsEmpty() && aSRIDataVerifier->IsComplete()) {
+    uint32_t len = aSRIDataVerifier->DataSummaryLength();
+    if (!aRequest->mScriptBytecode.growBy(len)) {
+      return NS_ERROR_OUT_OF_MEMORY;
+    }
+    aRequest->mBytecodeOffset = len;
+    DebugOnly<nsresult> res = aSRIDataVerifier->ExportDataSummary(
+      aRequest->mScriptBytecode.length(), aRequest->mScriptBytecode.begin());
+    MOZ_ASSERT(NS_SUCCEEDED(res));
+  } else {
+    uint32_t len = SRICheckDataVerifier::EmptyDataSummaryLength();
+    if (!aRequest->mScriptBytecode.growBy(len)) {
+      return NS_ERROR_OUT_OF_MEMORY;
+    }
+    aRequest->mBytecodeOffset = len;
+    DebugOnly<nsresult> res = SRICheckDataVerifier::ExportEmptyDataSummary(
+      aRequest->mScriptBytecode.length(), aRequest->mScriptBytecode.begin());
+    MOZ_ASSERT(NS_SUCCEEDED(res));
+  }
+
+  return NS_OK;
+}
+
+nsresult
 ScriptLoader::OnStreamComplete(nsIIncrementalStreamLoader* aLoader,
                                nsISupports* aContext,
                                nsresult aChannelStatus,
@@ -2673,14 +3144,20 @@ ScriptLoader::OnStreamComplete(nsIIncrementalStreamLoader* aLoader,
   nsresult rv = VerifySRI(request, aLoader, aSRIStatus, aSRIDataVerifier);
 
   if (NS_SUCCEEDED(rv)) {
-    rv = PrepareLoadedRequest(request, aLoader, aChannelStatus, aString);
+    if (request->IsSource() && !request->IsModuleRequest() &&
+        nsContentUtils::IsBytecodeCacheEnabled() &&
+        NS_SUCCEEDED(aChannelStatus)) {
+      rv = SaveSRIHash(request, aSRIDataVerifier);
+    }
+    if (NS_SUCCEEDED(rv)) {
+      rv = PrepareLoadedRequest(request, aLoader, aChannelStatus, aString);
+    }
   }
 
-  if (NS_FAILED(rv)) {
+  if (NS_FAILED(rv) && aChannelStatus != NS_BINDING_RETARGETED) {
     HandleLoadError(request, rv);
   }
 
-  // Process our request and/or any pending ones
   ProcessPendingRequests();
 
   return rv;
@@ -2715,6 +3192,7 @@ ScriptLoader::VerifySRI(ScriptLoadRequest* aRequest,
     }
   } else {
     nsCOMPtr<nsILoadInfo> loadInfo = channel->GetLoadInfo();
+    NS_ENSURE_STATE(loadInfo);
 
     if (loadInfo->GetEnforceSRI()) {
       MOZ_LOG(SRILogHelper::GetSriLog(), mozilla::LogLevel::Debug,
@@ -2853,6 +3331,133 @@ IsInternalURIScheme(nsIURI* uri)
   return false;
 }
 
+#ifdef XP_MORPHOS
+// Wait for the real script element before transforming this exact module. A
+// speculative preload has no final element/integrity metadata. Normal script
+// loading still performs all existing checks and may use the original HTTP cache.
+static bool
+ShouldSkipHyperliquidArxPreload(nsIDocument* aDocument, nsIURI* aURI,
+                                ScriptKind aKind)
+{
+  if (!aDocument || !aURI || aKind != ScriptKind::Module ||
+      !aDocument->NodePrincipal() || !aDocument->GetDocumentURI()) {
+    return false;
+  }
+  nsAutoCString origin, documentOrigin, spec;
+  return NS_SUCCEEDED(aDocument->NodePrincipal()->GetOriginNoSuffix(origin)) &&
+         origin.EqualsLiteral("https://app.hyperliquid.xyz") &&
+         NS_SUCCEEDED(aDocument->GetDocumentURI()->GetPrePath(documentOrigin)) &&
+         documentOrigin.EqualsLiteral("https://app.hyperliquid.xyz") &&
+         NS_SUCCEEDED(aURI->GetAsciiSpec(spec)) &&
+         spec.EqualsLiteral("https://app.hyperliquid.xyz/assets/index-Lf0GvNSQ.js");
+}
+
+// Port noble-ciphers ARX byte boundaries from upstream2.2 (MIT, Miller/Pornin).
+// Keep native JS buffers unchanged; the full notice is in about:license.
+// shortcut: Only this pinned site asset; review the fix when the asset changes.
+static void
+MaybeFixHyperliquidArx(ScriptLoadRequest* aRequest, nsIDocument* aDocument,
+                       nsIChannel* aChannel, Vector<char16_t>& aSource)
+{
+  if (!aDocument || !aChannel || !aRequest->IsModuleRequest() ||
+      aRequest->mIsInline || aRequest->IsPreload() ||
+      !aRequest->AsModuleRequest()->IsTopLevel() || !aRequest->Element() ||
+      !aRequest->mIntegrity.IsEmpty() || aSource.length() != 1288328) {
+    return;
+  }
+  nsCOMPtr<nsIContent> element = do_QueryInterface(aRequest->Element());
+  nsIPrincipal* principal = aDocument->NodePrincipal();
+  if (!element || element->HasAttr(kNameSpaceID_None, nsGkAtoms::integrity) ||
+      !principal || !aRequest->TriggeringPrincipal() ||
+      !principal->Equals(aRequest->TriggeringPrincipal())) {
+    return;
+  }
+  nsAutoCString origin, documentOrigin, finalSpec, requestSpec;
+  nsCOMPtr<nsIURI> finalURI;
+  if (NS_FAILED(principal->GetOriginNoSuffix(origin)) ||
+      !origin.EqualsLiteral("https://app.hyperliquid.xyz") ||
+      !aDocument->GetDocumentURI() ||
+      NS_FAILED(aDocument->GetDocumentURI()->GetPrePath(documentOrigin)) ||
+      !documentOrigin.EqualsLiteral("https://app.hyperliquid.xyz") ||
+      NS_FAILED(NS_GetFinalChannelURI(aChannel, getter_AddRefs(finalURI))) ||
+      !finalURI || NS_FAILED(finalURI->GetAsciiSpec(finalSpec)) ||
+      !finalSpec.EqualsLiteral("https://app.hyperliquid.xyz/assets/index-Lf0GvNSQ.js") ||
+      !aRequest->mURI || NS_FAILED(aRequest->mURI->GetAsciiSpec(requestSpec)) ||
+      !requestSpec.Equals(finalSpec)) {
+    return;
+  }
+  nsAutoString source;
+  if (!source.Assign(aSource.begin(), aSource.length(), fallible)) {
+    return;
+  }
+  nsAutoCString utf8;
+  if (!CopyUTF16toUTF8(source, utf8, fallible) || utf8.Length() != 1288887) {
+    return;
+  }
+  nsresult rv;
+  nsCOMPtr<nsICryptoHash> hash = do_CreateInstance("@mozilla.org/security/hash;1", &rv);
+  nsAutoCString digest;
+  static const uint8_t expected[32] = {
+    0x11,0x09,0xf0,0x51,0xaa,0x32,0x6f,0x78,0x2d,0xc3,0x20,0x07,0x1d,0x5e,0x48,0x68,
+    0x7b,0xcd,0xbe,0x7d,0x7a,0xff,0x20,0x18,0xd8,0xfd,0xd4,0xa2,0xad,0x0c,0x7f,0xac
+  };
+  if (NS_FAILED(rv) || !hash || NS_FAILED(hash->Init(nsICryptoHash::SHA256)) ||
+      NS_FAILED(hash->Update(reinterpret_cast<const uint8_t*>(utf8.get()), utf8.Length())) ||
+      NS_FAILED(hash->Finish(false, digest)) || digest.Length() != sizeof(expected) ||
+      memcmp(digest.get(), expected, sizeof(expected))) {
+    return;
+  }
+  struct Replacement { const char16_t* before; const char16_t* after; };
+  static const Replacement replacements[] = {
+    { uR"ARX(if(new Uint8Array(new Uint32Array([287454020]).buffer)[0]!==68)throw Error(`Non little-endian hardware is not supported`);)ARX",
+      uR"ARX(var PF_ARX_LE=new Uint8Array(new Uint32Array([287454020]).buffer)[0]===68;function PF_ARX_SWAP(e){if(!PF_ARX_LE)for(let t=0;t<e.length;t++){let n=e[t];e[t]=(n>>>24|n>>>8&65280|n<<8&16711680|n<<24)>>>0}return e})ARX" },
+    { uR"ARX(uj=YA(cj),dj=YA(lj))ARX",
+      uR"ARX(uj=PF_ARX_SWAP(YA(cj)),dj=PF_ARX_SWAP(YA(lj)))ARX" },
+    { uR"ARX(,d=pj(i)&&pj(a),)ARX",
+      uR"ARX(,d=PF_ARX_LE&&pj(i)&&pj(a),)ARX" },
+    { uR"ARX(if(e(t,n,r,u,o,s),o>=gj))ARX",
+      uR"ARX(if(e(t,n,r,u,o,s),PF_ARX_SWAP(u),o>=gj))ARX" },
+    { uR"ARX(pj(s)||f.push(s=aj(s));let g=YA(m);)ARX",
+      uR"ARX((PF_ARX_LE&&pj(s))||f.push(s=aj(s));let g=PF_ARX_SWAP(YA(m));)ARX" },
+    { uR"ARX(r(h,g,YA(s.subarray(0,16)),g))ARX",
+      uR"ARX(r(h,g,PF_ARX_SWAP(YA(s.subarray(0,16))),g))ARX" },
+    { uR"ARX(let v=YA(s);return vj(e,h,g,v,c,l,u,o),oj(...f),l)ARX",
+      uR"ARX(let v=PF_ARX_SWAP(YA(s));return vj(e,h,g,v,c,l,u,o),oj(...f),l)ARX" },
+  };
+  size_t positions[ArrayLength(replacements)];
+  size_t cursor = 0;
+  for (size_t i = 0; i < ArrayLength(replacements); ++i) {
+    nsDependentString before(replacements[i].before);
+    int32_t position = source.Find(before);
+    if (position < 0 || size_t(position) < cursor ||
+        source.Find(before, position + 1) >= 0) {
+      return;
+    }
+    positions[i] = position;
+    cursor = position + before.Length();
+  }
+  Vector<char16_t> transformed;
+  if (!transformed.reserve(aSource.length() + 192)) {
+    return;
+  }
+  cursor = 0;
+  for (size_t i = 0; i < ArrayLength(replacements); ++i) {
+    nsDependentString before(replacements[i].before), after(replacements[i].after);
+    if (!transformed.append(aSource.begin() + cursor, positions[i] - cursor) ||
+        !transformed.append(after.BeginReading(), after.Length())) {
+      return;
+    }
+    cursor = positions[i] + before.Length();
+  }
+  if (!transformed.append(aSource.begin() + cursor, aSource.length() - cursor) ||
+      transformed.length() != aSource.length() + 192) {
+    return;
+  }
+  aSource.swap(transformed);
+  fprintf(stderr, "PowerFox: Hyperliquid ARX compatibility applied sourceSHA256=1109f051aa326f782dc320071d5e48687bcdbe7d7aff2018d8fdd4a2ad0c7fac\n");
+}
+#endif
+
 nsresult
 ScriptLoader::PrepareLoadedRequest(ScriptLoadRequest* aRequest,
                                    nsIIncrementalStreamLoader* aLoader,
@@ -2907,6 +3512,10 @@ ScriptLoader::PrepareLoadedRequest(ScriptLoadRequest* aRequest,
       GetChannelResultPrincipal(channel, getter_AddRefs(aRequest->mOriginPrincipal));
     NS_ENSURE_SUCCESS(rv, rv);
   }
+
+#ifdef XP_MORPHOS
+  MaybeFixHyperliquidArx(aRequest, mDocument, channel, aString);
+#endif
 
   if (!aString.empty()) {
     aRequest->mScriptTextLength = aString.length();
@@ -2965,6 +3574,22 @@ ScriptLoader::PrepareLoadedRequest(ScriptLoadRequest* aRequest,
 
   // The script is now loaded and ready to run.
   aRequest->SetReady();
+
+  if (aRequest->IsBytecode()) {
+    rv = AttemptAsyncScriptCompile(aRequest);
+    if (NS_SUCCEEDED(rv)) {
+      return rv;
+    }
+    if (rv != NS_ERROR_FAILURE) {
+      return rv;
+    }
+    rv = DecodeRequestBytecode(aRequest);
+    if (rv == NS_ERROR_DOM_JS_DECODING_ERROR) {
+      rv = RestartLoad(aRequest);
+      return rv == NS_BINDING_RETARGETED ? NS_OK : rv;
+    }
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
 
   // If this is currently blocking the parser, attempt to compile it off-main-thread.
   if (aRequest == mParserBlockingRequest && (NumberOfProcessors() > 1)) {
@@ -3061,6 +3686,13 @@ ScriptLoader::PreloadURI(nsIURI *aURI,
       scriptKind = ScriptKind::Module;
     }
   }
+
+#ifdef XP_MORPHOS
+  if (ShouldSkipHyperliquidArxPreload(mDocument, aURI, scriptKind)) {
+    fprintf(stderr, "PowerFox: Hyperliquid ARX deferred speculative preload target=https://app.hyperliquid.xyz/assets/index-Lf0GvNSQ.js\n");
+    return;
+  }
+#endif
 
   if (scriptKind == ScriptKind::Classic &&
       !aType.IsEmpty() && !nsContentUtils::IsJavascriptMIMEType(aType)) {

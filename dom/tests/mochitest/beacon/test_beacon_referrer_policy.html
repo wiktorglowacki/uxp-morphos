@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="referrer" content="unsafe-url">
+<title>Beacon honors the document referrer policy</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<script>
+SimpleTest.waitForExplicitFinish();
+function checkPolicy(policy, index) {
+  document.querySelector('meta[name="referrer"]').content = policy;
+  let endpoint = "beacon-referrer-policy.sjs?id=" + Date.now() + "-" + index;
+  let receipt = new Promise(function(resolve, reject) {
+    let request = new XMLHttpRequest();
+    request.open("GET", endpoint);
+    request.timeout = 5000;
+    request.onload = function() {
+      try { resolve(JSON.parse(request.responseText)); }
+      catch (error) { reject(error); }
+    };
+    request.onerror = request.ontimeout = function() {
+      reject(new Error("Beacon receipt request failed"));
+    };
+    request.send();
+  });
+  ok(navigator.sendBeacon(endpoint, "referrer policy"), "Beacon was queued");
+  return receipt.then(function(result) {
+    is(result.referrer, policy == "no-referrer" ? "" : location.href,
+       "Beacon honors explicit " + policy);
+  });
+}
+checkPolicy("unsafe-url", 0).then(function() {
+  return checkPolicy("no-referrer", 1);
+}).then(function() { SimpleTest.finish(); }, function(error) {
+  ok(false, String(error));
+  SimpleTest.finish();
+});
+</script>

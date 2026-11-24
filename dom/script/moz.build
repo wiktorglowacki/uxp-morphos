@@ -25,6 +25,7 @@ SOURCES += [
     'ScriptLoader.cpp',
     'ScriptLoadHandler.cpp',
     'ScriptSettings.cpp',
+    'ScriptTrace.cpp',
 ]
 
 LOCAL_INCLUDES += [

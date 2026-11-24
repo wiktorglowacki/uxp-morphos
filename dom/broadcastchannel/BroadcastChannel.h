@@ -68,6 +68,7 @@ public:
 
   EventHandlerNonNull* GetOnmessage();
   void SetOnmessage(EventHandlerNonNull* aCallback);
+  IMPL_EVENT_HANDLER(messageerror)
 
   using nsIDOMEventTarget::AddEventListener;
   using nsIDOMEventTarget::RemoveEventListener;

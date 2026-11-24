@@ -36,6 +36,9 @@
   }, {
     name: 'push',
     type: 'desktop-notification'
+  }, {
+    name: 'persistent-storage',
+    type: 'persistent-storage'
   }, ];
 
   const UNSUPPORTED_PERMISSIONS = [
@@ -87,7 +90,7 @@
           return aWindow.navigator.permissions
             .query({ name })
             .then(
-              () => is(state, state, `correct state for '${name}'`),
+              ({ state: actual }) => is(actual, state, `correct state for '${name}'`),
               () => ok(false, `query should not have rejected for '${name}'`)
             );
           });

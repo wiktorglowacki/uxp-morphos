@@ -9,6 +9,11 @@ elif CONFIG['MOZ_WIDGET_TOOLKIT'] == 'cocoa':
     DIRS += ['mac']
 elif CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk2', 'gtk3'):
     DIRS += ['unix']
+elif CONFIG['MOZ_WIDGET_TOOLKIT'] == 'morphos':
+    # Not the emacs set of the fallback: in text fields it took Ctrl+W, H, D,
+    # B, F, E, K, U, N, P as editing keys, so the browser shortcuts on those
+    # keys did nothing while the URL bar or a form field had focus.
+    DIRS += ['win']
 else:
     DIRS += ['emacs']
 

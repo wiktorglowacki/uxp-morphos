@@ -93,11 +93,11 @@ BroadcastChannelChild::RecvNotify(const ClonedMessageData& aData)
   JSContext* cx = jsapi.cx();
   JS::Rooted<JS::Value> value(cx, JS::NullValue());
   if (buffer.data.Size()) {
-    ErrorResult rv;
+    IgnoredErrorResult rv;
     cloneData.UseExternalData(buffer.data);
     cloneData.Read(cx, &value, rv);
     if (NS_WARN_IF(rv.Failed())) {
-      rv.SuppressException();
+      DispatchError(cx);
       return true;
     }
   }
@@ -128,6 +128,26 @@ void
 BroadcastChannelChild::ActorDestroy(ActorDestroyReason aWhy)
 {
   mActorDestroyed = true;
+}
+
+void
+BroadcastChannelChild::DispatchError(JSContext* aCx)
+{
+  RootedDictionary<MessageEventInit> init(aCx);
+  init.mBubbles = false;
+  init.mCancelable = false;
+  init.mOrigin = mOrigin;
+
+  IgnoredErrorResult rv;
+  RefPtr<Event> event =
+    MessageEvent::Constructor(mBC, NS_LITERAL_STRING("messageerror"), init, rv);
+  if (NS_WARN_IF(rv.Failed())) {
+    return;
+  }
+  event->SetTrusted(true);
+
+  bool dummy;
+  mBC->DispatchEvent(event, &dummy);
 }
 
 } // namespace dom

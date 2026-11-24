@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        xmlns:html="http://www.w3.org/1999/xhtml"
+        title="MorphOS custom element style regression" width="900" height="430"
+        onload="runTests()">
+  <description id="result" value="Checking actual DOM/CSSOM callbacks..."/>
+  <html:iframe id="content" src="about:blank" flex="1"/>
+  <script src="chrome://ceprobe/content/custom_element_style_tests.js"/>
+  <script type="application/javascript"><![CDATA[
+function runTests() {
+  Components.utils.import("resource://gre/modules/Services.jsm");
+  var Cc = Components.classes, Ci = Components.interfaces;
+  var file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+  file.initWithPath("XFER:custom-element-style-probe.txt");
+  var output = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+  output.init(file, 0x02 | 0x08 | 0x20, 0o600, 0); output.close();
+  var failures = 0, checks = 0;
+  function log(kind, data) {
+    var line = "MORPHOS-CE-STYLE " + kind + " " + JSON.stringify(data) + "\n";
+    dump(line);
+    output.init(file, 0x02 | 0x08 | 0x10, 0o600, 0);
+    output.write(line, line.length); output.close();
+  }
+  try {
+    var win = Components.utils.waiveXrays(document.getElementById("content").contentWindow);
+    runCustomElementStyleTests(win, function(condition, message, detail) {
+      ++checks;
+      if (!condition) ++failures;
+      log(condition ? "PASS" : "FAIL", {message:message, detail:detail});
+    });
+  } catch (error) {
+    ++failures;
+    log("EXCEPTION", {name:error.name, message:String(error), stack:error.stack});
+  }
+  var verdict = "MORPHOS-CE-STYLE:" + (failures ? "FAIL" : "PASS");
+  log(verdict, {checks:checks, failures:failures});
+  document.title = verdict;
+  document.getElementById("result").setAttribute("value", verdict);
+  if (/[?&]quit=1(?:&|$)/.test(document.location.search)) {
+    window.setTimeout(function() { Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit); }, 1000);
+  }
+}
+  ]]></script>
+</window>

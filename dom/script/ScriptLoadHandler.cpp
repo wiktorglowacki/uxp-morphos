@@ -9,7 +9,9 @@
 
 #include "ScriptLoadHandler.h"
 #include "ScriptLoader.h"
+#include "ScriptTrace.h"
 #include "nsContentUtils.h"
+#include "nsICacheInfoChannel.h"
 
 #include "mozilla/dom/EncodingUtils.h"
 
@@ -40,27 +42,43 @@ ScriptLoadHandler::OnIncrementalData(nsIIncrementalStreamLoader* aLoader,
                                      uint32_t *aConsumedLength)
 {
   if (mRequest->IsCanceled()) {
-    // If request cancelled, ignore any incoming data.
     *aConsumedLength = aDataLength;
     return NS_OK;
   }
 
-  if (!EnsureDecoder(aLoader, aData, aDataLength,
-                     /* aEndOfStream = */ false)) {
-    return NS_OK;
+  nsresult rv = NS_OK;
+  if (mRequest->IsUnknownDataType()) {
+    rv = EnsureKnownDataType(aLoader);
+    NS_ENSURE_SUCCESS(rv, rv);
   }
 
-  // Below we will/shall consume entire data chunk.
-  *aConsumedLength = aDataLength;
+  if (mRequest->IsSource()) {
+    if (!EnsureDecoder(aLoader, aData, aDataLength,
+                       /* aEndOfStream = */ false)) {
+      return NS_OK;
+    }
 
-  // Decoder has already been initialized. -- trying to decode all loaded bytes.
-  nsresult rv = TryDecodeRawData(aData, aDataLength,
-                                 /* aEndOfStream = */ false);
-  NS_ENSURE_SUCCESS(rv, rv);
+    *aConsumedLength = aDataLength;
+    rv = TryDecodeRawData(aData, aDataLength,
+                          /* aEndOfStream = */ false);
+    NS_ENSURE_SUCCESS(rv, rv);
 
-  // If SRI is required for this load, appending new bytes to the hash.
-  if (mSRIDataVerifier && NS_SUCCEEDED(mSRIStatus)) {
-    mSRIStatus = mSRIDataVerifier->Update(aDataLength, aData);
+    if (mSRIDataVerifier && NS_SUCCEEDED(mSRIStatus)) {
+      mSRIStatus = mSRIDataVerifier->Update(aDataLength, aData);
+    }
+  } else {
+    MOZ_ASSERT(mRequest->IsBytecode());
+    if (!mRequest->mScriptBytecode.append(aData, aDataLength)) {
+      return NS_ERROR_OUT_OF_MEMORY;
+    }
+
+    *aConsumedLength = aDataLength;
+    rv = MaybeDecodeSRI();
+    if (NS_FAILED(rv)) {
+      nsCOMPtr<nsIRequest> channelRequest;
+      aLoader->GetRequest(getter_AddRefs(channelRequest));
+      return channelRequest->Cancel(mScriptLoader->RestartLoad(mRequest));
+    }
   }
 
   return rv;
@@ -186,6 +204,61 @@ ScriptLoadHandler::EnsureDecoder(nsIIncrementalStreamLoader *aLoader,
   return true;
 }
 
+nsresult
+ScriptLoadHandler::MaybeDecodeSRI()
+{
+  if (!mSRIDataVerifier || mSRIDataVerifier->IsComplete() ||
+      NS_FAILED(mSRIStatus)) {
+    return NS_OK;
+  }
+
+  if (mRequest->mScriptBytecode.length() <=
+      mSRIDataVerifier->DataSummaryLength()) {
+    return NS_OK;
+  }
+
+  mSRIStatus = mSRIDataVerifier->ImportDataSummary(
+    mRequest->mScriptBytecode.length(), mRequest->mScriptBytecode.begin());
+  if (NS_FAILED(mSRIStatus)) {
+    return mSRIStatus;
+  }
+
+  mRequest->mBytecodeOffset = mSRIDataVerifier->DataSummaryLength();
+  return NS_OK;
+}
+
+nsresult
+ScriptLoadHandler::EnsureKnownDataType(nsIIncrementalStreamLoader* aLoader)
+{
+  MOZ_ASSERT(mRequest->IsUnknownDataType());
+  if (mRequest->IsLoadingSource()) {
+    mRequest->mDataType = ScriptLoadRequest::DataType::Source;
+    TRACE_FOR_TEST(mRequest->Element(), "scriptloader_load_source");
+    return NS_OK;
+  }
+
+  nsCOMPtr<nsIRequest> req;
+  nsresult rv = aLoader->GetRequest(getter_AddRefs(req));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsCOMPtr<nsICacheInfoChannel> cacheInfo(do_QueryInterface(req));
+  if (cacheInfo) {
+    nsAutoCString altDataType;
+    cacheInfo->GetAlternativeDataType(altDataType);
+    if (altDataType.Equals(nsContentUtils::JSBytecodeMimeType())) {
+      mRequest->mDataType = ScriptLoadRequest::DataType::Bytecode;
+      TRACE_FOR_TEST(mRequest->Element(), "scriptloader_load_bytecode");
+    } else {
+      mRequest->mDataType = ScriptLoadRequest::DataType::Source;
+      TRACE_FOR_TEST(mRequest->Element(), "scriptloader_load_source");
+    }
+  } else {
+    mRequest->mDataType = ScriptLoadRequest::DataType::Source;
+    TRACE_FOR_TEST(mRequest->Element(), "scriptloader_load_source");
+  }
+  return NS_OK;
+}
+
 NS_IMETHODIMP
 ScriptLoadHandler::OnStreamComplete(nsIIncrementalStreamLoader* aLoader,
                                     nsISupports* aContext,
@@ -193,22 +266,61 @@ ScriptLoadHandler::OnStreamComplete(nsIIncrementalStreamLoader* aLoader,
                                     uint32_t aDataLength,
                                     const uint8_t* aData)
 {
-  if (!mRequest->IsCanceled()) {
-    DebugOnly<bool> encoderSet =
-      EnsureDecoder(aLoader, aData, aDataLength, /* aEndOfStream = */ true);
-    MOZ_ASSERT(encoderSet);
-    DebugOnly<nsresult> rv = TryDecodeRawData(aData, aDataLength,
-                                              /* aEndOfStream = */ true);
+  // A replacement source channel now owns this request's state.
+  if (aStatus == NS_BINDING_RETARGETED) {
+    return NS_OK;
+  }
+  nsresult rv = NS_OK;
+  nsCOMPtr<nsIRequest> channelRequest;
+  aLoader->GetRequest(getter_AddRefs(channelRequest));
 
-    // If SRI is required for this load, appending new bytes to the hash.
-    if (mSRIDataVerifier && NS_SUCCEEDED(mSRIStatus)) {
-      mSRIStatus = mSRIDataVerifier->Update(aDataLength, aData);
+  if (!mRequest->IsCanceled() && NS_SUCCEEDED(aStatus)) {
+    if (mRequest->IsUnknownDataType()) {
+      rv = EnsureKnownDataType(aLoader);
+      NS_ENSURE_SUCCESS(rv, rv);
+    }
+
+    if (mRequest->IsSource()) {
+      DebugOnly<bool> encoderSet =
+        EnsureDecoder(aLoader, aData, aDataLength, /* aEndOfStream = */ true);
+      MOZ_ASSERT(encoderSet);
+      DebugOnly<nsresult> decodeRv = TryDecodeRawData(
+        aData, aDataLength, /* aEndOfStream = */ true);
+
+      if (mSRIDataVerifier && NS_SUCCEEDED(mSRIStatus)) {
+        mSRIStatus = mSRIDataVerifier->Update(aDataLength, aData);
+      }
+    } else {
+      MOZ_ASSERT(mRequest->IsBytecode());
+      if (!mRequest->mScriptBytecode.append(aData, aDataLength)) {
+        aStatus = NS_ERROR_OUT_OF_MEMORY;
+      } else {
+        rv = MaybeDecodeSRI();
+        if (NS_FAILED(rv)) {
+          return channelRequest->Cancel(mScriptLoader->RestartLoad(mRequest));
+        }
+
+        rv = SRICheckDataVerifier::DataSummaryLength(
+          mRequest->mScriptBytecode.length(), mRequest->mScriptBytecode.begin(),
+          &mRequest->mBytecodeOffset);
+        if (NS_FAILED(rv)) {
+          return channelRequest->Cancel(mScriptLoader->RestartLoad(mRequest));
+        }
+      }
     }
   }
 
-  // we have to mediate and use mRequest.
-  return mScriptLoader->OnStreamComplete(aLoader, mRequest, aStatus, mSRIStatus,
-                                         mBuffer, mSRIDataVerifier);
+  if (NS_SUCCEEDED(aStatus) && mRequest->IsSource() &&
+      nsContentUtils::IsBytecodeCacheEnabled()) {
+    mRequest->mCacheInfo = do_QueryInterface(channelRequest);
+  }
+
+  rv = mScriptLoader->OnStreamComplete(aLoader, mRequest, aStatus, mSRIStatus,
+                                       mBuffer, mSRIDataVerifier);
+  if (NS_FAILED(rv)) {
+    mRequest->mCacheInfo = nullptr;
+  }
+  return rv;
 }
 
 } // dom namespace

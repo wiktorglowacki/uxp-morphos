@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Firefox54 app locales on chrome windows (1340396)</title>
+<script src="chrome://mochikit/content/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="chrome://mochikit/content/tests/SimpleTest/test.css">
+<script>
+const service = Components.classes["@mozilla.org/intl/localeservice;1"]
+                          .getService(Components.interfaces.mozILocaleService);
+is(typeof window.getAppLocales, "function", "Chrome windows expose the locale bridge");
+let locales = window.getAppLocales();
+ok(locales.length > 0, "The bridge always supplies an app locale");
+is(JSON.stringify(locales), JSON.stringify(service.getAppLocales()),
+   "The bridge preserves the negotiated locale order");
+is(locales[0], service.getAppLocale(), "The first locale is the selected app locale");
+is(locales[locales.length - 1], "en-US", "The fallback locale is retained");
+ok(locales.every(locale => typeof locale === "string"), "Every locale is a DOM string");
+let again = window.getAppLocales();
+isnot(again, locales, "Every bridge call returns a fresh array");
+locales[0] = "test-invalid";
+is(window.getAppLocales()[0], again[0], "Mutating a returned array cannot change the cache");
+</script>

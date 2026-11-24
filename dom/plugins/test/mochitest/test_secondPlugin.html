@@ -62,6 +62,27 @@
         ok(!findMimeType("application/x-second-test"), "Should NOT have found a disabled MIME type named 'application/x-second-test'");
         ok(findMimeType("application/x-java-test"), "Should have found a click-to-play MIME type named 'application/x-java-test'");
 
+        // Mozilla bugs 1270366 and 1270364: named properties are hidden from
+        // enumeration, while numeric indexing and named lookup remain available.
+        function checkNamedProperty(object, name, expected) {
+          is(object[name], expected, "Named lookup remains available: " + name);
+          let descriptor = Object.getOwnPropertyDescriptor(object, name);
+          ok(descriptor, "Named own property exists: " + name);
+          is(descriptor.enumerable, false, "Named property is not enumerable: " + name);
+          is(Object.keys(object).indexOf(name), -1, "Object.keys excludes the name: " + name);
+          let names = [];
+          for (let key in object) names.push(key);
+          is(names.indexOf(name), -1, "for-in excludes the name: " + name);
+          ok(Object.getOwnPropertyDescriptor(object, "0").enumerable,
+             "Numeric index remains enumerable");
+        }
+        let testPlugin = navigator.plugins.namedItem("Test Plug-in");
+        ok(testPlugin, "A real test plugin is required for named property checks");
+        checkNamedProperty(navigator.plugins, "Test Plug-in", testPlugin);
+        let testType = navigator.mimeTypes.namedItem("application/x-test");
+        checkNamedProperty(navigator.mimeTypes, "application/x-test", testType);
+        checkNamedProperty(testPlugin, "application/x-test", testPlugin.namedItem("application/x-test"));
+
         SimpleTest.finish();
       }
     </script>

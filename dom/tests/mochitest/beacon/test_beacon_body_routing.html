@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Beacon body bytes, MIME types and Blob preflight</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<script src="file_beacon_body_routing.js"></script>
+<script>
+SimpleTest.waitForExplicitFinish();
+checkBeaconBodyRouting(function(value, message) { ok(value, message); }).then(
+  function() { SimpleTest.finish(); },
+  function(error) { ok(false, String(error)); SimpleTest.finish(); });
+</script>

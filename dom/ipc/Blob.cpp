@@ -2105,6 +2105,9 @@ public:
   virtual void
   GetType(nsAString& aType) override;
 
+  size_t
+  GetAllocationSize() const override;
+
   virtual uint64_t
   GetSerialNumber() const override;
 
@@ -2909,6 +2912,13 @@ BlobParent::
 RemoteBlobImpl::GetType(nsAString& aType)
 {
   mBlobImpl->GetType(aType);
+}
+
+size_t
+BlobParent::
+RemoteBlobImpl::GetAllocationSize() const
+{
+  return mBlobImpl->GetAllocationSize();
 }
 
 uint64_t

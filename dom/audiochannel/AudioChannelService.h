@@ -147,6 +147,13 @@ public:
   bool IsAudioChannelActive(nsPIDOMWindowOuter* aWindow, AudioChannel aChannel);
 
   /**
+   * Return true if the tab that aWindow belongs to has an audible agent
+   * (a media element or other source that is producing sound). Does not
+   * create the service or any per-window data.
+   */
+  static bool IsWindowActive(nsPIDOMWindowOuter* aWindow);
+
+  /**
    * Return true if there is a telephony channel active in this process
    * or one of its subprocesses.
    */

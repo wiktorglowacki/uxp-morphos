@@ -1462,7 +1462,12 @@ PluginInstanceChild::AnswerNPP_SetWindow(const NPRemoteWindow& aWindow)
     if (mPluginIface->setwindow)
         (void) mPluginIface->setwindow(&mData, &mWindow);
 #else
+#if defined(XP_MORPHOS)
+    // No NPAPI plugin windowing on MorphOS.
+    (void)aWindow;
+#else
 #  error Implement me for your OS
+#endif
 #endif
 
     return true;

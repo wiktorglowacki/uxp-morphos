@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fetch Headers value normalization</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<script src="file_headers_normalization.js"></script>
+<script>
+SimpleTest.waitForExplicitFinish();
+checkHeadersNormalization(Headers, function(value, message) { ok(value, message); });
+SimpleTest.finish();
+</script>

@@ -1,0 +1,17 @@
+<!DOCTYPE HTML>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Custom element CSSOM style attribute callbacks</title>
+  <script src="/tests/SimpleTest/SimpleTest.js"></script>
+  <script src="custom_element_style_tests.js"></script>
+  <link rel="stylesheet" href="/tests/SimpleTest/test.css">
+</head>
+<body>
+<script>
+runCustomElementStyleTests(window, (condition, message, detail) => {
+  ok(condition, message + (detail ? " " + JSON.stringify(detail) : ""));
+});
+</script>
+</body>
+</html>
