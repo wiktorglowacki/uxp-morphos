@@ -31,7 +31,11 @@
   #if defined(__osf__) && defined(__DECCXX)
     extern "C" int statvfs(const char *, struct statvfs *);
   #endif
+  #if !defined(XP_MORPHOS)
+  /* libnix has no statvfs; the ixemul header found by the probe cannot be
+   * mixed into a -noixemul build. */
   #include <sys/statvfs.h>
+  #endif
 #endif
 
 #ifdef HAVE_SYS_STATFS_H
@@ -43,14 +47,18 @@
 #endif
 
 #ifdef HAVE_SYS_MOUNT_H
+  #if !defined(XP_MORPHOS)
+  /* libnix's <sys/mount.h> needs <stdint.h> ahead of it, and none of the
+   * statfs features below are available anyway. */
   #include <sys/param.h>
   #include <sys/mount.h>
+  #endif
 #endif
 
-#if defined(HAVE_STATVFS64) && (!defined(LINUX) && !defined(__osf__))
+#if defined(HAVE_STATVFS64) && (!defined(LINUX) && !defined(__osf__) && !defined(XP_MORPHOS))
   #define STATFS statvfs64
   #define F_BSIZE f_frsize
-#elif defined(HAVE_STATVFS) && (!defined(LINUX) && !defined(__osf__))
+#elif defined(HAVE_STATVFS) && (!defined(LINUX) && !defined(__osf__) && !defined(XP_MORPHOS))
   #define STATFS statvfs
   #define F_BSIZE f_frsize
 #elif defined(HAVE_STATFS64)

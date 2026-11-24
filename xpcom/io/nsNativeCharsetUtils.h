@@ -29,6 +29,16 @@
 nsresult NS_CopyNativeToUnicode(const nsACString& aInput, nsAString& aOutput);
 nsresult NS_CopyUnicodeToNative(const nsAString& aInput, nsACString& aOutput);
 
+#ifdef XP_MORPHOS
+/**
+ * UTF-8 to the MorphOS system charset (charsets.library), for Intuition
+ * strings and native file names.  aSystem is always set: unrepresentable
+ * characters become '?', and without charsets.library it is aUTF8 unchanged.
+ * Returns true only when the conversion was exact.
+ */
+bool NS_MorphOSUTF8ToSystem(const nsACString& aUTF8, nsACString& aSystem);
+#endif
+
 /*
  * This function indicates whether the character encoding used in the file
  * system (more exactly what's used for |GetNativeFoo| and |SetNativeFoo|
@@ -41,7 +51,7 @@ nsresult NS_CopyUnicodeToNative(const nsAString& aInput, nsACString& aOutput);
 inline bool
 NS_IsNativeUTF8()
 {
-#ifdef XP_WIN
+#if defined(XP_WIN) || defined(XP_MORPHOS)
   return false;
 #else
   return true;

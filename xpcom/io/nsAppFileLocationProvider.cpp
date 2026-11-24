@@ -184,7 +184,7 @@ nsAppFileLocationProvider::GetFile(const char* aProp, bool* aPersistent,
   }
 #ifdef XP_UNIX
   else if (nsCRT::strcmp(aProp, NS_SYSTEM_PLUGINS_DIR) == 0) {
-#ifdef ENABLE_SYSTEM_EXTENSION_DIRS
+#if defined(ENABLE_SYSTEM_EXTENSION_DIRS) && !defined(XP_MORPHOS)
     static const char* const sysLPlgDir =
 #if defined(HAVE_USR_LIB64_DIR) && defined(__LP64__)
       "/usr/lib64/mozilla/plugins";

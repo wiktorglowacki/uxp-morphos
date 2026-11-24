@@ -1,0 +1,98 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="MorphOS SQLite process-lock regression" width="900" height="420"
+        onload="runTests()">
+  <description id="result" value="Running actual two-connection SQLite checks..."/>
+  <script type="application/javascript"><![CDATA[
+function runTests() {
+  var Cc = Components.classes, Ci = Components.interfaces;
+  var service = Cc["@mozilla.org/storage/service;1"].getService(Ci.mozIStorageService);
+  var report = [], passed = false, phase = "start";
+  var a = null, b = null, c = null, database = null;
+  function file(path) {
+    var item = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    item.initWithPath(path);
+    return item;
+  }
+  function exec(db, sql) {
+    db.executeSimpleSQL(sql);
+  }
+  function read(db) {
+    var statement = db.createStatement("SELECT value FROM test");
+    try {
+      if (!statement.executeStep()) throw new Error("Missing test row");
+      return statement.getInt64(0);
+    } finally {
+      statement.finalize();
+    }
+  }
+  function closeConnections() {
+    [c, b, a].forEach(function(db) {
+      if (!db) return;
+      try { exec(db, "ROLLBACK"); } catch (ignored) {}
+      try { db.close(); } catch (error) { report.push("CLOSE " + error); }
+    });
+    c = b = a = null;
+    if (database) {
+      try { if (database.exists()) database.remove(false); } catch (error) {
+        report.push("CLEANUP " + error);
+      }
+      database = null;
+    }
+  }
+  try {
+    ["RAM:", "SYS:", "Work:"].forEach(function(root) {
+      phase = root + " open private-cache connections";
+      database = file(root + "pf-sqlite-process-locks-" + Date.now() + ".sqlite");
+      a = service.openUnsharedDatabase(database);
+      exec(a, "PRAGMA journal_mode=DELETE");
+      exec(a, "PRAGMA locking_mode=NORMAL");
+      exec(a, "PRAGMA busy_timeout=0");
+      exec(a, "CREATE TABLE test(value INTEGER)");
+      exec(a, "INSERT INTO test VALUES(0)");
+      b = service.openUnsharedDatabase(database);
+      exec(b, "PRAGMA journal_mode=DELETE");
+      exec(b, "PRAGMA locking_mode=NORMAL");
+      exec(b, "PRAGMA busy_timeout=0");
+      for (var cycle = 0; cycle < 12; cycle++) {
+        phase = root + " cycle=" + cycle + " A read";
+        exec(a, "BEGIN");
+        if (read(a) !== cycle) throw new Error("A read wrong value");
+        phase = root + " cycle=" + cycle + " B read";
+        exec(b, "BEGIN");
+        if (read(b) !== cycle) throw new Error("B read wrong value");
+        phase = root + " cycle=" + cycle + " A ends read but remains open";
+        exec(a, "COMMIT");
+        phase = root + " cycle=" + cycle + " B sole reader UPDATE";
+        exec(b, "UPDATE test SET value=value+1");
+        phase = root + " cycle=" + cycle + " B final COMMIT";
+        exec(b, "COMMIT");
+        phase = root + " cycle=" + cycle + " C opens while A remains open";
+        c = service.openUnsharedDatabase(database);
+        exec(c, "PRAGMA busy_timeout=0");
+        if (read(c) !== cycle + 1) throw new Error("C read wrong committed value");
+        c.close(); c = null;
+      }
+      report.push("PASS " + root + " 12 two-reader handoffs, sole-reader writes, final unlocks and C reopens");
+      closeConnections();
+    });
+    passed = true;
+  } catch (error) {
+    report.push("FAIL phase=" + phase + " " + error + " " + (error.stack || ""));
+    if (a) report.push("A lastError=" + a.lastError + " " + a.lastErrorString);
+    if (b) report.push("B lastError=" + b.lastError + " " + b.lastErrorString);
+  } finally {
+    closeConnections();
+  }
+  report.push(passed ? "MORPHOS-SQLITE-PROCESS-LOCKS:PASS" : "MORPHOS-SQLITE-PROCESS-LOCKS:FAIL");
+  var text = report.join("\n") + "\n";
+  document.title = passed ? "MORPHOS-SQLITE-PROCESS-LOCKS:PASS" : "MORPHOS-SQLITE-PROCESS-LOCKS:FAIL";
+  document.getElementById("result").setAttribute("value", text);
+  dump(text);
+  var output = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+  output.init(file("XFER:sqlite-process-locks.txt"), 0x02 | 0x08 | 0x20, 0o600, 0);
+  output.write(text, text.length);
+  output.close();
+}
+  ]]></script>
+</window>

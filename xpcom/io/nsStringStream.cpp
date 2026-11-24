@@ -53,14 +53,6 @@ public:
     Clear();
   }
 
-  explicit nsStringInputStream(const nsStringInputStream& aOther)
-    : mOffset(aOther.mOffset)
-  {
-    // Use Assign() here because we don't want the life of the clone to be
-    // dependent on the life of the original stream.
-    mData.Assign(aOther.mData);
-  }
-
 private:
   ~nsStringInputStream()
   {
@@ -139,7 +131,10 @@ nsStringInputStream::GetData(nsACString& data)
 NS_IMETHODIMP
 nsStringInputStream::SetData(const nsACString& aData)
 {
-  mData.Assign(aData);
+  if (NS_WARN_IF(!mData.Assign(aData, fallible))) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
+
   mOffset = 0;
   return NS_OK;
 }
@@ -161,7 +156,11 @@ nsStringInputStream::SetData(const char* aData, int32_t aDataLen)
   if (NS_WARN_IF(!aData)) {
     return NS_ERROR_INVALID_ARG;
   }
-  mData.Assign(aData, aDataLen);
+
+  if (NS_WARN_IF(!mData.Assign(aData, aDataLen, fallible))) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
+
   mOffset = 0;
   return NS_OK;
 }
@@ -383,7 +382,15 @@ nsStringInputStream::GetCloneable(bool* aCloneableOut)
 NS_IMETHODIMP
 nsStringInputStream::Clone(nsIInputStream** aCloneOut)
 {
-  RefPtr<nsIInputStream> ref = new nsStringInputStream(*this);
+  RefPtr<nsStringInputStream> ref = new nsStringInputStream();
+  nsresult rv = ref->SetData(mData);
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return rv;
+  }
+
+  // mOffset is overwritten by SetData().
+  ref->mOffset = mOffset;
+
   ref.forget(aCloneOut);
   return NS_OK;
 }
@@ -429,7 +436,10 @@ NS_NewCStringInputStream(nsIInputStream** aStreamResult,
 
   RefPtr<nsStringInputStream> stream = new nsStringInputStream();
 
-  stream->SetData(aStringToRead);
+  nsresult rv = stream->SetData(aStringToRead);
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return rv;
+  }
 
   stream.forget(aStreamResult);
   return NS_OK;

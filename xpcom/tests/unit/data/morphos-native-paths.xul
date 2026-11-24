@@ -1,0 +1,111 @@
+<?xml version="1.0"?>
+<!-- VM-only: register this directory as a disposable chrome package and use
+     its chrome URI as toolkit.defaultChromeURI. File XUL lacks privileges. -->
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="MorphOS native path regression" width="780" height="320"
+        onload="runTests()">
+  <description id="result" value="Running native path and command-line URI checks..."/>
+  <script type="application/javascript"><![CDATA[
+function runTests() {
+  var Cc = Components.classes, Ci = Components.interfaces;
+  var report = [], cleanup = [];
+  function check(value, message) {
+    if (!value) throw new Error(message);
+    report.push("PASS " + message);
+  }
+  function file(path) {
+    var item = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    item.initWithPath(path);
+    return item;
+  }
+  var passed = false;
+  try {
+    ["RAM:", "SYS:", "Work:"].forEach(function(volume) {
+      var root = file(volume), child = file(volume + "pf-path-child");
+      check(root.parent === null, volume + " has no parent");
+      check(child.parent.path === volume, "root child parent keeps " + volume);
+      check(child.leafName === "pf-path-child", "root child leaf excludes volume");
+      child.leafName = "pf-path-renamed";
+      check(child.path === volume + "pf-path-renamed", "setLeafName keeps volume");
+      root.append("pf-path-appended");
+      check(root.path === volume + "pf-path-appended", "append does not add slash after volume");
+      check(file(volume).contains(root), "volume contains its root child");
+      check(!file(volume + "pf-path-app").contains(root), "contains respects component boundary");
+    });
+    var base = "pf-compat-paths-" + Date.now();
+    var original = file("RAM:" + base);
+    original.create(Ci.nsIFile.NORMAL_FILE_TYPE, 0o600);
+    cleanup.push(original);
+    original.moveTo(null, base + "-moved");
+    check(original.path === "RAM:" + base + "-moved" && original.exists(),
+          "moveTo(null, name) renames a volume root child");
+    original.copyTo(file("RAM:"), base + "-copy");
+    var copy = file("RAM:" + base + "-copy");
+    cleanup.push(copy);
+    check(copy.exists(), "copyTo(volume root, name) creates the requested root child");
+    var parent = file("RAM:" + base + "-dir");
+    parent.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+    cleanup.push(parent);
+    original.moveTo(parent, "inside");
+    check(original.path === "RAM:" + base + "-dir/inside" && original.exists(),
+          "moveTo directory keeps normal child separators");
+    check(original.parent.path === parent.path, "nested parent matches directory");
+    original.normalize();
+    check(original.exists() && original.leafName === "inside", "normalize names an existing regular file");
+    parent.normalize();
+    check(parent.exists() && parent.isDirectory(), "normalize names a directory");
+    var io = Cc["@mozilla.org/network/io-service;1"].getService(Ci.nsIIOService);
+    var commandLine = Cc["@mozilla.org/toolkit/command-line;1"]
+                        .createInstance(Ci.nsICommandLine);
+    // Resolve only: none of these URI checks opens a network connection.
+    [
+      ["http://example.invalid/watch?v=aqz-KE-bpKQ", "http://example.invalid/watch?v=aqz-KE-bpKQ"],
+      ["HtTp://example.invalid/watch?v=aqz-KE-bpKQ", "http://example.invalid/watch?v=aqz-KE-bpKQ"],
+      ["https://example.invalid/watch?v=aqz-KE-bpKQ", "https://example.invalid/watch?v=aqz-KE-bpKQ"],
+      ["HtTpS://example.invalid/watch?v=aqz-KE-bpKQ", "https://example.invalid/watch?v=aqz-KE-bpKQ"],
+      ["about:blank", "about:blank"],
+      ["data:text/plain,native-uri-check", "data:text/plain,native-uri-check"]
+    ].forEach(function(pair) {
+      check(commandLine.resolveURI(pair[0]).spec === pair[1],
+            "resolveURI preserves registered URI " + pair[0]);
+    });
+    var fileURI = io.newFileURI(original);
+    check(commandLine.resolveURI(fileURI.spec).QueryInterface(Ci.nsIFileURL).file.equals(original),
+          "resolveURI round-trips an existing file URI");
+    check(commandLine.resolveURI("RAM:" + base + "-dir/inside")
+            .QueryInterface(Ci.nsIFileURL).file.equals(original),
+          "resolveURI preserves an existing RAM: file");
+    var programDir = file("PROGDIR:");
+    programDir.normalize();
+    check(programDir.exists() && programDir.isDirectory() &&
+          commandLine.resolveURI("PROGDIR:").QueryInterface(Ci.nsIFileURL).file.equals(programDir),
+          "resolveURI preserves the existing PROGDIR: directory");
+    var malformedRejected = false;
+    try { commandLine.resolveURI("https://["); } catch (error) { malformedRejected = true; }
+    check(malformedRejected, "resolveURI rejects a malformed registered URI");
+    var invalid = file("RAM:" + base);
+    var rejected = false;
+    try { invalid.leafName = "SYS:injected"; } catch (error) { rejected = true; }
+    check(rejected, "leaf replacement rejects a volume injection");
+    passed = true;
+  } catch (error) {
+    report.push("FAIL " + error + " " + (error.stack || ""));
+  } finally {
+    cleanup.reverse().forEach(function(item) {
+      try { if (item.exists()) item.remove(true); } catch (error) {
+        report.push("CLEANUP " + error);
+      }
+    });
+  }
+  report.push(passed ? "MORPHOS-NATIVE-PATHS:PASS" : "MORPHOS-NATIVE-PATHS:FAIL");
+  var text = report.join("\n") + "\n";
+  document.title = passed ? "MORPHOS-NATIVE-PATHS:PASS" : "MORPHOS-NATIVE-PATHS:FAIL";
+  document.getElementById("result").setAttribute("value", text);
+  dump(text);
+  var output = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+  output.init(file("XFER:compat-paths.txt"), 0x02 | 0x08 | 0x20, 0o600, 0);
+  output.write(text, text.length);
+  output.close();
+}
+  ]]></script>
+</window>

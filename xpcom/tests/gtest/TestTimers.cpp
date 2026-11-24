@@ -137,6 +137,35 @@ TEST(Timers, TargetedTimers)
   ASSERT_EQ(notifiedThread, testThread);
 }
 
+TEST(Timers, ReinitializeReplacesCallback)
+{
+  AutoCreateAndDestroyReentrantMonitor newMon;
+  AutoTestThread testThread;
+  ASSERT_TRUE(testThread);
+
+  nsCOMPtr<nsITimer> timer = do_CreateInstance(NS_TIMER_CONTRACTID);
+  ASSERT_TRUE(timer);
+  ASSERT_TRUE(NS_SUCCEEDED(timer->SetTarget(testThread)));
+
+  nsCOMPtr<nsITimerCallback> oldCallback = new TimerCallback(nullptr, nullptr);
+  ASSERT_TRUE(NS_SUCCEEDED(timer->InitWithCallback(
+    oldCallback, 60000, nsITimer::TYPE_ONE_SHOT)));
+
+  nsIThread* notifiedThread = nullptr;
+  nsCOMPtr<nsITimerCallback> newCallback = new TimerCallback(&notifiedThread, newMon);
+  ASSERT_TRUE(NS_SUCCEEDED(timer->InitWithCallback(
+    newCallback, 0, nsITimer::TYPE_ONE_SHOT)));
+
+  ReentrantMonitorAutoEnter mon(*newMon);
+  PRIntervalTime start = PR_IntervalNow();
+  while (!notifiedThread &&
+         PR_IntervalToMilliseconds(PR_IntervalNow() - start) < 10000) {
+    mon.Wait(PR_MillisecondsToInterval(10));
+  }
+  timer->Cancel();
+  ASSERT_EQ(notifiedThread, testThread);
+}
+
 TEST(Timers, TimerWithStoppedTarget)
 {
   AutoTestThread testThread;

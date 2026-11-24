@@ -7,6 +7,7 @@
 #include "mozilla/IncrementalTokenizer.h"
 #include "mozilla/Unused.h"
 #include "gtest/gtest.h"
+#include <cstring>
 
 using namespace mozilla;
 
@@ -1130,4 +1131,60 @@ TEST(Tokenizer, IncrementalBuffering2)
   EXPECT_TRUE(test == 4);
   i.FinishInput();
   EXPECT_TRUE(test == 6);
+}
+
+TEST(Tokenizer, RecordAndReadUntil)
+{
+  typedef TokenizerBase::Token Token;
+
+  Tokenizer t("aaaa,bbbb");
+  t.SkipWhites();
+  nsDependentCSubstring subject;
+
+  EXPECT_TRUE(t.ReadUntil(mozilla::Tokenizer::Token::Char(','), subject));
+  EXPECT_FALSE(t.CheckChar(','));
+  EXPECT_TRUE(subject.Length() == 4);
+  EXPECT_TRUE(subject == "aaaa");
+
+  EXPECT_FALSE(t.ReadUntil(mozilla::Tokenizer::Token::Char(','), subject));
+  EXPECT_TRUE(subject.Length() == 4);
+  EXPECT_TRUE(subject == "bbbb");
+
+  EXPECT_FALSE(t.ReadUntil(mozilla::Tokenizer::Token::Char(','), subject));
+  EXPECT_TRUE(subject.Length() == 0);
+
+  EXPECT_TRUE(t.CheckEOF());
+}
+
+TEST(Tokenizer, ReadUntilPreservesOuterRecord)
+{
+  Tokenizer t("first,second");
+  nsDependentCSubstring part, whole;
+  t.Record();
+  EXPECT_TRUE(t.ReadUntil(Tokenizer::Token::Char(','), part));
+  EXPECT_TRUE(part == "first");
+  EXPECT_FALSE(t.ReadUntil(Tokenizer::Token::Char(','), part));
+  EXPECT_TRUE(part == "second");
+  t.Claim(whole, Tokenizer::INCLUDE_LAST);
+  EXPECT_TRUE(whole == "first,second");
+  EXPECT_TRUE(t.CheckEOF());
+}
+
+TEST(Tokenizer, ReadUntilMalformedAndFinalInputTerminates)
+{
+  // Mirror comma-list consumers without allowing an EOF regression to hang.
+  const char* inputs[] = {
+    "", "one", "one,", ",", "one,two", " , , ", "[broken", "https://", "a:b:c"
+  };
+  for (const char* input : inputs) {
+    Tokenizer t(input);
+    uint32_t remaining = std::strlen(input) + 2;
+    while (!t.CheckEOF()) {
+      ASSERT_GT(remaining, 0U);
+      --remaining;
+      t.SkipWhites();
+      nsDependentCSubstring part;
+      Unused << t.ReadUntil(Tokenizer::Token::Char(','), part);
+    }
+  }
 }

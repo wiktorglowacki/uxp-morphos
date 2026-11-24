@@ -68,6 +68,9 @@ nsresultForErrno(int aErr)
     case ENOEXEC:  /*     Executable file format error. */
       return NS_ERROR_FILE_EXECUTION_FAILED;
     case ENOENT:
+#if defined(XP_MORPHOS) && defined(ENXIO)
+    case ENXIO: /* libnix: ERROR_DEVICE_NOT_MOUNTED, ERROR_NO_DISK */
+#endif
       return NS_ERROR_FILE_TARGET_DOES_NOT_EXIST;
     case ENOTDIR:
       return NS_ERROR_FILE_DESTINATION_NOT_DIR;

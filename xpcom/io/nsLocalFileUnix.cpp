@@ -48,6 +48,14 @@
 #include "private/pprio.h"
 #include "prlink.h"
 
+#ifdef XP_MORPHOS
+#include "mozilla/MorphOSDiskSpace.h"
+#include "mozilla/MorphOSCompat.h"
+#include "mozilla/Atomics.h"
+#include "mozilla/HashFunctions.h"
+#include <algorithm>
+#endif
+
 #ifdef MOZ_WIDGET_GTK
 #include "nsIGIOService.h"
 #endif
@@ -282,6 +290,86 @@ nsLocalFile::Clone(nsIFile** aFile)
   return NS_OK;
 }
 
+#ifdef XP_MORPHOS
+/* Diagnostic only: something asked DOS for a volume called ".K8" ("Please
+ * insert volume .K8 in any drive").  A path with no ':' is relative to the
+ * current directory, and one whose volume part starts with '.' names a volume
+ * that does not exist; both are reported once per distinct path, at most 20
+ * lines of each kind per run, to the trace ring and bluefox-paths.log.
+ * A volume part that cannot be a DOS name (byte < 0x20, 0x7f or '/' before the
+ * ':', or more than 107 bytes) is a third kind; InitWithNativePath refuses those.
+ * caller= is who called InitWithNativePath and guard= the run-time address of
+ * MorphOSPathIsSafe, the same anchor as in the "dos-guard:" lines.
+ * Any thread may get here; a race costs a duplicate line at worst. */
+static bool
+VolumePartIsMalformed(const nsCString& aPath, int32_t aColon)
+{
+  if (aColon > 107) {
+    return true;  // longer than a DOS name; the same rule as MorphOSPathIsSafe
+  }
+  for (int32_t i = 0; i < aColon; ++i) {
+    unsigned char c = static_cast<unsigned char>(aPath[i]);
+    // 0x80-0xff pass: native paths are UTF-8 here, DOS judges the name.
+    if (c < 0x20 || c == 0x7f || c == '/') {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void
+ReportSuspectPath(const nsACString& aGiven, const nsCString& aPath,
+                  int32_t aColon, void* aCaller)
+{
+  int kind;
+  if (aColon < 0) {
+    kind = 0;
+  } else if (VolumePartIsMalformed(aPath, aColon)) {
+    kind = 2;
+  } else if (aPath.First() == '.') {
+    kind = 1;
+  } else {
+    return;
+  }
+  static const uint32_t kMax = 20;
+  static uint32_t sSeen[3][kMax];
+  static mozilla::Atomic<uint32_t> sCount[3];
+  uint32_t count = std::min<uint32_t>(sCount[kind], kMax);
+  if (count == kMax) {
+    return;
+  }
+  uint32_t hash = mozilla::HashString(aPath.get(), aPath.Length());
+  for (uint32_t i = 0; i < count; ++i) {
+    if (sSeen[kind][i] == hash) {
+      return;
+    }
+  }
+  uint32_t slot = sCount[kind]++;
+  if (slot >= kMax) {
+    return;
+  }
+  sSeen[kind][slot] = hash;
+  // Trace ring plus one line appended to bluefox-paths.log in
+  // $MOZ_MORPHOS_LOG_DIR or PROGDIR:, opened and closed per line.
+  // Kind 2 is refused by the caller only while the path guard is on.
+  const char* const kKinds[] = {
+    "no volume", "volume starts with '.'",
+    MorphOSPathGuardEnabled() ? "refused, volume is not a DOS name"
+                              : "volume is not a DOS name (guard off, not refused)"
+  };
+  char hex[3 * 16 + 1] = "";
+  for (uint32_t i = 0; i < 16 && i < aPath.Length(); ++i) {
+    snprintf(hex + 3 * i, 4, "%02x ", static_cast<unsigned char>(aPath[i]));
+  }
+  MorphOSTraceFile("bluefox-paths.log",
+                   "nsLocalFile: %s path=[%.70s] given=[%.70s] bytes=%s"
+                   "caller=%p guard=%p",
+                   kKinds[kind], aPath.get(),
+                   PromiseFlatCString(aGiven).get(), hex, aCaller,
+                   (void*)&MorphOSPathIsSafe);
+}
+#endif
+
 NS_IMETHODIMP
 nsLocalFile::InitWithNativePath(const nsACString& aFilePath)
 {
@@ -300,11 +388,41 @@ nsLocalFile::InitWithNativePath(const nsACString& aFilePath)
       mPath.Append(Substring(aFilePath, 1, aFilePath.Length() - 1));
     }
   } else {
+#if defined(XP_MORPHOS)
+    /* MorphOS native paths are DOS-style (volume:dir/file, no leading '/'),
+     * so only an empty path is unrecognised.
+     * File URLs are generated as file:///XFER:dir/file (see
+     * net_GetURLSpecFromActualFile), so the URL path's leading '/' has to be
+     * removed again for such a URL to name the same file. */
+    if (aFilePath.IsEmpty()) {
+      return NS_ERROR_FILE_UNRECOGNIZED_PATH;
+    }
+    if (aFilePath.Length() > 1 && aFilePath.First() == '/' &&
+        aFilePath.CharAt(1) != '/') {
+      mPath = Substring(aFilePath, 1, aFilePath.Length() - 1);
+    } else {
+      mPath = aFilePath;
+    }
+#else
     if (aFilePath.IsEmpty() || aFilePath.First() != '/') {
       return NS_ERROR_FILE_UNRECOGNIZED_PATH;
     }
     mPath = aFilePath;
+#endif
   }
+
+#ifdef XP_MORPHOS
+  {
+    int32_t colon = mPath.FindChar(':');
+    ReportSuspectPath(aFilePath, mPath, colon, __builtin_return_address(0));
+    /* The bytes before the first ':' are what DOS asks the user to insert.  A
+     * byte below 0x20, 0x7f or a '/' there is not a volume name: this is not a path. */
+    if (MorphOSPathGuardEnabled() && VolumePartIsMalformed(mPath, colon)) {
+      mPath.Truncate();
+      return NS_ERROR_FILE_UNRECOGNIZED_PATH;
+    }
+  }
+#endif
 
   // trim off trailing slashes
   ssize_t len = mPath.Length();
@@ -423,6 +541,14 @@ static int
 do_create(const char* aPath, int aFlags, mode_t aMode, PRFileDesc** aResult)
 {
   *aResult = PR_Open(aPath, aFlags, aMode);
+#ifdef XP_MORPHOS
+  if (!*aResult) {
+    /* libnix's open() writes -1 into errno when its __seterrno() cannot map
+     * the dos.library code, and nsresultForErrno() turns anything unknown
+     * into a generic (sometimes stale-looking) failure. */
+    MorphOSFixErrnoAfterFailure();
+  }
+#endif
   return *aResult ? 0 : -1;
 }
 
@@ -430,7 +556,13 @@ static int
 do_mkdir(const char* aPath, int aFlags, mode_t aMode, PRFileDesc** aResult)
 {
   *aResult = nullptr;
-  return mkdir(aPath, aMode);
+  int rv = mkdir(aPath, aMode);
+#ifdef XP_MORPHOS
+  if (rv == -1) {
+    MorphOSFixErrnoAfterFailure();
+  }
+#endif
+  return rv;
 }
 
 nsresult
@@ -445,6 +577,20 @@ nsLocalFile::CreateAndKeepOpen(uint32_t aType, int aFlags,
     (aType == NORMAL_FILE_TYPE) ? do_create : do_mkdir;
 
   int result = createFunc(mPath.get(), aFlags, aPermissions, aResult);
+#ifdef XP_MORPHOS
+  /* A directory that is already there is not a failure: mkdir() means "make
+   * sure this directory exists", and POSIX answers EEXIST.  On a write-
+   * protected volume dos.library answers ERROR_WRITE_PROTECTED instead (which
+   * libnix turns into EROFS, i.e. NS_ERROR_FILE_READ_ONLY), so
+   * FileUtils.getDir(..., true) threw for the application directory on a CD
+   * and the AddonManager reported "startup failed: ... (NS_ERROR_FILE_READ_ONLY)
+   * [nsIFile.create]" before it initialised.  CreateAllAncestors below already
+   * normalises the same way for the ancestors it creates. */
+  if (result == -1 && aType == DIRECTORY_TYPE && errno != EEXIST &&
+      MorphOSPathIsDirectory(mPath.get())) {
+    errno = EEXIST;
+  }
+#endif
   if (result == -1 && errno == ENOENT) {
     /*
      * If we failed because of missing ancestor components, try to create
@@ -518,6 +664,9 @@ nsLocalFile::AppendNative(const nsACString& aFragment)
 NS_IMETHODIMP
 nsLocalFile::AppendRelativeNativePath(const nsACString& aFragment)
 {
+#ifdef XP_MORPHOS
+  CHECK_mPath();
+#endif
   if (aFragment.IsEmpty()) {
     return NS_OK;
   }
@@ -526,8 +675,17 @@ nsLocalFile::AppendRelativeNativePath(const nsACString& aFragment)
   if (aFragment.First() == '/') {
     return NS_ERROR_FILE_UNRECOGNIZED_PATH;
   }
+#ifdef XP_MORPHOS
+  if (aFragment.FindChar(':') != kNotFound) {
+    return NS_ERROR_FILE_UNRECOGNIZED_PATH;
+  }
+#endif
 
-  if (!mPath.EqualsLiteral("/")) {
+  if (!mPath.EqualsLiteral("/")
+#ifdef XP_MORPHOS
+      && mPath.Last() != ':'
+#endif
+     ) {
     mPath.Append('/');
   }
   mPath.Append(aFragment);
@@ -565,7 +723,11 @@ nsLocalFile::LocateNativeLeafName(nsACString::const_iterator& aBegin,
   nsACString::const_iterator stop = aBegin;
   --stop;
   while (--it != stop) {
-    if (*it == '/') {
+    if (*it == '/'
+#ifdef XP_MORPHOS
+        || *it == ':'
+#endif
+       ) {
       aBegin = ++it;
       return;
     }
@@ -586,6 +748,12 @@ nsLocalFile::GetNativeLeafName(nsACString& aLeafName)
 NS_IMETHODIMP
 nsLocalFile::SetNativeLeafName(const nsACString& aLeafName)
 {
+#ifdef XP_MORPHOS
+  if (aLeafName.FindChar(':') != kNotFound ||
+      aLeafName.FindChar('/') != kNotFound) {
+    return NS_ERROR_FILE_UNRECOGNIZED_PATH;
+  }
+#endif
   nsACString::const_iterator begin, end;
   LocateNativeLeafName(begin, end);
   mPath.Replace(begin.get() - mPath.get(), Distance(begin, end), aLeafName);
@@ -612,6 +780,9 @@ nsLocalFile::GetNativeTargetPathName(nsIFile* aNewParent,
       return rv;
     }
     aNewParent = oldParent.get();
+    if (!aNewParent) {
+      return NS_ERROR_FILE_INVALID_PATH;
+    }
   } else {
     // check to see if our target directory exists
     bool targetExists;
@@ -650,7 +821,12 @@ nsLocalFile::GetNativeTargetPathName(nsIFile* aNewParent,
     return rv;
   }
 
-  aResult = dirName + NS_LITERAL_CSTRING("/") + Substring(nameBegin, nameEnd);
+  aResult = dirName;
+#ifdef XP_MORPHOS
+  if (dirName.Last() != ':')
+#endif
+    aResult.Append('/');
+  aResult.Append(Substring(nameBegin, nameEnd));
   return NS_OK;
 }
 
@@ -1035,31 +1211,39 @@ nsLocalFile::Remove(bool aRecursive)
   }
 
   if (aRecursive) {
-    nsDirEnumeratorUnix* dir = new nsDirEnumeratorUnix();
+    // The enumerator keeps the directory open, and MorphOS refuses to delete
+    // an open directory (dos.library DeleteFile -> ERROR_OBJECT_IN_USE): it
+    // must go out of scope before the rmdir() below, or removing a non-empty
+    // directory fails.  The startup cache is where that showed up --
+    // RemoveComponentRegistries() could not clear <profile>/startupCache, so
+    // every start invalidated the whole startup cache.
+    {
+      nsDirEnumeratorUnix* dir = new nsDirEnumeratorUnix();
 
-    nsCOMPtr<nsISimpleEnumerator> dirRef(dir); // release on exit
+      nsCOMPtr<nsISimpleEnumerator> dirRef(dir); // release on exit
 
-    rv = dir->Init(this, false);
-    if (NS_FAILED(rv)) {
-      return rv;
-    }
-
-    bool more;
-    while (dir->HasMoreElements(&more), more) {
-      nsCOMPtr<nsISupports> item;
-      rv = dir->GetNext(getter_AddRefs(item));
-      if (NS_FAILED(rv)) {
-        return NS_ERROR_FAILURE;
-      }
-
-      nsCOMPtr<nsIFile> file = do_QueryInterface(item, &rv);
-      if (NS_FAILED(rv)) {
-        return NS_ERROR_FAILURE;
-      }
-      rv = file->Remove(aRecursive);
-
+      rv = dir->Init(this, false);
       if (NS_FAILED(rv)) {
         return rv;
+      }
+
+      bool more;
+      while (dir->HasMoreElements(&more), more) {
+        nsCOMPtr<nsISupports> item;
+        rv = dir->GetNext(getter_AddRefs(item));
+        if (NS_FAILED(rv)) {
+          return NS_ERROR_FAILURE;
+        }
+
+        nsCOMPtr<nsIFile> file = do_QueryInterface(item, &rv);
+        if (NS_FAILED(rv)) {
+          return NS_ERROR_FAILURE;
+        }
+        rv = file->Remove(aRecursive);
+
+        if (NS_FAILED(rv)) {
+          return rv;
+        }
       }
     }
   }
@@ -1305,7 +1489,14 @@ nsLocalFile::GetDiskSpaceAvailable(int64_t* aDiskSpaceAvailable)
 
   // These systems have the operations necessary to check disk space.
 
-#ifdef STATFS
+#if defined(XP_MORPHOS)
+  CHECK_mPath();
+  if (MorphOSGetDiskSpaceAvailable(mPath.get(), aDiskSpaceAvailable) < 0) {
+    return NSRESULT_FOR_ERRNO();
+  }
+  return NS_OK;
+
+#elif defined(STATFS)
 
   // check to make sure that mPath is properly initialized
   CHECK_mPath();
@@ -1395,7 +1586,11 @@ nsLocalFile::GetParent(nsIFile** aParent)
   *aParent = nullptr;
 
   // if '/' we are at the top of the volume, return null
-  if (mPath.EqualsLiteral("/")) {
+  if (mPath.EqualsLiteral("/")
+#ifdef XP_MORPHOS
+      || mPath.Last() == ':'
+#endif
+     ) {
     return  NS_OK;
   }
 
@@ -1403,6 +1598,14 @@ nsLocalFile::GetParent(nsIFile** aParent)
   char* buffer = mPath.BeginWriting();
   // find the last significant slash in buffer
   char* slashp = strrchr(buffer, '/');
+#ifdef XP_MORPHOS
+  if (!slashp) {
+    char* volume = strrchr(buffer, ':');
+    if (volume) {
+      slashp = volume + 1;
+    }
+  }
+#endif
   NS_ASSERTION(slashp, "non-canonical path?");
   if (!slashp) {
     return NS_ERROR_FILE_INVALID_PATH;
@@ -1457,6 +1660,19 @@ nsLocalFile::IsWritable(bool* aResult)
   if (NS_WARN_IF(!aResult)) {
     return NS_ERROR_INVALID_ARG;
   }
+
+#ifdef XP_MORPHOS
+  /* libnix's access(W_OK) only reads the object's owner protection bits, so it
+   * reports every path on a write-protected volume (a CD, an ISO-mounted
+   * package) as writable while writes fail with ERROR_WRITE_PROTECTED.  Ask
+   * dos.library instead; fall back to access() when the path cannot be
+   * examined, so the error mapping below is unchanged. */
+  int writable = MorphOSPathIsWritable(mPath.get());
+  if (writable >= 0) {
+    *aResult = (writable != 0);
+    return NS_OK;
+  }
+#endif
 
   *aResult = (access(mPath.get(), W_OK) == 0);
   if (*aResult || errno == EACCES) {
@@ -1708,7 +1924,11 @@ nsLocalFile::Contains(nsIFile* aInFile, bool* aResult)
   if (strncmp(mPath.get(), inPath.get(), len) == 0) {
     // Now make sure that the |aInFile|'s path has a separator at len,
     // which implies that it has more components after len.
-    if (inPath[len] == '/') {
+    if (inPath[len] == '/'
+#ifdef XP_MORPHOS
+        || (mPath.Last() == ':' && inPath.Length() > size_t(len))
+#endif
+       ) {
       *aResult = true;
     }
   }
@@ -2061,7 +2281,31 @@ NS_NewNativeLocalFile(const nsACString& aPath, bool aFollowSymlinks,
 nsresult
 nsLocalFile::InitWithPath(const nsAString& aFilePath)
 {
+#ifdef XP_MORPHOS
+  // 57.2 wrote non-ASCII names as UTF-8 bytes; the native charset is now the
+  // system charset (nsNativeCharsetUtils.cpp).  Both decode to the same
+  // Unicode path, so a full path that names no file in the system charset
+  // but does in UTF-8 keeps reaching the 57.2 file (file: listings, the
+  // download list).  ponytail: only InitWithPath probes, not Append.
+  nsAutoCString buf;
+  nsresult rv = NS_CopyUnicodeToNative(aFilePath, buf);
+  if (NS_FAILED(rv)) {
+    return rv;
+  }
+  NS_ConvertUTF16toUTF8 utf8(aFilePath);
+  // Probe mPath, not the argument: file: URLs arrive as "/Work:dir/file" and
+  // only InitWithNativePath drops that '/'.
+  rv = InitWithNativePath(buf);
+  if (NS_FAILED(rv) || buf.Equals(utf8) || access(mPath.get(), F_OK) == 0) {
+    return rv;
+  }
+  if (NS_SUCCEEDED(InitWithNativePath(utf8)) && access(mPath.get(), F_OK) == 0) {
+    return NS_OK;
+  }
+  return InitWithNativePath(buf);
+#else
   SET_UCS(InitWithNativePath, aFilePath);
+#endif
 }
 nsresult
 nsLocalFile::Append(const nsAString& aNode)

@@ -7,6 +7,9 @@
 #include "nsString.h"
 #include "nsDependentString.h"
 #include "nsAutoPtr.h"
+#include "nsDirectoryServiceDefs.h"
+#include "nsAppDirectoryServiceDefs.h"
+#include "nsDirectoryServiceUtils.h"
 
 #if defined(XP_WIN)
 
@@ -186,8 +189,25 @@ GetRegWindowsAppDataFolder(bool aLocal, nsIFile** aFile)
 static nsresult
 GetUnixHomeDir(nsIFile** aFile)
 {
+#if defined(XP_MORPHOS)
+  // MorphOS has no $HOME.  XRE seeds one from getpwuid(), which here is the
+  // SDK's usergroup.library stub and can hand back NULL -- and NULL reaching
+  // nsDependentCString() is a strlen(NULL).  Fall back to the program
+  // directory, which is where this port already keeps its profile, so that
+  // "Home" resolves to a real, writable drawer instead of crashing.
+  const char* home = PR_GetEnv("HOME");
+  if (!home || !*home) {
+    home = "PROGDIR:";
+  }
+  // libnix getenv() is GetVar() with binary-var semantics; be defensive about
+  // a trailing newline from a hand-set ENV:HOME.
+  nsAutoCString homePath(home);
+  homePath.Trim("\r\n ", false, true);
+  return NS_NewNativeLocalFile(homePath, true, aFile);
+#else
   return NS_NewNativeLocalFile(nsDependentCString(PR_GetEnv("HOME")),
                                true, aFile);
+#endif
 }
 
 /*
@@ -216,6 +236,7 @@ GetUnixHomeDir(nsIFile** aFile)
   SOFTWARE.
 */
 
+#if !defined(XP_MORPHOS)
 static char*
 xdg_user_dir_lookup(const char* aType)
 {
@@ -372,11 +393,87 @@ static const uint8_t xdg_user_dir_offsets[] = {
   54,
   64
 };
+#endif // !XP_MORPHOS
+
+#if defined(XP_MORPHOS)
+// Creates aPath if it is missing; true when it is a directory afterwards.
+static bool
+EnsureMorphOSDirectory(const nsACString& aPath)
+{
+  nsCOMPtr<nsIFile> dir;
+  if (NS_FAILED(NS_NewNativeLocalFile(aPath, true, getter_AddRefs(dir)))) {
+    return false;
+  }
+
+  bool exists = false;
+  if (NS_FAILED(dir->Exists(&exists))) {
+    return false;
+  }
+  if (!exists) {
+    return NS_SUCCEEDED(dir->Create(nsIFile::DIRECTORY_TYPE, 0700));
+  }
+
+  bool isDir = false;
+  return NS_SUCCEEDED(dir->IsDirectory(&isDir)) && isDir;
+}
+
+// MorphOS never has ~/.config/user-dirs.dirs, so the XDG lookup below always
+// fails.  Derive the well-known folders from the home directory instead;
+// "DfltDwnld" in particular is read by
+// DownloadIntegration.getSystemDownloadsDirectory() and by the save-as dialog
+// on every single download, so without it nothing can be saved.
+static nsresult
+GetMorphOSUserDirectory(SystemDirectories aSystemDirectory, nsIFile** aFile)
+{
+  static const char* const kNames[] = {
+    "Desktop", "Documents", "Downloads", "Music",
+    "Pictures", "Public", "Templates", "Videos"
+  };
+  const size_t idx = size_t(aSystemDirectory - Unix_XDG_Desktop);
+  if (idx >= sizeof(kNames) / sizeof(kNames[0])) {
+    return NS_ERROR_FAILURE;
+  }
+  const nsDependentCString name(kNames[idx]);
+
+  nsresult rv;
+  nsAutoCString path;
+  nsCOMPtr<nsIFile> file;
+  rv = GetUnixHomeDir(getter_AddRefs(file));
+  if (NS_SUCCEEDED(rv) && file &&
+      NS_SUCCEEDED(file->AppendNative(name)) &&
+      NS_SUCCEEDED(file->GetNativePath(path)) &&
+      EnsureMorphOSDirectory(path)) {
+    file.forget(aFile);
+    return NS_OK;
+  }
+
+  // The program drawer can be read-only (CD, protected installation or, in
+  // the test harness, a boot CD).  The profile is the one location this port
+  // guarantees is writable, so put downloads there rather than making every
+  // download impossible.
+  if (Unix_XDG_Download != aSystemDirectory) {
+    return NS_ERROR_FAILURE;
+  }
+  rv = NS_GetSpecialDirectory(NS_APP_USER_PROFILE_50_DIR,
+                              getter_AddRefs(file));
+  if (NS_FAILED(rv) || !file ||
+      NS_FAILED(file->AppendNative(name)) ||
+      NS_FAILED(file->GetNativePath(path)) ||
+      !EnsureMorphOSDirectory(path)) {
+    return NS_ERROR_FAILURE;
+  }
+  file.forget(aFile);
+  return NS_OK;
+}
+#endif
 
 static nsresult
 GetUnixXDGUserDirectory(SystemDirectories aSystemDirectory,
                         nsIFile** aFile)
 {
+#if defined(XP_MORPHOS)
+  return GetMorphOSUserDirectory(aSystemDirectory, aFile);
+#else
   char* dir = xdg_user_dir_lookup(
     xdg_user_dirs + xdg_user_dir_offsets[aSystemDirectory - Unix_XDG_Desktop]);
 
@@ -420,6 +517,7 @@ GetUnixXDGUserDirectory(SystemDirectories aSystemDirectory,
   file.swap(*aFile);
 
   return NS_OK;
+#endif
 }
 #endif
 
@@ -494,6 +592,52 @@ GetSpecialSystemDirectory(SystemDirectories aSystemSystemDirectory,
 
 #elif defined(XP_UNIX)
     {
+#if defined(XP_MORPHOS)
+      // MorphOS has no "/" root ("/tmp/" reaching nsLocalFile becomes the
+      // relative drawer "tmp", which does not exist), and a stock install
+      // defines neither TMPDIR nor TMP nor TEMP.  Without a usable directory
+      // nsExternalAppHandler::SetUpTempFile() fails and a download is refused
+      // before any dialog appears.  Prefer an explicit environment directory
+      // (every launcher on a read-only CD sets TMPDIR), then a drawer next to
+      // the program.  "T:" is deliberately not used: on a stock install it is
+      // an assign to RAM:, so a download, a temp file or the media cache there
+      // competes with the browser heap and dies with the machine.
+      //
+      // The consequence on a read-only CD with no TMPDIR is that this returns
+      // NS_ERROR_FAILURE: PROGDIR:tmp cannot be created and PROGDIR:T does not
+      // exist.  Downloads are then refused and MediaCache::Init() fails (no
+      // audio/video cache), which is the documented requirement to launch such
+      // an installation with TMPDIR pointing at a writable drawer -- the
+      // launchers on the CD do exactly that.  A RAM: fallback is not offered:
+      // it would turn a loud failure into a slow one on a 2 GB machine.
+      const char* envPath = PR_GetEnv("TMPDIR");
+      if (!envPath || !*envPath) {
+        envPath = PR_GetEnv("TMP");
+      }
+      if (!envPath || !*envPath) {
+        envPath = PR_GetEnv("TEMP");
+      }
+
+      if (envPath && *envPath) {
+        nsAutoCString envDir(envPath);
+        // libnix getenv() is GetVar() with binary-var semantics; be defensive
+        // about a trailing newline from a hand-set ENV var.
+        envDir.Trim("\r\n ", false, true);
+        if (!envDir.IsEmpty() && EnsureMorphOSDirectory(envDir)) {
+          return NS_NewNativeLocalFile(envDir, true, aFile);
+        }
+      }
+      if (EnsureMorphOSDirectory(NS_LITERAL_CSTRING("PROGDIR:tmp"))) {
+        return NS_NewNativeLocalFile(NS_LITERAL_CSTRING("PROGDIR:tmp"), true,
+                                     aFile);
+      }
+      // An installation predating the PROGDIR:tmp default may own this one.
+      if (EnsureMorphOSDirectory(NS_LITERAL_CSTRING("PROGDIR:T"))) {
+        return NS_NewNativeLocalFile(NS_LITERAL_CSTRING("PROGDIR:T"), true,
+                                     aFile);
+      }
+      return NS_ERROR_FAILURE;
+#else
       static const char* tPath = nullptr;
       if (!tPath) {
         tPath = PR_GetEnv("TMPDIR");
@@ -510,6 +654,7 @@ GetSpecialSystemDirectory(SystemDirectories aSystemSystemDirectory,
       return NS_NewNativeLocalFile(nsDependentCString(tPath),
                                    true,
                                    aFile);
+#endif
     }
 #else
     break;

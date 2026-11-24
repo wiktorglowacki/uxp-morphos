@@ -82,4 +82,19 @@ TEST(CRT, main)
   }
 }
 
+TEST(CRT, Memmem)
+{
+  const char haystack[] = "zabc";
+  EXPECT_EQ(haystack, nsCRT::memmem(haystack, 4, "zabc", 4));
+  EXPECT_EQ(haystack + 1, nsCRT::memmem(haystack, 4, "abc", 3));
+  EXPECT_EQ(haystack + 3, nsCRT::memmem(haystack, 4, "c", 1));
+  EXPECT_EQ(nullptr, nsCRT::memmem(haystack, 4, "abd", 3));
+  EXPECT_EQ(nullptr, nsCRT::memmem(haystack, 4, "", 0));
+  EXPECT_EQ(nullptr, nsCRT::memmem(haystack, 0, "z", 1));
+  EXPECT_EQ(nullptr, nsCRT::memmem(haystack, 4, "zabcd", 5));
+
+  const char binary[] = { 'a', '\0', 'b' };
+  EXPECT_EQ(binary + 1, nsCRT::memmem(binary, 3, "\0b", 2));
+}
+
 } // namespace TestCRT

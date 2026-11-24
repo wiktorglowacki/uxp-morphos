@@ -17,6 +17,51 @@ namespace TestStrings {
 
 using mozilla::fallible;
 
+class AlwaysDifferentComparator final : public nsStringComparator
+{
+public:
+  mutable unsigned mCalls = 0;
+
+  int operator()(const char16_t*, const char16_t*, uint32_t, uint32_t) const override
+  {
+    ++mCalls;
+    return 1;
+  }
+};
+
+TEST(Strings, equals_shared_buffer)
+{
+  const char16_t data[] = {u'a', 0, u'b'};
+  const char16_t different[] = {u'a', 0, u'c'};
+  nsString wide(data, 3);
+  nsString shared(wide);
+  nsString equal(data, 3);
+  nsString unequal(different, 3);
+  ASSERT_EQ(wide.Data(), shared.Data());
+  ASSERT_NE(wide.Data(), equal.Data());
+  EXPECT_TRUE(wide.Equals(shared));
+  EXPECT_TRUE(wide.Equals(equal));
+  EXPECT_FALSE(wide.Equals(unequal));
+  EXPECT_FALSE(wide.Equals(Substring(wide, 0, 2)));
+
+  AlwaysDifferentComparator comparator;
+  EXPECT_FALSE(wide.Equals(shared, comparator));
+  EXPECT_EQ(comparator.mCalls, 1u);
+
+  const char narrowData[] = {'a', 0, 'b'};
+  const char narrowDifferent[] = {'a', 0, 'c'};
+  nsCString narrow(narrowData, 3);
+  nsCString narrowShared(narrow);
+  nsCString narrowEqual(narrowData, 3);
+  nsCString narrowUnequal(narrowDifferent, 3);
+  ASSERT_EQ(narrow.Data(), narrowShared.Data());
+  ASSERT_NE(narrow.Data(), narrowEqual.Data());
+  EXPECT_TRUE(narrow.Equals(narrowShared));
+  EXPECT_TRUE(narrow.Equals(narrowEqual));
+  EXPECT_FALSE(narrow.Equals(narrowUnequal));
+  EXPECT_FALSE(narrow.Equals(Substring(narrow, 0, 2)));
+}
+
 void test_assign_helper(const nsACString& in, nsACString &_retval)
 {
   _retval = in;
