@@ -1,0 +1,125 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Canvas pixel conversion and ImageBitmap boundaries</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<pre id="result">RUNNING</pre>
+<script>
+var bluefox54SwizzleResult = {complete: false, checks: 0, failures: []};
+if (window.SimpleTest) {
+  SimpleTest.waitForExplicitFinish();
+}
+function check(value, message) {
+  ++bluefox54SwizzleResult.checks;
+  if (!value) {
+    bluefox54SwizzleResult.failures.push(message);
+  }
+  if (window.SimpleTest) {
+    ok(value, message);
+  }
+}
+function pixel(data, index, expected, message) {
+  var actual = Array.prototype.slice.call(data, index * 4, index * 4 + 4);
+  check(actual.join(",") === expected.join(","), message + ": " + actual);
+}
+function canvas(width, height, opaque) {
+  var element = document.createElement("canvas");
+  element.width = width;
+  element.height = height;
+  document.body.appendChild(element);
+  return element.getContext("2d", {alpha: !opaque});
+}
+var finished = false;
+function finish() {
+  if (finished) {
+    return;
+  }
+  finished = true;
+  bluefox54SwizzleResult.complete = true;
+  document.getElementById("result").textContent = JSON.stringify(bluefox54SwizzleResult);
+  if (window.SimpleTest) {
+    SimpleTest.finish();
+  }
+}
+var timeout = setTimeout(function() {
+  check(false, "bounded image decode/ImageBitmap completion");
+  finish();
+}, 10000);
+try {
+  var context = canvas(4, 4, false);
+  var input = context.createImageData(2, 2);
+  var colors = [[255, 0, 0, 255], [0, 255, 0, 255],
+                [0, 0, 255, 255], [255, 0, 0, 128]];
+  for (var i = 0; i < colors.length; ++i) {
+    input.data.set(colors[i], i * 4);
+  }
+  context.putImageData(input, 1, 1);
+  var read = context.getImageData(1, 1, 2, 2).data;
+  for (i = 0; i < colors.length; ++i) {
+    pixel(read, i, colors[i], "put/get RGBA and native surface " + i);
+  }
+  pixel(context.getImageData(0, 0, 1, 1).data, 0, [0, 0, 0, 0], "outside dirty region untouched");
+
+  context.save();
+  context.translate(40, 40);
+  context.rect(0, 0, 1, 1);
+  context.clip();
+  context.globalAlpha = 0;
+  context.globalCompositeOperation = "destination-out";
+  context.putImageData(input, 0, 0);
+  context.restore();
+  pixel(context.getImageData(0, 0, 1, 1).data, 0, colors[0], "put ignores transform, clip, alpha and composition");
+
+  context.clearRect(0, 0, 4, 4);
+  context.putImageData(input, -1, 0, 0, 0, 2, 2);
+  pixel(context.getImageData(0, 0, 1, 1).data, 0, colors[1], "clipped source offset first row");
+  pixel(context.getImageData(0, 1, 1, 1).data, 0, colors[3], "clipped source offset second row");
+  read = context.getImageData(-1, 0, 3, 2).data;
+  pixel(read, 0, [0, 0, 0, 0], "readback padding outside canvas");
+  pixel(read, 1, colors[1], "readback destination offset");
+  pixel(read, 4, colors[3], "readback destination stride");
+
+  var opaque = canvas(2, 2, true);
+  opaque.putImageData(input, 0, 0);
+  pixel(opaque.getImageData(1, 1, 1, 1).data, 0, [128, 0, 0, 255], "opaque canvas premultiplies RGB then forces alpha");
+  context.clearRect(0, 0, 4, 4);
+  context.putImageData(input, 0, 0);
+  var copied = canvas(2, 2, false);
+  copied.drawImage(context.canvas, 0, 0);
+  pixel(copied.getImageData(1, 1, 1, 1).data, 0, colors[3], "snapshot draw preserves alpha and channels");
+
+  var decode = new Promise(function(resolve, reject) {
+    var image = new Image();
+    image.onload = function() {
+      var target = canvas(2, 2, false);
+      target.drawImage(image, 0, 0);
+      pixel(target.getImageData(0, 0, 1, 1).data, 0, colors[0], "PNG native-word encode/decode");
+      pixel(target.getImageData(1, 1, 1, 1).data, 0, colors[3], "PNG alpha encode/decode");
+      resolve();
+    };
+    image.onerror = reject;
+    image.src = copied.canvas.toDataURL("image/png");
+  });
+  check(typeof createImageBitmap === "function", "ImageBitmap API present");
+  var bitmap = createImageBitmap(input).then(function(image) {
+    var target = canvas(2, 2, false);
+    target.drawImage(image, 0, 0);
+    var data = target.getImageData(0, 0, 2, 2).data;
+    for (var j = 0; j < colors.length; ++j) {
+      pixel(data, j, colors[j], "ImageData/ImageBitmap premultiply/draw " + j);
+    }
+    image.close();
+  });
+  Promise.all([decode, bitmap]).then(function() {
+    clearTimeout(timeout);
+    finish();
+  }, function(error) {
+    clearTimeout(timeout);
+    check(false, "asynchronous pixel conversion: " + error);
+    finish();
+  });
+} catch (error) {
+  clearTimeout(timeout);
+  check(false, "synchronous pixel conversion: " + error);
+  finish();
+}
+</script>

@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Canvas drawWindow requires system or all_urls permission</title>
+<script src="chrome://mochikit/content/tests/SimpleTest/SimpleTest.js"></script>
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+const Cc = Components.classes, Ci = Components.interfaces;
+const Services = Components.utils.import("resource://gre/modules/Services.jsm", {}).Services;
+const aps = Cc["@mozilla.org/addons/policy-service;1"].getService(Ci.nsIAddonPolicyService).wrappedJSObject;
+const addon = "canvas-drawwindow-permission-test";
+const hosts = ["canvas-drawwindow-denied", "canvas-drawwindow-allowed"];
+const handler = Services.io.getProtocolHandler("moz-extension").QueryInterface(Ci.nsISubstitutingProtocolHandler);
+const registry = Cc["@mozilla.org/chrome/chrome-registry;1"].getService(Ci.nsIChromeRegistry);
+const fixture = registry.convertChromeURL(Services.io.newURI("file_drawWindow_permission.html", null, document.documentURIObject));
+const oldMap = aps.setExtensionURIToAddonIdCallback(function(uri) {
+  return hosts.indexOf(uri.host) !== -1 ? addon : oldMap ? oldMap(uri) : "";
+});
+for (const host of hosts) handler.setSubstitution(host, fixture);
+function cleanup() {
+  aps.setAddonHasPermissionCallback(addon, null);
+  aps.setAddonCSP(addon, null);
+  aps.setExtensionURIToAddonIdCallback(oldMap);
+  for (const host of hosts) handler.setSubstitution(host, null);
+}
+SimpleTest.registerCleanupFunction(cleanup);
+aps.setAddonCSP(addon, "script-src 'self' 'unsafe-inline'; object-src 'none'");
+
+function contentResult(url, addonId) {
+  return new Promise(function(resolve, reject) {
+    const frame = document.createElement("iframe");
+    frame.setAttribute("mozframetype", "content");
+    frame.style.cssText = "width:16px;height:16px;border:0";
+    document.body.appendChild(frame);
+    const timer = setTimeout(function() { frame.remove(); reject(Error("Content fixture timed out")); }, 5000);
+    frame.addEventListener("load", function(event) {
+      if (event.target !== frame.contentDocument || frame.contentDocument.documentURI === "about:blank") return;
+      clearTimeout(timer);
+      try {
+        is(frame.contentDocument.nodePrincipal.originAttributes.addonId, addonId, "actual content principal addonId");
+        resolve(frame.contentWindow.wrappedJSObject.inspectDrawWindow());
+      }
+      catch (error) { reject(error); }
+      finally { frame.remove(); }
+    }, true);
+    frame.src = url;
+  });
+}
+
+function check(result, allowed, label) {
+  is(result.method, allowed ? "function" : "undefined", label + " method exposure");
+  for (let i = 0; i < 5; ++i) {
+    is(result.constants[i], allowed ? 1 << i : undefined, label + " constant " + i);
+  }
+  if (allowed) is(Array.from(result.pixels).join(","), "17,34,51,255", label + " real drawWindow pixels");
+}
+
+addEventListener("load", async function() {
+  try {
+    check(await contentResult("http://example.org/tests/dom/canvas/test/chrome/file_drawWindow_permission.html", ""), false, "ordinary content");
+    check(await contentResult("moz-extension://" + hosts[0] + "/", addon), false, "addon without permission");
+    aps.setAddonHasPermissionCallback(addon, function(permission) { return permission === "<all_urls>"; });
+    check(await contentResult("moz-extension://" + hosts[1] + "/", addon), true, "permitted addon");
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d");
+    is(typeof context.drawWindow, "function", "system method remains exposed");
+    context.drawWindow(window, 0, 0, 1, 1, "rgb(17, 34, 51)");
+    is(context.getImageData(0, 0, 1, 1).data[3], 255, "system readback remains available");
+  } catch (error) { ok(false, String(error)); }
+  finally { cleanup(); }
+  SimpleTest.finish();
+});
+</script>

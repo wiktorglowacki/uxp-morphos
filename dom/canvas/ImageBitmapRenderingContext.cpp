@@ -54,6 +54,9 @@ ImageBitmapRenderingContext::ClipToIntrinsicSize()
   } else {
     surface = mImage->GetAsSourceSurface();
   }
+  if (!surface) {
+    return nullptr;
+  }
   result = new layers::SourceSurfaceImage(gfx::IntSize(mWidth, mHeight), surface);
   return result.forget();
 }
@@ -162,6 +165,9 @@ ImageBitmapRenderingContext::GetImageBuffer(int32_t* aFormat)
 
   if (data->GetSize() != IntSize(mWidth, mHeight)) {
     data = MatchWithIntrinsicSize();
+    if (!data) {
+      return nullptr;
+    }
   }
 
   *aFormat = imgIEncoder::INPUT_FORMAT_HOSTARGB;
@@ -267,6 +273,9 @@ ImageBitmapRenderingContext::GetCanvasLayer(nsDisplayListBuilder* aBuilder,
 
   AutoTArray<ImageContainer::NonOwningImage, 1> imageList;
   RefPtr<layers::Image> image = ClipToIntrinsicSize();
+  if (!image) {
+    return nullptr;
+  }
   imageList.AppendElement(ImageContainer::NonOwningImage(image));
   imageContainer->SetCurrentImages(imageList);
 

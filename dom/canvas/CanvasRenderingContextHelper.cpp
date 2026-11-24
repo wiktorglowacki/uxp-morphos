@@ -41,20 +41,10 @@ CanvasRenderingContextHelper::ToBlob(JSContext* aCx,
     {
       RefPtr<Blob> blob = aBlob;
 
-      ErrorResult rv;
-      uint64_t size = blob->GetSize(rv);
-      if (rv.Failed()) {
-        rv.SuppressException();
-      } else {
-        AutoJSAPI jsapi;
-        if (jsapi.Init(mGlobal)) {
-          JS_updateMallocCounter(jsapi.cx(), size);
-        }
-      }
-
       RefPtr<Blob> newBlob = Blob::Create(mGlobal, blob->Impl());
 
-      mBlobCallback->Call(*newBlob, rv);
+      ErrorResult rv;
+      mBlobCallback->Call(newBlob, rv);
 
       mGlobal = nullptr;
       mBlobCallback = nullptr;
@@ -90,6 +80,7 @@ CanvasRenderingContextHelper::ToBlob(JSContext* aCx,
     return;
   }
 
+  nsIntSize size = GetWidthHeight();
   if (mCurrentContext) {
     // We disallow canvases of width or height zero, and set them to 1, so
     // we will have a discrepancy with the sizes of the canvas and the context.
@@ -99,8 +90,20 @@ CanvasRenderingContextHelper::ToBlob(JSContext* aCx,
          (elementSize.width != 0 || mCurrentContext->GetWidth() != 1)) ||
         (elementSize.height != mCurrentContext->GetHeight() &&
          (elementSize.height != 0 || mCurrentContext->GetHeight() != 1))) {
-      aRv.Throw(NS_ERROR_FAILURE);
-      return;
+#ifdef XP_MORPHOS
+      // A WebGL drawing buffer clamped below the canvas size (TinyGL's
+      // limit, WebGLContext::ResizeBackbuffer): encoded at the buffer's own
+      // size, as toDataURL does (REVIEW-9 D3). GetImageBuffer returns
+      // exactly the context's width x height pixels.
+      const int32_t w = mCurrentContext->GetWidth(), h = mCurrentContext->GetHeight();
+      if (w > 0 && h > 0 && w <= elementSize.width && h <= elementSize.height) {
+        size = nsIntSize(w, h);
+      } else
+#endif
+      {
+        aRv.Throw(NS_ERROR_FAILURE);
+        return;
+      }
     }
   }
 
@@ -117,7 +120,7 @@ CanvasRenderingContextHelper::ToBlob(JSContext* aCx,
                                        usingCustomParseOptions,
                                        Move(imageBuffer),
                                        format,
-                                       GetWidthHeight(),
+                                       size,
                                        callback);
 }
 

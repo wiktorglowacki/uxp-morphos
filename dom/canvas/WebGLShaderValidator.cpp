@@ -536,6 +536,47 @@ ShaderValidator::FindVaryingMappedNameByUserName(const std::string& userName,
 
     return false;
 }
+#ifdef XP_MORPHOS
+static void
+AddUniformLeaves(const sh::ShaderVariable& var, const std::string& prefix,
+                 std::vector<DeclaredVar>* const out)
+{
+    const std::string name = prefix + var.mappedName;
+    if (!var.isStruct()) {
+        out->push_back({name, var.type, var.arraySize});
+        return;
+    }
+    const unsigned int count = var.isArray() ? var.arraySize : 1;
+    for (unsigned int i = 0; i < count; ++i) {
+        std::string element = name;
+        if (var.isArray()) {
+            char index[16];
+            snprintf(index, sizeof(index), "[%u]", i);
+            element += index;
+        }
+        for (const auto& field : var.fields) {
+            AddUniformLeaves(field, element + ".", out);
+        }
+    }
+}
+
+void
+ShaderValidator::DeclaredUniforms(std::vector<DeclaredVar>* const out) const
+{
+    for (const auto& uniform : *ShGetUniforms(mHandle)) {
+        AddUniformLeaves(uniform, "", out);
+    }
+}
+
+void
+ShaderValidator::DeclaredAttribs(std::vector<DeclaredVar>* const out) const
+{
+    for (const auto& attrib : *ShGetAttributes(mHandle)) {
+        out->push_back({attrib.mappedName, attrib.type, 0});
+    }
+}
+#endif
+
 // This must handle names like "foo.bar[0]".
 bool
 ShaderValidator::FindUniformByMappedName(const std::string& mappedName,

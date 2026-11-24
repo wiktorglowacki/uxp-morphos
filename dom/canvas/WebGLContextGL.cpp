@@ -1230,17 +1230,17 @@ GetJSScalarFromGLType(GLenum type, js::Scalar::Type* const out_scalarType)
 }
 
 bool
-WebGLContext::ReadPixels_SharedPrecheck(ErrorResult* const out_error)
+WebGLContext::ReadPixels_SharedPrecheck(CallerType aCallerType, ErrorResult& out_error)
 {
     if (IsContextLost())
         return false;
 
     if (mCanvasElement &&
         mCanvasElement->IsWriteOnly() &&
-        !nsContentUtils::IsCallerChrome())
+        aCallerType != CallerType::System)
     {
         GenerateWarning("readPixels: Not allowed");
-        out_error->Throw(NS_ERROR_DOM_SECURITY_ERR);
+        out_error.Throw(NS_ERROR_DOM_SECURITY_ERR);
         return false;
     }
 
@@ -1293,10 +1293,11 @@ WebGLContext::ValidatePackSize(const char* funcName, uint32_t width, uint32_t he
 void
 WebGLContext::ReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format,
                          GLenum type, const dom::ArrayBufferView& dstView,
-                         GLuint dstElemOffset, ErrorResult& out_error)
+                         GLuint dstElemOffset, CallerType aCallerType,
+                         ErrorResult& out_error)
 {
     const char funcName[] = "readPixels";
-    if (!ReadPixels_SharedPrecheck(&out_error))
+    if (!ReadPixels_SharedPrecheck(aCallerType, out_error))
         return;
 
     if (mBoundPixelPackBuffer) {
@@ -1332,10 +1333,11 @@ WebGLContext::ReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum
 
 void
 WebGLContext::ReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format,
-                         GLenum type, WebGLsizeiptr offset, ErrorResult& out_error)
+                         GLenum type, WebGLsizeiptr offset, CallerType aCallerType,
+                         ErrorResult& out_error)
 {
     const char funcName[] = "readPixels";
-    if (!ReadPixels_SharedPrecheck(&out_error))
+    if (!ReadPixels_SharedPrecheck(aCallerType, out_error))
         return;
 
     const auto& buffer = ValidateBufferSelection(funcName, LOCAL_GL_PIXEL_PACK_BUFFER);
@@ -2216,7 +2218,9 @@ WebGLContext::GetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype)
     }
 
     MakeContextCurrent();
-    GLint range[2], precision;
+    // Initialised: on MorphOS the GL call below is a no-op once the driver
+    // has stalled, and these values are returned to the page.
+    GLint range[2] = { 0, 0 }, precision = 0;
 
     if (mDisableFragHighP &&
         shadertype == LOCAL_GL_FRAGMENT_SHADER &&
@@ -2273,6 +2277,13 @@ WebGLContext::LoseContext()
 void
 WebGLContext::RestoreContext()
 {
+#ifdef XP_MORPHOS
+    // After a driver stall nothing is restored, quietly: in the task that
+    // found the stall the GL context is still there and a simulated loss
+    // would "restore" onto it.
+    if (gMorphOSWebGLStalled)
+        return;
+#endif
     if (!IsContextLost())
         return ErrorInvalidOperation("restoreContext: Context is not lost.");
 

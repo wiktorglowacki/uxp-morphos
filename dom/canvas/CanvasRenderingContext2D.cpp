@@ -58,7 +58,6 @@
 #include "gfxUtils.h"
 
 #include "nsFrameLoader.h"
-#include "nsBidi.h"
 #include "nsBidiPresUtils.h"
 #include "Layers.h"
 #include "LayerUserData.h"
@@ -74,6 +73,7 @@
 #include "jsapi.h"
 #include "jsfriendapi.h"
 #include "js/Conversions.h"
+#include "js/HeapAPI.h"
 
 #include "mozilla/Alignment.h"
 #include "mozilla/Assertions.h"
@@ -92,6 +92,7 @@
 #include "mozilla/gfx/Tools.h"
 #include "mozilla/gfx/PathHelpers.h"
 #include "mozilla/gfx/DataSurfaceHelpers.h"
+#include "mozilla/gfx/Swizzle.h"
 #include "mozilla/gfx/PatternHelpers.h"
 #include "mozilla/layers/PersistentBufferProvider.h"
 #include "mozilla/MathAlgorithms.h"
@@ -121,6 +122,7 @@
 #include "nsFontMetrics.h"
 #include "Units.h"
 #include "CanvasUtils.h"
+#include "mozilla/CycleCollectedJSContext.h"
 #include "nsStyleSet.h"
 #include "mozilla/layers/CanvasClient.h"
 
@@ -1747,6 +1749,12 @@ CanvasRenderingContext2D::RegisterAllocation()
   if (context) {
     JS_updateMallocCounter(context, mWidth * mHeight * 4);
   }
+
+  JSObject* wrapper = GetWrapperPreserveColor();
+  if (wrapper) {
+    CycleCollectedJSContext::Get()->
+      AddZoneWaitingForGC(JS::GetObjectZone(wrapper));
+  }
 }
 
 static already_AddRefed<LayerManager>
@@ -2795,6 +2803,12 @@ GetFontStyleContext(Element* aElement, const nsAString& aFont,
   // the spec required font sizes be converted to pixels, but that no
   // longer seems to be required.)
   decl->GetPropertyValueByID(eCSSProperty_font, aOutUsedFont);
+  if (aOutUsedFont.IsEmpty()) {
+    // A system font: the line-height override above stops the shorthand from
+    // serializing, so report the system font keyword, as Firefox 57 does
+    // (bug 1374885).
+    decl->GetPropertyValueByID(eCSSProperty__x_system_font, aOutUsedFont);
+  }
 
   return sc.forget();
 }
@@ -4358,7 +4372,10 @@ CanvasRenderingContext2D::DrawOrMeasureText(const nsAString& aRawText,
 
   // This is only needed to know if we can know the drawing bounding box easily.
   const bool doCalculateBounds = NeedToCalculateBounds();
-  
+  if (presShell->IsDestroying()) {
+    return NS_ERROR_FAILURE;
+  }
+
   // for now, default to ltr if not in doc
   bool isRTL = false;
 
@@ -4437,7 +4454,6 @@ CanvasRenderingContext2D::DrawOrMeasureText(const nsAString& aRawText,
 
   // calls bidi algo twice since it needs the full text width and the
   // bounding boxes before rendering anything
-  nsBidi bidiEngine;
   rv = nsBidiPresUtils::ProcessText(textToDraw.get(),
                                     textToDraw.Length(),
                                     isRTL ? NSBIDI_RTL : NSBIDI_LTR,
@@ -4447,7 +4463,7 @@ CanvasRenderingContext2D::DrawOrMeasureText(const nsAString& aRawText,
                                     nullptr,
                                     0,
                                     &totalWidthCoord,
-                                    &bidiEngine);
+                                    &mBidiEngine);
   if (NS_FAILED(rv)) {
     return rv;
   }
@@ -4565,7 +4581,7 @@ CanvasRenderingContext2D::DrawOrMeasureText(const nsAString& aRawText,
                                     nullptr,
                                     0,
                                     nullptr,
-                                    &bidiEngine);
+                                    &mBidiEngine);
 
 
   mTarget->SetTransform(oldTransform);
@@ -5187,20 +5203,53 @@ CanvasRenderingContext2D::DrawImage(const CanvasImageSource& aImage,
     return;
   }
 
+#ifdef XP_MORPHOS
+  // A WebGL canvas whose drawing buffer was clamped below its size (TinyGL's
+  // limit, WebGLContext::ResizeBackbuffer): the source rect is in canvas
+  // pixels, the snapshot has the buffer's. Mapping one onto the other
+  // stretches the picture as on screen (REVIEW-9 D4), the print clone
+  // (HTMLCanvasElement::CopyInnerTo) included. createPattern and
+  // -moz-element still use the buffer at its own size (DESIGN.md 26).
+  // Only a WebGL canvas: a 2D canvas in its error state has a 1x1 snapshot,
+  // which is drawn as before.
+  if (srcSurf && aImage.IsHTMLCanvasElement() &&
+      aImage.GetAsHTMLCanvasElement().GetCurrentContextType() ==
+        CanvasContextType::WebGL1) {
+    const gfx::IntSize surfSize = srcSurf->GetSize();
+    if (surfSize != imgSize && surfSize.width > 0 && surfSize.height > 0) {
+      const double fx = double(surfSize.width) / imgSize.width;
+      const double fy = double(surfSize.height) / imgSize.height;
+      aSx *= fx; aSw *= fx;
+      aSy *= fy; aSh *= fy;
+    }
+  }
+#endif
+
+  const bool needBounds = NeedToCalculateBounds();
+  if (!IsTargetValid()) {
+    return;
+  }
+
+  // Per spec, the smoothing setting applies only to scaling up a bitmap image.
+  // When down-scaling the user agent is free to choose whether or not to smooth
+  // the image. Nearest sampling when down-scaling is rarely desirable and
+  // smoothing when down-scaling matches chromium's behavior.
+  // If any dimension is up-scaled, we consider the image as being up-scaled.
+  // (The target is looked at only after the validity check above; upstream
+  // reads it before.)
+  gfxSize scale = ThebesMatrix(mTarget->GetTransform()).ScaleFactors(true);
+  bool isDownScale = aDw * Abs(scale.width) < aSw &&
+                     aDh * Abs(scale.height) < aSh;
+
   SamplingFilter samplingFilter;
   AntialiasMode antialiasMode;
 
-  if (CurrentState().imageSmoothingEnabled) {
+  if (CurrentState().imageSmoothingEnabled || isDownScale) {
     samplingFilter = gfx::SamplingFilter::LINEAR;
     antialiasMode = AntialiasMode::DEFAULT;
   } else {
     samplingFilter = gfx::SamplingFilter::POINT;
     antialiasMode = AntialiasMode::NONE;
-  }
-
-  const bool needBounds = NeedToCalculateBounds();
-  if (!IsTargetValid()) {
-    return;
   }
   gfx::Rect bounds;
   if (needBounds) {
@@ -5429,19 +5478,6 @@ CanvasRenderingContext2D::DrawWindow(nsGlobalWindow& aWindow, double aX,
   EnsureTarget(discardContent ? &drawRect : nullptr);
 
   if (!IsTargetValid()) {
-    return;
-  }
-
-  // We can't allow web apps to call this until we fix at least the
-  // following potential security issues:
-  // -- rendering cross-domain IFRAMEs and then extracting the results
-  // -- rendering the user's theme and then extracting the results
-  // -- rendering native anonymous content (e.g., file input paths;
-  // scrollbars should be allowed)
-  if (!nsContentUtils::IsCallerChrome()) {
-    // not permitted to use DrawWindow
-    // XXX ERRMSG we need to report an error to developers here! (bug 329026)
-    aError.Throw(NS_ERROR_DOM_SECURITY_ERR);
     return;
   }
 
@@ -5709,7 +5745,7 @@ CanvasRenderingContext2D::GetImageData(JSContext* aCx, double aSx,
   // Check only if we have a canvas element; if we were created with a docshell,
   // then it's special internal use.
   if (IsWriteOnly() ||
-      (mCanvasElement && mCanvasElement->IsWriteOnly() && !nsContentUtils::IsCallerChrome())) {
+      (mCanvasElement && mCanvasElement->IsWriteOnly() && !nsContentUtils::IsSystemCaller(aCx))) {
     // XXX ERRMSG we need to report an error to developers here! (bug 329026)
     aError.Throw(NS_ERROR_DOM_SECURITY_ERR);
     return nullptr;
@@ -5878,9 +5914,54 @@ CanvasRenderingContext2D::GetImageDataArray(JSContext* aCx,
 
   uint8_t* dst = data + dstWriteRect.y * (aWidth * 4) + dstWriteRect.x * 4;
 
-  uint8_t a,r,g,b;
+  if (!PoisonData) {
+    const SurfaceFormat nativeFormat = NativeARGBByteFormat(
+      mOpaque ? SurfaceFormat::B8G8R8X8 : SurfaceFormat::B8G8R8A8);
+    if (mOpaque) {
+      SwizzleData(src, srcStride, nativeFormat,
+                  dst, aWidth * 4, SurfaceFormat::R8G8B8A8,
+                  dstWriteRect.Size());
+    } else {
+      UnpremultiplyData(src, srcStride, nativeFormat,
+                        dst, aWidth * 4, SurfaceFormat::R8G8B8A8,
+                        dstWriteRect.Size());
+    }
+  } else {
+    // Retain the existing optional poisoning path and its RNG side effects.
+    uint8_t a,r,g,b;
 
-  if (mOpaque) {
+    if (mOpaque) {
+      for (int32_t j = 0; j < dstWriteRect.height; ++j) {
+        for (int32_t i = 0; i < dstWriteRect.width; ++i) {
+          // XXX Is there some useful swizzle MMX we can use here?
+#if MOZ_LITTLE_ENDIAN
+          b = *src++;
+          g = *src++;
+          r = *src++;
+          src++;
+#else
+          src++;
+          r = *src++;
+          g = *src++;
+          b = *src++;
+#endif
+
+          // Poison data for trackers if enabled
+          if (PoisonData) {
+            PoisonValue(r);
+            PoisonValue(g);
+            PoisonValue(b);
+          }
+
+          *dst++ = r;
+          *dst++ = g;
+          *dst++ = b;
+          *dst++ = 255;
+        }
+        src += srcStride - (dstWriteRect.width * 4);
+        dst += (aWidth * 4) - (dstWriteRect.width * 4);
+      }
+    } else
     for (int32_t j = 0; j < dstWriteRect.height; ++j) {
       for (int32_t i = 0; i < dstWriteRect.width; ++i) {
         // XXX Is there some useful swizzle MMX we can use here?
@@ -5888,9 +5969,9 @@ CanvasRenderingContext2D::GetImageDataArray(JSContext* aCx,
         b = *src++;
         g = *src++;
         r = *src++;
-        src++;
+        a = *src++;
 #else
-        src++;
+        a = *src++;
         r = *src++;
         g = *src++;
         b = *src++;
@@ -5898,51 +5979,21 @@ CanvasRenderingContext2D::GetImageDataArray(JSContext* aCx,
 
         // Poison data for trackers if enabled
         if (PoisonData) {
+          PoisonValue(a);
           PoisonValue(r);
           PoisonValue(g);
           PoisonValue(b);
         }
 
-        *dst++ = r;
-        *dst++ = g;
-        *dst++ = b;
-        *dst++ = 255;
+        // Convert to non-premultiplied color
+        *dst++ = gfxUtils::sUnpremultiplyTable[a * 256 + r];
+        *dst++ = gfxUtils::sUnpremultiplyTable[a * 256 + g];
+        *dst++ = gfxUtils::sUnpremultiplyTable[a * 256 + b];
+        *dst++ = a;
       }
       src += srcStride - (dstWriteRect.width * 4);
       dst += (aWidth * 4) - (dstWriteRect.width * 4);
     }
-  } else
-  for (int32_t j = 0; j < dstWriteRect.height; ++j) {
-    for (int32_t i = 0; i < dstWriteRect.width; ++i) {
-      // XXX Is there some useful swizzle MMX we can use here?
-#if MOZ_LITTLE_ENDIAN
-      b = *src++;
-      g = *src++;
-      r = *src++;
-      a = *src++;
-#else
-      a = *src++;
-      r = *src++;
-      g = *src++;
-      b = *src++;
-#endif
-
-      // Poison data for trackers if enabled
-      if (PoisonData) {
-        PoisonValue(a);
-        PoisonValue(r);
-        PoisonValue(g);
-        PoisonValue(b);
-      }
-
-      // Convert to non-premultiplied color
-      *dst++ = gfxUtils::sUnpremultiplyTable[a * 256 + r];
-      *dst++ = gfxUtils::sUnpremultiplyTable[a * 256 + g];
-      *dst++ = gfxUtils::sUnpremultiplyTable[a * 256 + b];
-      *dst++ = a;
-    }
-    src += srcStride - (dstWriteRect.width * 4);
-    dst += (aWidth * 4) - (dstWriteRect.width * 4);
   }
 
   if (readback) {
@@ -6077,52 +6128,6 @@ CanvasRenderingContext2D::PutImageData_explicit(int32_t aX, int32_t aY, uint32_t
     return NS_ERROR_DOM_INVALID_STATE_ERR;
   }
 
-  uint32_t copyWidth = dirtyRect.Width();
-  uint32_t copyHeight = dirtyRect.Height();
-  RefPtr<gfxImageSurface> imgsurf = new gfxImageSurface(gfx::IntSize(copyWidth, copyHeight),
-                                                          SurfaceFormat::A8R8G8B8_UINT32,
-                                                          false);
-  if (!imgsurf || imgsurf->CairoStatus()) {
-    return NS_ERROR_FAILURE;
-  }
-
-  uint32_t copyX = dirtyRect.x - aX;
-  uint32_t copyY = dirtyRect.y - aY;
-  //uint8_t *src = aArray->Data();
-  uint8_t *dst = imgsurf->Data();
-  uint8_t* srcLine = aArray->Data() + copyY * (aW * 4) + copyX * 4;
-  // For opaque canvases, we must still premultiply the RGB components, but write the alpha as opaque.
-  uint8_t alphaMask = mOpaque ? 255 : 0;
-#if 0
-  printf("PutImageData_explicit: dirty x=%d y=%d w=%d h=%d copy x=%d y=%d w=%d h=%d ext x=%d y=%d w=%d h=%d\n",
-       dirtyRect.x, dirtyRect.y, copyWidth, copyHeight,
-       copyX, copyY, copyWidth, copyHeight,
-       x, y, w, h);
-#endif
-  for (uint32_t j = 0; j < copyHeight; j++) {
-    uint8_t *src = srcLine;
-    for (uint32_t i = 0; i < copyWidth; i++) {
-      uint8_t r = *src++;
-      uint8_t g = *src++;
-      uint8_t b = *src++;
-      uint8_t a = *src++;
-
-      // Convert to premultiplied color (losslessly if the input came from getImageData)
-#if MOZ_LITTLE_ENDIAN
-      *dst++ = gfxUtils::sPremultiplyTable[a * 256 + b];
-      *dst++ = gfxUtils::sPremultiplyTable[a * 256 + g];
-      *dst++ = gfxUtils::sPremultiplyTable[a * 256 + r];
-      *dst++ = a | alphaMask;
-#else
-      *dst++ = a | alphaMask;
-      *dst++ = gfxUtils::sPremultiplyTable[a * 256 + r];
-      *dst++ = gfxUtils::sPremultiplyTable[a * 256 + g];
-      *dst++ = gfxUtils::sPremultiplyTable[a * 256 + b];
-#endif
-    }
-    srcLine += aW * 4;
-  }
-
   // The canvas spec says that the current path, transformation matrix, shadow attributes,
   // global alpha, the clipping region, and global composition operator must not affect the
   // getImageData() and putImageData() methods.
@@ -6133,21 +6138,46 @@ CanvasRenderingContext2D::PutImageData_explicit(int32_t aX, int32_t aY, uint32_t
     return NS_ERROR_FAILURE;
   }
 
-  RefPtr<SourceSurface> sourceSurface =
-    mTarget->CreateSourceSurfaceFromData(imgsurf->Data(), IntSize(copyWidth, copyHeight), imgsurf->Stride(), SurfaceFormat::B8G8R8A8);
-
-  // In certain scenarios, requesting larger than 8k image fails.  Bug 803568
-  // covers the details of how to run into it, but the full detailed
-  // investigation hasn't been done to determine the underlying cause.  We
-  // will just handle the failure to allocate the surface to avoid a crash.
-  if (!sourceSurface) {
-    return NS_ERROR_FAILURE;
+  RefPtr<DataSourceSurface> sourceSurface;
+  uint8_t* lockedBits = nullptr;
+  uint8_t* dstData;
+  IntSize dstSize;
+  int32_t dstStride;
+  SurfaceFormat dstFormat;
+  if (mTarget->LockBits(&lockedBits, &dstSize, &dstStride, &dstFormat)) {
+    dstData = lockedBits + dirtyRect.y * dstStride + dirtyRect.x * 4;
+  } else {
+    sourceSurface = Factory::CreateDataSourceSurface(dirtyRect.Size(),
+                                                     SurfaceFormat::B8G8R8A8,
+                                                     false);
+    // Large image allocations can fail (bug 803568).
+    if (!sourceSurface) {
+      return NS_ERROR_FAILURE;
+    }
+    dstData = sourceSurface->GetData();
+    if (!dstData) {
+      return NS_ERROR_OUT_OF_MEMORY;
+    }
+    dstStride = sourceSurface->Stride();
   }
 
-  mTarget->CopySurface(sourceSurface,
-                       IntRect(0, 0,
-                               dirtyRect.width, dirtyRect.height),
-                       IntPoint(dirtyRect.x, dirtyRect.y));
+  // srcRect was clipped together with dirtyRect above. ImageData is RGBA bytes;
+  // the destination retains the native-word Skia/Cairo surface contract.
+  uint8_t* srcData = aArray->Data() + srcRect.y * (aW * 4) + srcRect.x * 4;
+  bool converted = PremultiplyData(srcData, aW * 4, SurfaceFormat::R8G8B8A8,
+                                    dstData, dstStride,
+                                    NativeARGBByteFormat(GetSurfaceFormat()),
+                                    dirtyRect.Size());
+  if (lockedBits) {
+    mTarget->ReleaseBits(lockedBits);
+  }
+  if (!converted) {
+    return NS_ERROR_FAILURE;
+  }
+  if (sourceSurface) {
+    mTarget->CopySurface(sourceSurface, dirtyRect - dirtyRect.TopLeft(),
+                         dirtyRect.TopLeft());
+  }
 
   Redraw(gfx::Rect(dirtyRect.x, dirtyRect.y, dirtyRect.width, dirtyRect.height));
 

@@ -31,6 +31,12 @@ namespace mozilla {
 namespace CanvasUtils {
 
 bool
+HasDrawWindowPrivilege(JSContext* aCx, JSObject* /* unused */)
+{
+  return nsContentUtils::CallerHasPermission(aCx, NS_LITERAL_STRING("<all_urls>"));
+}
+
+bool
 GetCanvasContextType(const nsAString& str, dom::CanvasContextType* const out_type)
 {
   if (str.EqualsLiteral("2d")) {

@@ -1,0 +1,39 @@
+<!DOCTYPE HTML>
+<title>Canvas toBlob zero dimensions</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<body>
+<canvas id="c" width="100" height="0"></canvas>
+<script>
+SimpleTest.waitForExplicitFinish();
+addEventListener("load", async function() {
+  const canvas = document.getElementById("c");
+  canvas.getContext("2d");
+  function encode() {
+    return new Promise(function(resolve, reject) {
+      let returned = false;
+      const timer = setTimeout(function() { reject(Error("toBlob callback did not run")); }, 5000);
+      canvas.toBlob(function(blob) {
+        clearTimeout(timer);
+        ok(returned, "toBlob callback runs asynchronously");
+        resolve(blob);
+      }, "image/png");
+      returned = true;
+    });
+  }
+  try {
+    for (const size of [[100, 0], [0, 100], [0, 0]]) {
+      canvas.width = size[0]; canvas.height = size[1];
+      is(await encode(), null, "Zero canvas dimension returns a null blob: " + size);
+    }
+    canvas.width = canvas.height = 1;
+    const blob = await encode();
+    ok(blob instanceof Blob, "Nonzero canvas still returns a real Blob");
+    is(blob.type, "image/png", "Nonzero canvas retains PNG encoding");
+    ok(blob.size > 0, "Nonzero canvas has encoded data");
+  } catch (error) {
+    ok(false, String(error));
+  }
+  SimpleTest.finish();
+});
+</script>

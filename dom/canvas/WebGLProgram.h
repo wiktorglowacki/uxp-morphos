@@ -34,6 +34,9 @@ template<typename> class Sequence;
 } // namespace dom
 
 namespace webgl {
+#ifdef XP_MORPHOS
+struct DeclaredVar;
+#endif
 
 struct AttribInfo final
 {
@@ -175,6 +178,14 @@ public:
     already_AddRefed<WebGLActiveInfo> GetTransformFeedbackVarying(GLuint index) const;
 
     void EnumerateFragOutputs(std::map<nsCString, const nsCString> &out_FragOutputs) const;
+
+#ifdef XP_MORPHOS
+    // The validators' uniforms and attributes that the driver gives a
+    // location; false without validators. See QueryProgramInfo.
+    bool DeclaredActiveVars(gl::GLContext* gl,
+                            std::vector<webgl::DeclaredVar>* const out_attribs,
+                            std::vector<webgl::DeclaredVar>* const out_uniforms) const;
+#endif
 
     bool IsLinked() const { return mMostRecentLinkInfo; }
 

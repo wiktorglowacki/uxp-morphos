@@ -10,9 +10,21 @@
 #include "GLDefs.h"
 #include "nsString.h"
 #include <string>
+#include <vector>
 
 namespace mozilla {
 namespace webgl {
+
+#ifdef XP_MORPHOS
+// A uniform leaf or attribute as a GL driver would list it, for drivers that
+// list none (TinyGL; see QueryProgramInfo in WebGLProgram.cpp).
+struct DeclaredVar
+{
+    std::string mappedName; // "a", "s.f", "s[1].f"; arrays without "[0]"
+    GLenum type;
+    uint32_t arraySize;     // 0 when not an array
+};
+#endif
 
 class ShaderValidator final
 {
@@ -65,6 +77,11 @@ public:
                                nsCString* const out_baseUserName) const;
 
     void EnumerateFragOutputs(std::map<nsCString, const nsCString> &out_FragOutputs) const;
+
+#ifdef XP_MORPHOS
+    void DeclaredUniforms(std::vector<DeclaredVar>* const out) const;
+    void DeclaredAttribs(std::vector<DeclaredVar>* const out) const;
+#endif
 
     bool ValidateTransformFeedback(const std::vector<nsString>& userNames,
                                    uint32_t maxComponents, nsCString* const out_errorText,

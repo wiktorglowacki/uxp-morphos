@@ -14,6 +14,9 @@
 #include "WebGLActiveInfo.h"
 #include "WebGLContext.h"
 #include "WebGLShader.h"
+#ifdef XP_MORPHOS
+#include "WebGLShaderValidator.h"
+#endif
 #include "WebGLTransformFeedback.h"
 #include "WebGLUniformLocation.h"
 #include "WebGLValidateStrings.h"
@@ -216,6 +219,22 @@ QueryProgramInfo(WebGLProgram* prog, gl::GLContext* gl)
     gl->fGetProgramiv(prog->mGLName, LOCAL_GL_ACTIVE_ATTRIBUTES,
                       (GLint*)&numActiveAttribs);
 
+#ifdef XP_MORPHOS
+    // TinyGL links programs but lists no active attributes or uniforms
+    // (X5000 probe Q7: both counts 0), while glGetAttribLocation and
+    // glGetUniformLocation answer correctly. Then the validators' declared
+    // variables that the driver gives a location stand in for its lists.
+    std::vector<webgl::DeclaredVar> declaredAttribs, declaredUniforms;
+    bool attribsDeclared = false, uniformsDeclared = false;
+    if (gl->GetContextType() == gl::GLContextType::MorphOS &&
+        prog->DeclaredActiveVars(gl, &declaredAttribs, &declaredUniforms))
+    {
+        attribsDeclared = !numActiveAttribs;
+        if (attribsDeclared)
+            numActiveAttribs = declaredAttribs.size();
+    }
+#endif
+
     for (GLuint i = 0; i < numActiveAttribs; i++) {
         nsAutoCString mappedName;
         mappedName.SetLength(maxAttribLenWithNull - 1);
@@ -223,11 +242,21 @@ QueryProgramInfo(WebGLProgram* prog, gl::GLContext* gl)
         GLsizei lengthWithoutNull = 0;
         GLint elemCount = 0; // `size`
         GLenum elemType = 0; // `type`
+#ifdef XP_MORPHOS
+        if (attribsDeclared) {
+            mappedName.Assign(declaredAttribs[i].mappedName.c_str());
+            lengthWithoutNull = mappedName.Length();
+            elemCount = 1;
+            elemType = declaredAttribs[i].type;
+        } else
+#endif
+        {
         gl->fGetActiveAttrib(prog->mGLName, i, mappedName.Length()+1, &lengthWithoutNull,
                              &elemCount, &elemType, mappedName.BeginWriting());
         GLenum error = gl->fGetError();
         if (error != LOCAL_GL_NO_ERROR) {
             gfxCriticalNote << "Failed to do glGetActiveAttrib: " << error;
+        }
         }
 
         mappedName.SetLength(lengthWithoutNull);
@@ -275,6 +304,12 @@ QueryProgramInfo(WebGLProgram* prog, gl::GLContext* gl)
     gl->fGetProgramiv(prog->mGLName, LOCAL_GL_ACTIVE_UNIFORMS,
                       (GLint*)&numActiveUniforms);
 
+#ifdef XP_MORPHOS
+    uniformsDeclared = !numActiveUniforms && !declaredUniforms.empty();
+    if (uniformsDeclared)
+        numActiveUniforms = declaredUniforms.size();
+#endif
+
     for (GLuint i = 0; i < numActiveUniforms; i++) {
         nsAutoCString mappedName;
         mappedName.SetLength(maxUniformLenWithNull - 1);
@@ -282,6 +317,18 @@ QueryProgramInfo(WebGLProgram* prog, gl::GLContext* gl)
         GLsizei lengthWithoutNull = 0;
         GLint elemCount = 0; // `size`
         GLenum elemType = 0; // `type`
+#ifdef XP_MORPHOS
+        if (uniformsDeclared) {
+            // A driver lists an array by its first element, "name[0]".
+            const webgl::DeclaredVar& var = declaredUniforms[i];
+            mappedName.Assign(var.mappedName.c_str());
+            if (var.arraySize)
+                mappedName.AppendLiteral("[0]");
+            lengthWithoutNull = mappedName.Length();
+            elemCount = var.arraySize ? var.arraySize : 1;
+            elemType = var.type;
+        } else
+#endif
         gl->fGetActiveUniform(prog->mGLName, i, mappedName.Length()+1, &lengthWithoutNull,
                               &elemCount, &elemType, mappedName.BeginWriting());
 
@@ -1442,6 +1489,43 @@ WebGLProgram::FindVaryingByMappedName(const nsACString& mappedName,
     return false;
 }
 
+
+#ifdef XP_MORPHOS
+bool
+WebGLProgram::DeclaredActiveVars(gl::GLContext* gl,
+                                 std::vector<webgl::DeclaredVar>* const out_attribs,
+                                 std::vector<webgl::DeclaredVar>* const out_uniforms) const
+{
+    const webgl::ShaderValidator* vert = mVertShader ? mVertShader->mValidator.get() : nullptr;
+    const webgl::ShaderValidator* frag = mFragShader ? mFragShader->mValidator.get() : nullptr;
+    if (!vert || !frag)
+        return false;
+
+    std::vector<webgl::DeclaredVar> attribs, uniforms;
+    vert->DeclaredAttribs(&attribs);
+    vert->DeclaredUniforms(&uniforms);
+    frag->DeclaredUniforms(&uniforms);
+
+    // Inactive (optimised out) variables have no location, as in a driver's
+    // own list; a uniform used by both shaders is listed once.
+    for (const auto& attrib : attribs) {
+        if (gl->fGetAttribLocation(mGLName, attrib.mappedName.c_str()) != -1)
+            out_attribs->push_back(attrib);
+    }
+    std::set<std::string> seen;
+    for (const auto& uniform : uniforms) {
+        if (!seen.insert(uniform.mappedName).second)
+            continue;
+        const std::string first = uniform.mappedName + "[0]";
+        if (gl->fGetUniformLocation(mGLName, uniform.mappedName.c_str()) != -1 ||
+            (uniform.arraySize && gl->fGetUniformLocation(mGLName, first.c_str()) != -1))
+        {
+            out_uniforms->push_back(uniform);
+        }
+    }
+    return true;
+}
+#endif
 
 bool
 WebGLProgram::FindUniformByMappedName(const nsACString& mappedName,

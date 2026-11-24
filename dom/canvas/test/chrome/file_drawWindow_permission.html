@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Canvas drawWindow permission target</title>
+<style>html, body { margin: 0; min-height: 16px; background: rgb(17, 34, 51); }</style>
+<body>
+<script>
+function inspectDrawWindow() {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 1;
+  const context = canvas.getContext("2d");
+  const result = {method: typeof context.drawWindow,
+    constants: ["DRAWWINDOW_DRAW_CARET", "DRAWWINDOW_DO_NOT_FLUSH",
+                "DRAWWINDOW_DRAW_VIEW", "DRAWWINDOW_USE_WIDGET_LAYERS",
+                "DRAWWINDOW_ASYNC_DECODE_IMAGES"].map(function(name) {
+                  return context[name];
+                })};
+  if (result.method === "function") {
+    context.drawWindow(window, 0, 0, 1, 1, "rgb(17, 34, 51)");
+    result.pixels = Array.from(context.getImageData(0, 0, 1, 1).data);
+  }
+  return result;
+}
+</script>

@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Only system callers can read a tainted canvas</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+addEventListener("load", async function() {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 1;
+  const context = canvas.getContext("2d");
+  function blob(target) {
+    return new Promise(function(resolve, reject) {
+      const timer = setTimeout(function() { reject(Error("toBlob callback timed out")); }, 5000);
+      target.toBlob(function(value) { clearTimeout(timer); resolve(value); });
+    });
+  }
+  function reads(target, ctx) {
+    return [function() { return target.toDataURL(); },
+            function() { return target.toBlob(function() {}); },
+            function() { return target.mozGetAsFile("canvas.png"); },
+            function() { return ctx.getImageData(0, 0, 1, 1); }];
+  }
+  try {
+    ok(canvas.toDataURL().startsWith("data:image/png"), "Clean content canvas still encodes");
+    ok(await blob(canvas) instanceof Blob, "Clean content canvas still returns a Blob");
+    ok(canvas.mozGetAsFile("canvas.png") instanceof File, "Clean content canvas still returns a File");
+    is(context.getImageData(0, 0, 1, 1).data.length, 4, "Clean content readback remains available");
+    const image = new Image();
+    await new Promise(function(resolve, reject) {
+      image.onload = resolve;
+      image.onerror = function() { reject(Error("Cross-origin fixture did not load")); };
+      image.src = "http://example.org/tests/dom/canvas/test/image_green-1x1.png";
+    });
+    context.drawImage(image, 0, 0);
+    for (const read of reads(canvas, context)) {
+      let name = "no exception";
+      try { read(); } catch (error) { name = error.name; }
+      is(name, "SecurityError", "Content cannot read a tainted canvas");
+    }
+    const privileged = SpecialPowers.wrap(canvas);
+    ok(privileged.toDataURL().startsWith("data:image/png"), "System caller can encode a tainted canvas");
+    ok(await blob(privileged), "System caller can obtain a tainted canvas Blob");
+    ok(privileged.mozGetAsFile("canvas.png"), "System caller can obtain a tainted canvas File");
+    is(SpecialPowers.wrap(context).getImageData(0, 0, 1, 1).data.length, 4,
+       "System caller can read tainted canvas pixels");
+  } catch (error) {
+    ok(false, String(error));
+  }
+  SimpleTest.finish();
+});
+</script>

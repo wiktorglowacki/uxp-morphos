@@ -22,7 +22,7 @@
 #include "ImageLayers.h"
 #include "ImageUtils.h"
 #include "imgTools.h"
-#include "libyuv.h"
+#include "mozilla/gfx/Swizzle.h"
 #include "nsLayoutUtils.h"
 #include "OffscreenCanvas.h"
 
@@ -231,28 +231,38 @@ CreateImageFromRawData(const gfx::IntSize& aSize,
     return nullptr;
   }
 
-  // Convert RGBA to BGRA
+  // ImageData is literal RGBA; the destination uses native ARGB words.
   RefPtr<DataSourceSurface> rgbaDataSurface = rgbaSurface->GetDataSurface();
+  if (NS_WARN_IF(!rgbaDataSurface)) {
+    return nullptr;
+  }
   RefPtr<DataSourceSurface> bgraDataSurface =
     Factory::CreateDataSourceSurfaceWithStride(rgbaDataSurface->GetSize(),
                                                SurfaceFormat::B8G8R8A8,
                                                rgbaDataSurface->Stride());
 
+  if (NS_WARN_IF(!bgraDataSurface)) {
+    return nullptr;
+  }
   DataSourceSurface::MappedSurface rgbaMap;
   DataSourceSurface::MappedSurface bgraMap;
-
-  if (NS_WARN_IF(!rgbaDataSurface->Map(DataSourceSurface::MapType::READ, &rgbaMap)) ||
-      NS_WARN_IF(!bgraDataSurface->Map(DataSourceSurface::MapType::WRITE, &bgraMap))) {
+  if (NS_WARN_IF(!rgbaDataSurface->Map(DataSourceSurface::READ, &rgbaMap))) {
+    return nullptr;
+  }
+  if (NS_WARN_IF(!bgraDataSurface->Map(DataSourceSurface::WRITE, &bgraMap))) {
+    rgbaDataSurface->Unmap();
     return nullptr;
   }
 
-  libyuv::ABGRToARGB(rgbaMap.mData, rgbaMap.mStride,
-                     bgraMap.mData, bgraMap.mStride,
-                     bgraDataSurface->GetSize().width,
-                     bgraDataSurface->GetSize().height);
-
+  bool converted = SwizzleData(rgbaMap.mData, rgbaMap.mStride, SurfaceFormat::R8G8B8A8,
+                                bgraMap.mData, bgraMap.mStride,
+                                NativeARGBByteFormat(bgraDataSurface->GetFormat()),
+                                bgraDataSurface->GetSize());
   rgbaDataSurface->Unmap();
   bgraDataSurface->Unmap();
+  if (!converted) {
+    return nullptr;
+  }
 
   // Create an Image from the BGRA SourceSurface.
   RefPtr<layers::Image> image = CreateImageFromSurface(bgraDataSurface);
@@ -596,7 +606,9 @@ ImageBitmap::PrepareForDrawTarget(gfx::DrawTarget* aTarget)
     DataSourceSurface::MappedSurface srcMap;
     DataSourceSurface::MappedSurface dstMap;
 
-    if (!dstSurface->Map(DataSourceSurface::MapType::READ_WRITE, &dstMap)) {
+    if (dstSurface->Map(DataSourceSurface::MapType::READ_WRITE, &dstMap)) {
+      srcMap = dstMap;
+    } else {
       srcSurface = dstSurface;
       if (!srcSurface->Map(DataSourceSurface::READ, &srcMap)) {
         gfxCriticalError() << "Failed to map source surface for premultiplying alpha.";
@@ -612,50 +624,17 @@ ImageBitmap::PrepareForDrawTarget(gfx::DrawTarget* aTarget)
       }
     }
 
-    uint8_t rIndex = 0;
-    uint8_t gIndex = 0;
-    uint8_t bIndex = 0;
-    uint8_t aIndex = 0;
-
-    if (mSurface->GetFormat() == SurfaceFormat::R8G8B8A8) {
-      rIndex = 0;
-      gIndex = 1;
-      bIndex = 2;
-      aIndex = 3;
-    } else if (mSurface->GetFormat() == SurfaceFormat::B8G8R8A8) {
-      rIndex = 2;
-      gIndex = 1;
-      bIndex = 0;
-      aIndex = 3;
-    } else if (mSurface->GetFormat() == SurfaceFormat::A8R8G8B8) {
-      rIndex = 1;
-      gIndex = 2;
-      bIndex = 3;
-      aIndex = 0;
-    }
-
-    for (int i = 0; i < dstSurface->GetSize().height; ++i) {
-      uint8_t* bufferPtr = dstMap.mData + dstMap.mStride * i;
-      uint8_t* srcBufferPtr = srcSurface ? srcMap.mData + srcMap.mStride * i : bufferPtr;
-      for (int i = 0; i < dstSurface->GetSize().width; ++i) {
-        uint8_t r = *(srcBufferPtr+rIndex);
-        uint8_t g = *(srcBufferPtr+gIndex);
-        uint8_t b = *(srcBufferPtr+bIndex);
-        uint8_t a = *(srcBufferPtr+aIndex);
-
-        *(bufferPtr+rIndex) = gfxUtils::sPremultiplyTable[a * 256 + r];
-        *(bufferPtr+gIndex) = gfxUtils::sPremultiplyTable[a * 256 + g];
-        *(bufferPtr+bIndex) = gfxUtils::sPremultiplyTable[a * 256 + b];
-        *(bufferPtr+aIndex) = a;
-
-        bufferPtr += 4;
-        srcBufferPtr += 4;
-      }
-    }
+    const SurfaceFormat format = NativeARGBByteFormat(mSurface->GetFormat());
+    bool converted = PremultiplyData(srcMap.mData, srcMap.mStride, format,
+                                      dstMap.mData, dstMap.mStride, format,
+                                      dstSurface->GetSize());
 
     dstSurface->Unmap();
     if (srcSurface) {
       srcSurface->Unmap();
+    }
+    if (!converted) {
+      return nullptr;
     }
 
     mSurface = dstSurface;
@@ -1530,21 +1509,31 @@ ImageBitmap::WriteStructuredClone(JSStructuredCloneWriter* aWriter,
 
   RefPtr<SourceSurface> surface =
     aImageBitmap->mData->GetAsSourceSurface();
+  if (!surface) {
+    return false;
+  }
   RefPtr<DataSourceSurface> snapshot = surface->GetDataSurface();
+  if (!snapshot) {
+    return false;
+  }
   RefPtr<DataSourceSurface> dstDataSurface;
   {
     // DataSourceSurfaceD2D1::GetStride() will call EnsureMapped implicitly and
     // won't Unmap after exiting function. So instead calling GetStride()
     // directly, using ScopedMap to get stride.
     DataSourceSurface::ScopedMap map(snapshot, DataSourceSurface::READ);
+    if (!map.IsMapped()) {
+      return false;
+    }
     dstDataSurface =
       Factory::CreateDataSourceSurfaceWithStride(snapshot->GetSize(),
                                                  snapshot->GetFormat(),
                                                  map.GetStride(),
                                                  true);
   }
-  MOZ_ASSERT(dstDataSurface);
-  Factory::CopyDataSourceSurface(snapshot, dstDataSurface);
+  if (!dstDataSurface || !Factory::CopyDataSourceSurface(snapshot, dstDataSurface)) {
+    return false;
+  }
   aClonedSurfaces.AppendElement(dstDataSurface);
   return true;
 }

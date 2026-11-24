@@ -9,6 +9,7 @@
 #include "GLContext.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/HTMLCanvasElement.h"
+#include "mozilla/gfx/Swizzle.h"
 #include "mozilla/RefPtr.h"
 #include "nsLayoutUtils.h"
 #include "WebGLBuffer.h"
@@ -788,8 +789,41 @@ TexUnpackSurface::TexOrSubImage(bool isSubImage, bool needsRespec, const char* f
         return false;
     }
 
-    const auto& srcBegin = map.GetData();
+    const uint8_t* srcBegin = map.GetData();
     const auto& srcStride = map.GetStride();
+
+    // On big-endian this port's B8G8R8A8/X8 surfaces (decoded images, 2D
+    // canvases) hold native ARGB words, bytes A,R,G,B (gfx::NativeARGBByteFormat),
+    // which the texel conversion below would read as B,G,R,A. They are turned
+    // into RGBA bytes first; opaque (X8) sources too, with alpha forced to
+    // 0xFF by the swizzle, because the texel converter has no RGBX8 source
+    // (it would abort). No-op on little-endian.
+    UniqueBuffer swizzled;
+    const auto nativeFormat = gfx::NativeARGBByteFormat(mSurf->GetFormat());
+    if (nativeFormat != mSurf->GetFormat()) {
+        // The copy below writes 4 x width bytes per row at srcStride; the
+        // stride check in ConvertIfNeeded comes too late for it.
+        if (srcStride <= 0 || srcStride / 4 < rowLength) {
+            webgl->ErrorImplementationBug("%s: Source surface stride %d below 4 x %d.",
+                                          funcName, int(srcStride), int(rowLength));
+            return false;
+        }
+        const CheckedUint32 bytes = CheckedUint32(srcStride) * rowCount;
+        if (!bytes.isValid() || !(swizzled = malloc(bytes.value())).get()) {
+            webgl->ErrorOutOfMemory("%s: Failed to swizzle source surface for upload.",
+                                    funcName);
+            return false;
+        }
+        if (!gfx::SwizzleData(srcBegin, srcStride, nativeFormat,
+                              static_cast<uint8_t*>(swizzled.get()), srcStride,
+                              gfx::SurfaceFormat::R8G8B8A8, mSurf->GetSize()))
+        {
+            webgl->ErrorImplementationBug("%s: SwizzleData failed.", funcName);
+            return false;
+        }
+        srcBegin = static_cast<const uint8_t*>(swizzled.get());
+        srcFormat = WebGLTexelFormat::RGBA8;
+    }
 
     ////
 

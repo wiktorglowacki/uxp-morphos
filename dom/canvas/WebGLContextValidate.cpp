@@ -567,9 +567,17 @@ WebGLContext::InitAndValidateGL(FailureReason* const out_failReason)
     else
         mGLMaxTextureUnits = gl->GetIntAs<GLint>(LOCAL_GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS);
 
-    if (mGLMaxTextureUnits < 8) {
-        const nsPrintfCString reason("GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: %d is < 8!",
-                                     mGLMaxTextureUnits);
+    GLint minTextureUnits = 8;
+#ifdef XP_MORPHOS
+    // Non-conformant on purpose: the R300 TinyGL driver exposes at most
+    // 4 units (forced by the TinyGL provider), not 8.
+    if (gl->GetContextType() == gl::GLContextType::MorphOS) {
+        minTextureUnits = 4;
+    }
+#endif
+    if (mGLMaxTextureUnits < minTextureUnits) {
+        const nsPrintfCString reason("GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: %d is < %d!",
+                                     mGLMaxTextureUnits, minTextureUnits);
         *out_failReason = { "FEATURE_FAILURE_WEBGL_T_UNIT", reason };
         return false;
     }

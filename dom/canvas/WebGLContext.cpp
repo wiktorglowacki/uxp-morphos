@@ -31,6 +31,7 @@
 #include "mozilla/ProcessPriorityManager.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Services.h"
+#include "mozilla/SizePrintfMacros.h"
 #include "nsContentUtils.h"
 #include "nsDisplayList.h"
 #include "nsError.h"
@@ -457,39 +458,23 @@ IsFeatureInBlacklist(const nsCOMPtr<nsIGfxInfo>& gfxInfo, int32_t feature,
 static bool
 HasAcceleratedLayers(const nsCOMPtr<nsIGfxInfo>& gfxInfo)
 {
-    int32_t status;
-
+    const int32_t features[] = {
+        nsIGfxInfo::FEATURE_DIRECT3D_9_LAYERS,
+        nsIGfxInfo::FEATURE_DIRECT3D_10_LAYERS,
+        nsIGfxInfo::FEATURE_DIRECT3D_10_1_LAYERS,
+        nsIGfxInfo::FEATURE_DIRECT3D_11_LAYERS,
+        nsIGfxInfo::FEATURE_OPENGL_LAYERS
+    };
     nsCString discardFailureId;
-    gfxUtils::ThreadSafeGetFeatureStatus(gfxInfo,
-                                         nsIGfxInfo::FEATURE_DIRECT3D_9_LAYERS,
-                                         discardFailureId,
-                                         &status);
-    if (status)
-        return true;
-    gfxUtils::ThreadSafeGetFeatureStatus(gfxInfo,
-                                         nsIGfxInfo::FEATURE_DIRECT3D_10_LAYERS,
-                                         discardFailureId,
-                                         &status);
-    if (status)
-        return true;
-    gfxUtils::ThreadSafeGetFeatureStatus(gfxInfo,
-                                         nsIGfxInfo::FEATURE_DIRECT3D_10_1_LAYERS,
-                                         discardFailureId,
-                                         &status);
-    if (status)
-        return true;
-    gfxUtils::ThreadSafeGetFeatureStatus(gfxInfo,
-                                         nsIGfxInfo::FEATURE_DIRECT3D_11_LAYERS,
-                                         discardFailureId,
-                                         &status);
-    if (status)
-        return true;
-    gfxUtils::ThreadSafeGetFeatureStatus(gfxInfo,
-                                         nsIGfxInfo::FEATURE_OPENGL_LAYERS,
-                                         discardFailureId,
-                                         &status);
-    if (status)
-        return true;
+    for (int32_t feature : features) {
+        int32_t status;
+        if (NS_SUCCEEDED(gfxUtils::ThreadSafeGetFeatureStatus(gfxInfo, feature,
+                                                              discardFailureId, &status)) &&
+            status == nsIGfxInfo::FEATURE_STATUS_OK)
+        {
+            return true;
+        }
+    }
 
     return false;
 }
@@ -743,7 +728,7 @@ WebGLContext::CreateAndInitGL(bool forceEnabled,
 
             out_failReasons->push_back(reason);
 
-            GenerateWarning(reason.info.BeginReading());
+            GenerateWarning("%s", reason.info.BeginReading());
             tryNativeGL = false;
         }
     }
@@ -770,6 +755,28 @@ WebGLContext::CreateAndInitGL(bool forceEnabled,
     return false;
 }
 
+#ifdef XP_MORPHOS
+// TinyGL: the drawing buffer is at most the BitMap side (MAX_RENDERBUFFER
+// _SIZE, 900 on a 900-line screen). ResizeBackbuffer's halving turned 950x603
+// into 475x301, so each side is clamped first instead, as Chromium does; the
+// canvas frame stretches the buffer over the canvas, and a page's viewport of
+// canvas.width is clamped to MAX_VIEWPORT_DIMS, the same side, so it still
+// covers the whole buffer. SetDimensions compares the clamped size too, else
+// every canvas.width assignment of an oversized canvas would make a new
+// buffer. Both limits are GLContext's cached values: no current context needed.
+static void
+ClampToDrawingBufferCap(gl::GLContext* gl, uint32_t* width, uint32_t* height)
+{
+    if (gl->GetContextType() != gl::GLContextType::MorphOS)
+        return;
+    const uint32_t cap = uint32_t(std::max(1, std::min(
+        gl->GetIntAs<GLint>(LOCAL_GL_MAX_RENDERBUFFER_SIZE),
+        gl->GetIntAs<GLint>(LOCAL_GL_MAX_TEXTURE_SIZE))));
+    *width = std::min(*width, cap);
+    *height = std::min(*height, cap);
+}
+#endif
+
 // Fallback for resizes:
 bool
 WebGLContext::ResizeBackbuffer(uint32_t requestedWidth,
@@ -777,6 +784,10 @@ WebGLContext::ResizeBackbuffer(uint32_t requestedWidth,
 {
     uint32_t width = requestedWidth;
     uint32_t height = requestedHeight;
+
+#ifdef XP_MORPHOS
+    ClampToDrawingBufferCap(gl, &width, &height);
+#endif
 
     bool resized = false;
     while (width || height) {
@@ -868,6 +879,9 @@ WebGLContext::SetDimensions(int32_t signedWidth, int32_t signedHeight)
 
     // If we already have a gl context, then we just need to resize it
     if (gl) {
+#ifdef XP_MORPHOS
+        ClampToDrawingBufferCap(gl, &width, &height);
+#endif
         if ((uint32_t)mWidth == width &&
             (uint32_t)mHeight == height)
         {
@@ -942,6 +956,17 @@ WebGLContext::SetDimensions(int32_t signedWidth, int32_t signedHeight)
         ThrowEvent_WebGLContextCreationError(text);
         return NS_ERROR_FAILURE;
     }
+
+#ifdef XP_MORPHOS
+    if (gMorphOSWebGLStalled) {
+        const nsLiteralCString text("WebGL is off until the browser is restarted: the"
+                                    " graphics driver stopped answering while a WebGL"
+                                    " page was drawing. Restart the computer before"
+                                    " using WebGL again.");
+        ThrowEvent_WebGLContextCreationError(text);
+        return NS_ERROR_FAILURE;
+    }
+#endif
 
     if (gfxPrefs::WebGLDisableFailIfMajorPerformanceCaveat()) {
         mOptions.failIfMajorPerformanceCaveat = false;
@@ -1100,8 +1125,19 @@ WebGLContext::ClearBackbufferIfNeeded()
 void
 WebGLContext::LoseOldestWebGLContextIfLimitExceeded()
 {
+#ifdef XP_MORPHOS
+    // Each one is a TinyGL context next to the browser's own; the X5000 held
+    // 8 beside it. The checks below count the *other* contexts, so these allow
+    // 4 live per principal and 8 in all, this one included. With
+    // morphos.webgl.enabled false no context has a GL context and this
+    // function keeps the stock limits.
+    const bool tinyGL = Preferences::GetBool("morphos.webgl.enabled", false);
+    const size_t kMaxWebGLContextsPerPrincipal = tinyGL ? 3 : 16;
+    const size_t kMaxWebGLContexts             = tinyGL ? 7 : 32;
+#else
     const size_t kMaxWebGLContextsPerPrincipal = 16;
     const size_t kMaxWebGLContexts             = 32;
+#endif
     MOZ_ASSERT(kMaxWebGLContextsPerPrincipal < kMaxWebGLContexts);
 
     if (!NS_IsMainThread()) {
@@ -1139,6 +1175,13 @@ WebGLContext::LoseOldestWebGLContextIfLimitExceeded()
         if (contexts[i]->IsContextLost())
             continue;
 
+#ifdef XP_MORPHOS
+        // A context whose creation failed holds no GL context; counting it
+        // would lose a working one in its place.
+        if (tinyGL && !contexts[i]->gl)
+            continue;
+#endif
+
         if (!contexts[i]->GetCanvas()) {
             // Zombie context: the canvas is already destroyed, but something else
             // (typically the compositor) is still holding on to the context.
@@ -1148,8 +1191,16 @@ WebGLContext::LoseOldestWebGLContextIfLimitExceeded()
         }
 
         numContexts++;
-        if (contexts[i]->mLastUseIndex < oldestIndex) {
-            oldestIndex = contexts[i]->mLastUseIndex;
+#ifdef XP_MORPHOS
+        // An active document's context sorts after any BFCache/inactive one.
+        const uint64_t ageKey = (contexts[i]->mLastUseIndex & (UINT64_MAX >> 1)) |
+            (tinyGL && !contexts[i]->GetCanvas()->OwnerDoc()->IsCurrentActiveDocument()
+             ? 0 : (uint64_t(1) << 63));
+#else
+        const uint64_t ageKey = contexts[i]->mLastUseIndex;
+#endif
+        if (ageKey < oldestIndex) {
+            oldestIndex = ageKey;
             oldestContext = contexts[i];
         }
 
@@ -1159,21 +1210,21 @@ WebGLContext::LoseOldestWebGLContextIfLimitExceeded()
         nsresult rv = ourPrincipal->Equals(theirPrincipal, &samePrincipal);
         if (NS_SUCCEEDED(rv) && samePrincipal) {
             numContextsThisPrincipal++;
-            if (contexts[i]->mLastUseIndex < oldestIndexThisPrincipal) {
-                oldestIndexThisPrincipal = contexts[i]->mLastUseIndex;
+            if (ageKey < oldestIndexThisPrincipal) {
+                oldestIndexThisPrincipal = ageKey;
                 oldestContextThisPrincipal = contexts[i];
             }
         }
     }
 
     if (numContextsThisPrincipal > kMaxWebGLContextsPerPrincipal) {
-        GenerateWarning("Exceeded %d live WebGL contexts for this principal, losing the "
+        GenerateWarning("Exceeded %" PRIuSIZE " live WebGL contexts for this principal, losing the "
                         "least recently used one.", kMaxWebGLContextsPerPrincipal);
         MOZ_ASSERT(oldestContextThisPrincipal); // if we reach this point, this can't be null
         const_cast<WebGLContext*>(oldestContextThisPrincipal)->LoseContext();
     } else if (numContexts > kMaxWebGLContexts) {
-        GenerateWarning("Exceeded %d live WebGL contexts, losing the least recently used one.",
-                        kMaxWebGLContexts);
+        GenerateWarning("Exceeded %" PRIuSIZE " live WebGL contexts, losing the least "
+                        "recently used one.", kMaxWebGLContexts);
         MOZ_ASSERT(oldestContext); // if we reach this point, this can't be null
         const_cast<WebGLContext*>(oldestContext)->LoseContext();
     }
@@ -1846,7 +1897,7 @@ WebGLContext::ForceLoseContext(bool simulateLosing)
 #ifdef DEBUG
     printf_stderr("WebGL(%p)::ForceLoseContext\n", this);
 #endif
-    MOZ_ASSERT(!IsContextLost());
+    MOZ_ASSERT(mContextStatus == ContextNotLost);
     mContextStatus = ContextLostAwaitingEvent;
     mContextLostErrorSet = false;
 
@@ -1857,6 +1908,37 @@ WebGLContext::ForceLoseContext(bool simulateLosing)
     // Queue up a task, since we know the status changed.
     EnqueueUpdateContextLossStatus();
 }
+
+#ifdef XP_MORPHOS
+// The TinyGL driver stalled (gfx/gl/GLContextProviderMorphOS.cpp, Stalled):
+// every WebGL context is lost for good. Not from inside the GL call that
+// found it: ForceLoseContext destroys the GL context its callers still use.
+void
+WebGLContext::LoseStalledContexts()
+{
+    const WebGLMemoryTracker::ContextsArrayType& contexts = WebGLMemoryTracker::Contexts();
+    for (size_t i = 0; i < contexts.Length(); ++i) {
+        WebGLContext* context = const_cast<WebGLContext*>(contexts[i]);
+        // Every context, also one lost earlier whose page asked for a
+        // restore: it would try one each second forever, each ending in a
+        // webglcontextcreationerror.
+        context->mAllowContextRestore = false;
+        if (context->mContextStatus == ContextNotLost && context->gl) {
+            context->GenerateWarning("The graphics driver stopped answering: WebGL is off"
+                                     " until the browser is restarted.");
+            context->ForceLoseContext();
+        }
+    }
+}
+
+extern "C" void
+MorphOSWebGLDriverStalled()
+{
+    NS_DispatchToMainThread(NS_NewRunnableFunction([] {
+        mozilla::WebGLContext::LoseStalledContexts();
+    }));
+}
+#endif
 
 void
 WebGLContext::ForceRestoreContext()
@@ -1880,7 +1962,9 @@ WebGLContext::MakeContextCurrent() const
 already_AddRefed<mozilla::gfx::SourceSurface>
 WebGLContext::GetSurfaceSnapshot(bool* out_premultAlpha)
 {
-    if (!gl)
+    // Lost with gl still set: MorphOS, between a driver stall and
+    // LoseStalledContexts. A readback would return an unwritten surface.
+    if (!gl || IsContextLost())
         return nullptr;
 
     bool hasAlpha = mOptions.alpha;
@@ -1895,6 +1979,7 @@ WebGLContext::GetSurfaceSnapshot(bool* out_premultAlpha)
     }
 
     gl->MakeCurrent();
+    bool readSuccess;
     {
         ScopedBindFramebuffer autoFB(gl, 0);
         ClearBackbufferIfNeeded();
@@ -1905,11 +1990,15 @@ WebGLContext::GetSurfaceSnapshot(bool* out_premultAlpha)
         if (readBufferMode != LOCAL_GL_BACK) {
             gl->fReadBuffer(LOCAL_GL_BACK);
         }
-        ReadPixelsIntoDataSurface(gl, surf);
+        readSuccess = ReadPixelsIntoDataSurface(gl, surf);
 
         if (readBufferMode != LOCAL_GL_BACK) {
             gl->fReadBuffer(readBufferMode);
         }
+    }
+
+    if (!readSuccess) {
+        return nullptr;
     }
 
     if (out_premultAlpha) {
