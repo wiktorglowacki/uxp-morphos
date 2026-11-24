@@ -17,13 +17,23 @@ function createFileWithData(fileData) {
   }
   outStream.write(fileData, fileData.length);
   outStream.close();
-  var domFile = File.createFromNsIFile(testFile);
-  if (willDelete) {
-    testFile.remove(/* recursive: */ false);
-  }
-  return domFile;
+
+  return File.createFromNsIFile(testFile).then(function(domFile) {
+    if (willDelete) {
+      testFile.remove(/* recursive: */ false);
+    }
+    return domFile;
+  });
 }
 
 addMessageListener("files.open", function (message) {
-  sendAsyncMessage("files.opened", message.map(createFileWithData));
+  let promises = [];
+
+  for (let fileData of message) {
+    promises.push(createFileWithData(fileData));
+  }
+
+  Promise.all(promises).then(list => {
+    sendAsyncMessage("files.opened", list);
+  });
 });

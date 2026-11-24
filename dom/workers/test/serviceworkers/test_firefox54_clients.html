@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox54 Client.type, close scope and focus order</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+(async function() {
+  var registration, frames = [];
+  try {
+    // The real mochitest harness supplies prefs; the portable runner sets them
+    // before creating this content frame.
+    if (typeof SpecialPowers !== "undefined") await new Promise(function(resolve) {
+      SpecialPowers.pushPrefEnv({set: [["dom.serviceWorkers.enabled", true],
+                                     ["dom.serviceWorkers.testing.enabled", true]]}, resolve);
+    });
+    registration = await navigator.serviceWorker.register("firefox54_clients_worker.js", {scope: "firefox54_clients/"});
+    var worker = registration.installing || registration.waiting || registration.active;
+    if (worker.state !== "activated") await new Promise(function(resolve, reject) {
+      worker.addEventListener("statechange", function() {
+        if (worker.state === "activated") resolve();
+        if (worker.state === "redundant") reject(Error("Worker became redundant"));
+      });
+    });
+    var prefix = new URL("firefox54_clients/frame.html", location.href).href;
+    for (var name of ["one", "two", "three"]) {
+      var frame = document.createElement("iframe");
+      var loaded = new Promise(function(resolve) { frame.onload = resolve; });
+      frame.src = prefix + "?name=" + name;
+      document.body.appendChild(frame); frames.push(frame); await loaded;
+      ok(!!frame.contentWindow.navigator.serviceWorker.controller, "Client " + name + " is actually controlled");
+    }
+    function query(includeUncontrolled) {
+      return new Promise(function(resolve, reject) {
+        var channel = new MessageChannel();
+        channel.port1.onmessage = function(event) { channel.port1.close(); resolve(event.data); };
+        channel.port1.onmessageerror = function() { channel.port1.close(); reject(Error("Invalid worker reply")); };
+        worker.postMessage({prefix: prefix, includeUncontrolled: includeUncontrolled}, [channel.port2]);
+      });
+    }
+    async function expectOrder(names) {
+      for (var includeUncontrolled of [false, true]) {
+        var result = await query(includeUncontrolled);
+        ok(!result.closeExposed, "Service workers do not expose close");
+        ok(result.typeGetter, "Client.type is an actual readonly native getter");
+        is(result.clients.length, 3, "All three actual clients are returned");
+        is(result.clients.map(function(client) { return new URL(client.url).searchParams.get("name"); }).join(","),
+           names.join(","), "Client order is recent focus then creation (uncontrolled=" + includeUncontrolled + ")");
+        result.clients.forEach(function(client) { is(client.type, "window", "Actual WindowClient type is window"); });
+      }
+    }
+    await expectOrder(["one", "two", "three"]);
+    frames[2].contentWindow.document.getElementById("focus").focus();
+    ok(frames[2].contentDocument.hasFocus(), "Third client actually gained focus");
+    frames[0].contentWindow.document.getElementById("focus").focus();
+    ok(frames[0].contentDocument.hasFocus(), "First client actually gained focus");
+    await expectOrder(["one", "three", "two"]);
+    frames[2].contentWindow.document.getElementById("focus").focus();
+    frames[1].contentWindow.document.getElementById("focus").focus();
+    ok(frames[1].contentDocument.hasFocus(), "Second client actually gained focus");
+    await expectOrder(["two", "three", "one"]);
+  } catch (error) { ok(false, "Firefox54 clients failed: " + error); }
+  finally {
+    frames.forEach(function(frame) { frame.remove(); });
+    if (registration) ok(await registration.unregister(), "Test registration removed");
+    SimpleTest.finish();
+  }
+})();
+</script>

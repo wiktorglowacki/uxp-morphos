@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox54 event and FileList interfaces in worker globals</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script src="firefox54_interfaces_worker.js"></script>
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+(async function() {
+  var worker, shared, registration, channel;
+  function admit(rows, scope) {
+    is(rows.length, 14, scope + " returns every interface assertion");
+    rows.forEach(function(row) { ok(row.pass, scope + ": " + row.message); });
+  }
+  function receive(target, scope, trigger, errorTarget) {
+    return new Promise(function(resolve, reject) {
+      target.onmessage = function(event) { admit(event.data, scope); resolve(); };
+      (errorTarget || target).onerror = function(error) { reject(Error(scope + ": " + error.message)); };
+      trigger();
+    });
+  }
+  try {
+    admit(interfaceChecks(window), "Window");
+    worker = new Worker("firefox54_interfaces_worker.js");
+    await receive(worker, "DedicatedWorker", function() { worker.postMessage("check"); });
+    shared = new SharedWorker("firefox54_interfaces_worker.js", "firefox54-interfaces");
+    await receive(shared.port, "SharedWorker", function() { shared.port.start(); }, shared);
+    registration = await navigator.serviceWorker.register("firefox54_interfaces_worker.js", {scope: "firefox54-interface-scope/"});
+    var service = registration.installing || registration.waiting || registration.active;
+    await new Promise(function(resolve, reject) {
+      function changed() {
+        if (service.state === "activated") { service.removeEventListener("statechange", changed); resolve(); }
+        if (service.state === "redundant") { service.removeEventListener("statechange", changed); reject(Error("ServiceWorker became redundant")); }
+      }
+      service.addEventListener("statechange", changed);
+      changed();
+    });
+    channel = new MessageChannel();
+    await receive(channel.port1, "ServiceWorker", function() {
+      channel.port1.start();
+      service.postMessage("check", [channel.port2]);
+    });
+  } catch (error) { ok(false, "Interface exposure failed: " + error); }
+  finally {
+    if (worker) worker.terminate();
+    if (shared) shared.port.close();
+    if (channel) channel.port1.close();
+    if (registration) await registration.unregister();
+    SimpleTest.finish();
+  }
+})();
+</script>

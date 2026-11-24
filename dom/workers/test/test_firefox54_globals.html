@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox54 worker globals and covered URL, origin, timestamp and Request behavior</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+(async function() {
+  var worker, shared;
+  try {
+    var before = performance.now(), event = new Event("check"), after = performance.now();
+    ok(Number.isFinite(event.timeStamp) && event.timeStamp >= before - 2 && event.timeStamp <= after + 2,
+       "Window event timeStamp is relative monotonic high resolution time");
+    is(window.origin, location.origin, "Window origin is its actual origin");
+    var origin = window.origin;
+    var originDescriptor = Object.getOwnPropertyDescriptor(window, "origin");
+    ok(originDescriptor && typeof originDescriptor.get === "function", "Window origin starts as an own native accessor");
+    window.origin = "replacement";
+    is(window.origin, "replacement", "Window origin is replaceable");
+    ok(delete window.origin, "The replacement is deletable");
+    ok(!Object.prototype.hasOwnProperty.call(window, "origin"), "Deleting the replacement removes the own global property");
+    Object.defineProperty(window, "origin", originDescriptor);
+    is(window.origin, origin, "Restoring the saved native descriptor restores Window origin");
+    var url = new URL("/path?q=one#fragment", location.href);
+    is(url.toJSON(), url.href, "Window URL.toJSON canonicalizes the actual href");
+    url.searchParams.set("q", "two words");
+    is(JSON.stringify(url), JSON.stringify(url.href), "Window URL JSON tracks live query updates");
+    is(new URLSearchParams({a: "x y", b: 2}).toString(), "a=x+y&b=2", "Window record initialization converts values");
+    is(new Request(location.href, {referrer: "https://other-origin.example/referrer"}).referrer,
+       "about:client", "Foreign Window referrer is stripped without throwing");
+    is(new Request(location.href, {mode: "navigate"}).mode, "same-origin", "Firefox54 explicit navigate mode converts to same-origin");
+    function receive(target, trigger) {
+      return new Promise(function(resolve, reject) {
+        target.onmessage = function(event) {
+          ok(Array.isArray(event.data) && event.data.length >= 15, "Worker returns all actual checks");
+          event.data.forEach(function(row) { ok(row.pass, row.message); });
+          resolve();
+        };
+        target.onerror = function(error) { reject(Error(error.message || "Worker failed")); };
+        trigger();
+      });
+    }
+    worker = new Worker("firefox54_globals_worker.js");
+    await receive(worker, function() { worker.postMessage("check"); });
+    shared = new SharedWorker("firefox54_globals_worker.js", "firefox54-globals");
+    shared.onerror = function(error) { ok(false, "Shared worker error: " + error.message); SimpleTest.finish(); };
+    await receive(shared.port, function() { shared.port.start(); });
+  } catch (error) { ok(false, "Firefox54 globals failed: " + error); }
+  finally {
+    if (worker) worker.terminate();
+    if (shared) shared.port.close();
+    SimpleTest.finish();
+  }
+})();
+</script>

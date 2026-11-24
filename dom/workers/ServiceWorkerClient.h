@@ -10,6 +10,7 @@
 #include "nsCOMPtr.h"
 #include "nsWrapperCache.h"
 #include "mozilla/ErrorResult.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/ClientBinding.h"
 
@@ -30,7 +31,10 @@ class ServiceWorkerClientInfo final
   friend class ServiceWorkerWindowClient;
 
 public:
-  explicit ServiceWorkerClientInfo(nsIDocument* aDoc);
+  explicit ServiceWorkerClientInfo(nsIDocument* aDoc, uint32_t aOrdinal = 0);
+
+  bool operator<(const ServiceWorkerClientInfo& aRight) const;
+  bool operator==(const ServiceWorkerClientInfo& aRight) const;
 
   const nsString& ClientId() const
   {
@@ -38,6 +42,8 @@ public:
   }
 
 private:
+  const mozilla::dom::ClientType mType;
+  const uint32_t mOrdinal;
   nsString mClientId;
   uint64_t mWindowId;
   nsString mUrl;
@@ -46,6 +52,7 @@ private:
   VisibilityState mVisibilityState;
   bool mFocused;
   FrameType mFrameType;
+  TimeStamp mLastFocusTime;
 };
 
 class ServiceWorkerClient : public nsISupports,
@@ -58,6 +65,7 @@ public:
   ServiceWorkerClient(nsISupports* aOwner,
                       const ServiceWorkerClientInfo& aClientInfo)
     : mOwner(aOwner)
+    , mType(aClientInfo.mType)
     , mId(aClientInfo.mClientId)
     , mUrl(aClientInfo.mUrl)
     , mWindowId(aClientInfo.mWindowId)
@@ -89,6 +97,9 @@ public:
     return mFrameType;
   }
 
+  mozilla::dom::ClientType
+  Type() const;
+
   void
   PostMessage(JSContext* aCx, JS::Handle<JS::Value> aMessage,
               const Sequence<JSObject*>& aTransferable,
@@ -108,6 +119,7 @@ protected:
 
 private:
   nsCOMPtr<nsISupports> mOwner;
+  const ClientType mType;
   nsString mId;
   nsString mUrl;
 

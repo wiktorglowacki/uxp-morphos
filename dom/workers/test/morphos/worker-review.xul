@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul" title="WORKER REVIEW" width="720" height="360" onload="run()">
+<description id="result" value="Running..."/>
+<script type="application/javascript"><![CDATA[
+function run() {
+  var Cc = Components.classes, Ci = Components.interfaces;
+  var prefs = Cc["@mozilla.org/preferences-service;1"].getService(Ci.nsIPrefBranch);
+  var mode = prefs.getIntPref("review.mode");
+  var lines = [], finished = false, worker;
+  function report(text) { lines.push("WORKER-REVIEW tier=" + mode + " " + text); dump(lines[lines.length-1] + "\n"); }
+  function finish(text) {
+    if (finished) return; finished = true; report(text);
+    document.title = lines[lines.length-1];
+    document.getElementById("result").setAttribute("value", lines.join("\n"));
+    var file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    file.initWithPath("XFER:worker-tier" + mode + ".txt");
+    var out = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+    out.init(file, 0x02 | 0x08 | 0x20, 0o600, 0);
+    var data=lines.join("\n")+"\n"; out.write(data,data.length); out.close();
+    if (worker) worker.terminate();
+  }
+  try {
+    var bytes = new Uint8Array(64); crypto.getRandomValues(bytes);
+    if (!bytes.some(function(b) { return b !== 0; })) throw new Error("crypto returned all zero bytes");
+    report("crypto.getRandomValues service PASS; quality not measured");
+    worker = new Worker("worker-review.js");
+    worker.onerror = function(error) { finish("FAIL " + error.message); };
+    worker.onmessage = function(event) {
+      report(event.data);
+      if (event.data.indexOf("FAIL") === 0) { finish("FAIL worker regression"); return; }
+      if (event.data === "DONE 0" || event.data === "DONE 1") {
+        var next = event.data === "DONE 0" ? 1 : 2;
+        ["baselinejit", "ion", "native_regexp"].forEach(function(name) {
+          var key="javascript.options." + name; prefs.setBoolPref(key,!prefs.getBoolPref(key));
+        });
+        report("prefs toggled for running worker");
+        setTimeout(function() { worker.postMessage(next); },1000);
+      } else if (event.data === "DONE 2") finish("PASS initialization and two option updates");
+    };
+    worker.postMessage(0);
+    setTimeout(function() { finish("FAIL timeout"); },45000);
+  } catch (error) { finish("FAIL " + error + " " + error.stack); }
+}
+]]></script></window>

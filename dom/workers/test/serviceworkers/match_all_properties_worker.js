@@ -12,7 +12,8 @@ onmessage = function(e) {
         url: client.url,
         visibilityState: client.visibilityState,
         focused: client.focused,
-        frameType: client.frameType
+        frameType: client.frameType,
+        type: client.type
       };
       client.postMessage(response);
     }

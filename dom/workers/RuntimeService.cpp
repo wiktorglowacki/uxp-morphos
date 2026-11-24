@@ -250,7 +250,7 @@ GetWorkerPref(const nsACString& aPref,
 // "name|scriptSpec^key1=val1&key2=val2&key3=val3"
 void
 GenerateSharedWorkerKey(const nsACString& aScriptSpec,
-                        const nsACString& aName,
+                        const nsAString& aName,
                         const PrincipalOriginAttributes& aAttrs,
                         nsCString& aKey)
 {
@@ -259,7 +259,7 @@ GenerateSharedWorkerKey(const nsACString& aScriptSpec,
 
   aKey.Truncate();
   aKey.SetCapacity(aName.Length() + aScriptSpec.Length() + suffix.Length() + 2);
-  aKey.Append(aName);
+  aKey.Append(NS_ConvertUTF16toUTF8(aName));
   aKey.Append('|');
   aKey.Append(aScriptSpec);
   aKey.Append(suffix);
@@ -938,6 +938,13 @@ InitJSContextForWorker(WorkerPrivate* aWorkerPrivate, JSContext* aWorkerCx)
   }
 
   JS::ContextOptionsRef(aWorkerCx) = settings.contextOptions;
+#ifdef XP_MORPHOS
+  JS::ApplyMorphOSJitOptions(JS::ContextOptionsRef(aWorkerCx));
+  MorphOSTrace("worker-init baseline=%d ion=%d regexp=%d",
+               (int)JS::ContextOptionsRef(aWorkerCx).baseline(),
+               (int)JS::ContextOptionsRef(aWorkerCx).ion(),
+               (int)JS::ContextOptionsRef(aWorkerCx).nativeRegExp());
+#endif
 
   JSSettings::JSGCSettingsArray& gcSettings = settings.gcSettings;
 
@@ -1608,7 +1615,7 @@ RuntimeService::RegisterWorker(WorkerPrivate* aWorkerPrivate)
     }
 
     if (isSharedWorker) {
-      const nsCString& sharedWorkerName = aWorkerPrivate->WorkerName();
+      const nsString& sharedWorkerName(aWorkerPrivate->WorkerName());
       nsAutoCString key;
       GenerateSharedWorkerKey(sharedWorkerScriptSpec, sharedWorkerName,
                               aWorkerPrivate->GetOriginAttributes(), key);
@@ -2344,7 +2351,7 @@ RuntimeService::ResumeWorkersForWindow(nsPIDOMWindowInner* aWindow)
 nsresult
 RuntimeService::CreateSharedWorker(const GlobalObject& aGlobal,
                                    const nsAString& aScriptURL,
-                                   const nsACString& aName,
+                                   const nsAString& aName,
                                    SharedWorker** aSharedWorker)
 {
   AssertIsOnMainThread();
@@ -2369,7 +2376,7 @@ nsresult
 RuntimeService::CreateSharedWorkerFromLoadInfo(JSContext* aCx,
                                                WorkerLoadInfo* aLoadInfo,
                                                const nsAString& aScriptURL,
-                                               const nsACString& aName,
+                                               const nsAString& aName,
                                                SharedWorker** aSharedWorker)
 {
   AssertIsOnMainThread();
@@ -2414,7 +2421,8 @@ RuntimeService::CreateSharedWorkerFromLoadInfo(JSContext* aCx,
   if (!workerPrivate) {
     workerPrivate =
       WorkerPrivate::Constructor(aCx, aScriptURL, false,
-                                 WorkerTypeShared, aName, aLoadInfo, rv);
+                                 WorkerTypeShared, aName, NullCString(),
+                                 aLoadInfo, rv);
     NS_ENSURE_TRUE(workerPrivate, rv.StealNSResult());
 
     created = true;

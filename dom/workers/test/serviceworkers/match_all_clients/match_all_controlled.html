@@ -54,6 +54,8 @@
     result = msg.data.frameType === frameType;
     postResult(result, "Client frameType test. expected=" + frameType);
 
+    postResult(msg.data.type === "window", "Client type is window");
+
     postResult(true, "DONE");
     window.close();
   };
