@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MorphOS native window resize</title>
+<style>
+html,body { margin:0; width:100%; height:100%; overflow:hidden; font:18px sans-serif; }
+body { background:#f2f2f2; box-shadow:inset 0 0 0 6px #0060b0; }
+#size { position:fixed; top:16px; left:16px; white-space:pre; }
+#panels { position:fixed; left:16px; right:16px; top:108px; bottom:86px;
+          display:flex; border:3px solid black; }
+#panels div { flex:1; min-width:0; padding:12px; }
+#left { background:#f9a23b; } #right { background:#42c5ca; }
+#target { position:fixed; right:16px; bottom:16px; width:160px; height:48px; font-size:18px; }
+#input { position:fixed; left:16px; bottom:20px; width:180px; font-size:18px; }
+</style>
+<div id="size"></div>
+<div id="panels"><div id="left">Left half</div><div id="right">Right half</div></div>
+<input id="input" placeholder="Type after resize">
+<button id="target">Click after resize</button>
+<script>
+(function() {
+  var previous = null, clicks = 0;
+  function report(text) { dump("RESIZE-REVIEW " + text + "\n"); }
+  function snapshot() {
+    var width = innerWidth, height = innerHeight;
+    var direction = !previous ? "initial" :
+      width < previous[0] || height < previous[1] ? "shrink" : "grow";
+    var layoutOK = document.documentElement.clientWidth === width &&
+                   document.documentElement.clientHeight === height;
+    document.getElementById("size").textContent = "Viewport " + width + " x " + height +
+      "\nLast resize: " + direction + "; clicks: " + clicks;
+    report((layoutOK ? "PASS " : "FAIL ") + direction + " viewport=" + width + "x" + height +
+           " root=" + document.documentElement.clientWidth + "x" + document.documentElement.clientHeight);
+    previous = [width, height];
+  }
+  addEventListener("resize", function() { requestAnimationFrame(snapshot); });
+  document.getElementById("target").onclick = function(event) {
+    ++clicks;
+    report("PASS click=" + clicks + " trusted=" + event.isTrusted + " at=" + event.clientX + "," + event.clientY +
+           " viewport=" + innerWidth + "x" + innerHeight);
+    snapshot();
+  };
+  document.getElementById("input").oninput = function(event) {
+    report("PASS input=" + this.value + " trusted=" + event.isTrusted);
+  };
+  requestAnimationFrame(snapshot);
+})();
+</script>

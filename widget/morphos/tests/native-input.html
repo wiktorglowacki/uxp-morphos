@@ -1,0 +1,116 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WIDGET-REVIEW READY</title>
+<style>
+  body { font: 16px sans-serif; margin: 20px; }
+  #target { background: #bde0ff; border: 2px solid #226699; width: 460px;
+            padding: 24px 0; text-align: center; user-select: none; }
+  input { width: 300px; font: inherit; }
+  button { margin: 10px 10px 10px 0; font: inherit; }
+  pre { white-space: pre-wrap; }
+  #spacer { height: 1800px; }
+</style>
+<div id="target">Double/triple click here, then right-click here</div>
+<p><input id="edit" value="before"></p>
+<button id="modal">Native modal test</button>
+<button id="lifetime">Open focus-close window</button>
+<p>Triple-click the blue area without moving. Wait a second, then right-click
+it. For the modal test, attempt typing, scrolling and right-clicking in this
+parent while the dialog is open, then click the dialog's OK button.</p>
+<p>For the lifetime test, wait for the child to say ARMED, click this parent,
+then activate the child. It must close without crashing the browser.</p>
+<p><a href="#ordinary-context">Right-click this link to check the browser's
+own context popup (the blue area suppresses its popup to count the event).</a></p>
+<pre id="results">Awaiting native input.</pre>
+<p id="menu-colors" style="background: Menu; color: MenuText"><span id="transparent-color" style="background: transparent">System menu colors</span></p>
+<div id="spacer"></div>
+<script>
+"use strict";
+var target = document.getElementById("target");
+var edit = document.getElementById("edit");
+var results = document.getElementById("results");
+var downs = [], ups = [], clicks = [], doubles = [], contexts = 0;
+var keydowns = 0, wheels = 0, failures = 0;
+function report(text) {
+  results.textContent += "\n" + text;
+  dump("WIDGET-REVIEW " + text + "\n");
+}
+function check(ok, text) {
+  report((ok ? "PASS " : "FAIL ") + text);
+  if (!ok) {
+    failures++;
+    document.title = "WIDGET-REVIEW FAIL " + text;
+    throw new Error(text);
+  }
+  if (!failures) document.title = "WIDGET-REVIEW PASS " + text;
+}
+document.addEventListener("keydown", function() { keydowns++; }, true);
+document.addEventListener("wheel", function() { wheels++; }, true);
+target.addEventListener("mousedown", function(e) {
+  if (e.button === 0) {
+    downs.push(e.detail);
+    report("down " + e.detail);
+  }
+});
+target.addEventListener("mouseup", function(e) {
+  if (e.button === 0) {
+    ups.push(e.detail);
+    report("up " + e.detail);
+  }
+});
+target.addEventListener("click", function(e) {
+  if (e.button !== 0) return;
+  clicks.push(e.detail);
+  report("click " + e.detail);
+  if (clicks.length === 3) {
+    check(downs.join() === "1,2,3" && ups.join() === "1,2,3" &&
+          clicks.join() === "1,2,3" && doubles.join() === "2",
+          "native triple-click counts");
+  }
+});
+target.addEventListener("dblclick", function(e) {
+  doubles.push(e.detail);
+  check(e.isTrusted && e.detail === 2, "native double-click");
+});
+target.addEventListener("contextmenu", function(e) {
+  e.preventDefault();
+  contexts++;
+  check(e.isTrusted && e.button === 2 && (e.buttons & 2) !== 0,
+        "native contextmenu " + contexts);
+});
+document.getElementById("modal").onclick = function() {
+  var value = edit.value, keys = keydowns, scrolls = wheels, top = window.scrollY;
+  alert("Try typing/scrolling/clicking the parent, then click OK here.");
+  check(edit.value === value && keydowns === keys && wheels === scrolls &&
+        window.scrollY === top, "native modal blocks parent input");
+  setTimeout(function() {
+    check(true, "modal event loop resumes");
+  }, 250);
+};
+document.getElementById("lifetime").onclick = function() {
+  var child = window.open("", "widget-focus-close", "width=420,height=240");
+  check(!!child, "focus-close child opened");
+  child.document.write("<title>Wait to arm</title><h1>Wait to arm</h1>");
+  child.document.close();
+  setTimeout(function() {
+    if (child.closed) return;
+    child.document.title = "ARMED: close on activation";
+    child.document.body.innerHTML = "<h1>ARMED</h1>Activate the parent, then this window.";
+    child.onfocus = function() { child.close(); };
+    report("focus-close ARMED");
+  }, 1000);
+  var timer = setInterval(function() {
+    if (child.closed) {
+      clearInterval(timer);
+      check(true, "activation may destroy its widget");
+    }
+  }, 250);
+};
+report("READY");
+var menuColors = getComputedStyle(document.getElementById("menu-colors"));
+var transparentColor = getComputedStyle(document.getElementById("transparent-color"));
+log("menu colors " + menuColors.backgroundColor + " / " + menuColors.color);
+check(menuColors.backgroundColor !== transparentColor.backgroundColor &&
+      menuColors.color !== menuColors.backgroundColor,
+      "native menu color pair");
+</script>

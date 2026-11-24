@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="MorphOS native clipboard regression" width="900" height="300"
+        onload="runClipboardTest()">
+  <description id="result" value="Waiting for independent clipboard-native exchange peer..."/>
+  <script type="application/javascript" src="clipboard-probe.js"/>
+</window>
