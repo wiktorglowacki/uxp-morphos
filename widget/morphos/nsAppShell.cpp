@@ -16,6 +16,7 @@
 #include <proto/dos.h>
 #include <proto/screennotify.h>
 #include <exec/ports.h>
+#include <devices/inputevent.h>
 #include <intuition/intuition.h>
 #include <libraries/screennotify.h>
 
@@ -255,6 +256,22 @@ bool
 nsAppShell::DrainIDCMPPort()
 {
   bool handled = false;
+  const UWORD kMouseButtonMask =
+    IEQUALIFIER_LEFTBUTTON | IEQUALIFIER_RBUTTON | IEQUALIFIER_MIDBUTTON;
+  bool hasPendingMove = false;
+  struct IntuiMessage pendingMove = {};
+  RefPtr<nsWindow> pendingMoveWindow;
+
+  auto flushPendingMove = [&]() {
+    if (!hasPendingMove) {
+      return;
+    }
+    hasPendingMove = false;
+    RefPtr<nsWindow> window = pendingMoveWindow.forget();
+    if (window) {
+      window->OnIDCMPMessage(&pendingMove);
+    }
+  };
 
   const PRIntervalTime start = PR_IntervalNow();
   struct Message* message;
@@ -264,15 +281,31 @@ nsAppShell::DrainIDCMPPort()
     RefPtr<nsWindow> window = nsWindow::FindWindow(intuiMessage.IDCMPWindow);
     // A callback can close the native window and release its widget owner.
     ReplyMsg(message);
-    if (window) {
-      window->OnIDCMPMessage(&intuiMessage);
-    }
     handled = true;
+
+    if (intuiMessage.Class == IDCMP_MOUSEMOVE) {
+      if (hasPendingMove &&
+          (pendingMove.IDCMPWindow != intuiMessage.IDCMPWindow ||
+           ((pendingMove.Qualifier ^ intuiMessage.Qualifier) & kMouseButtonMask) != 0)) {
+        flushPendingMove();
+      }
+      pendingMove = intuiMessage;
+      pendingMoveWindow = window.forget();
+      hasPendingMove = true;
+    } else {
+      flushPendingMove();
+      if (window) {
+        window->OnIDCMPMessage(&intuiMessage);
+      }
+    }
+
     // Let pending paints and Gecko events run even if native input keeps arriving.
     if (PR_IntervalNow() - start >= PR_MillisecondsToInterval(10)) {
       break;
     }
   }
+
+  flushPendingMove();
 
   return handled;
 }
