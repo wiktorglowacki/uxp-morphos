@@ -177,3 +177,42 @@ add_test(function writeFromReturnsPartialCountOnBlock() {
 
   run_next_test();
 });
+
+// A closed buffered stream must fail before entering its zero-capacity loop.
+add_test(function closedBufferedWritesFailImmediately() {
+  var outPipe = new Pipe(true, true, 8, 1);
+  var buffered = new BufferedOutputStream(outPipe.outputStream, 4);
+  buffered.close();
+  do_check_throws_nsIException(() => buffered.write('x', 1), 'NS_BASE_STREAM_CLOSED');
+  do_check_throws_nsIException(() => buffered.write('', 0), 'NS_BASE_STREAM_CLOSED');
+
+  var inPipe = new Pipe(true, true, 8, 1);
+  do_check_eq(inPipe.outputStream.write('y', 1), 1);
+  do_check_throws_nsIException(() => buffered.writeFrom(inPipe.inputStream, 1), 'NS_BASE_STREAM_CLOSED');
+  do_check_eq(inPipe.inputStream.available(), 1);
+  buffered.flush();
+  buffered.close();
+  run_next_test();
+});
+
+add_test(function emptyFlushDoesNotWriteToSink() {
+  var writes = 0;
+  var sink = {
+    QueryInterface(iid) {
+      if (iid.equals(Ci.nsIOutputStream) || iid.equals(Ci.nsISupports)) return this;
+      throw Components.results.NS_ERROR_NO_INTERFACE;
+    },
+    write(data, count) { do_check_true(count > 0); writes++; return count; },
+    close() {}, flush() {}, isNonBlocking() { return false; }
+  };
+  var buffered = new BufferedOutputStream(sink, 4);
+  buffered.flush();
+  do_check_eq(writes, 0);
+  do_check_eq(buffered.write('x', 1), 1);
+  buffered.flush();
+  do_check_eq(writes, 1);
+  buffered.flush();
+  buffered.close();
+  do_check_eq(writes, 1);
+  run_next_test();
+});

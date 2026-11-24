@@ -4,6 +4,7 @@ const StandardURL = Components.Constructor("@mozilla.org/network/standard-url;1"
                                            "nsIStandardURL",
                                            "init");
 const nsIStandardURL = Components.interfaces.nsIStandardURL;
+const gPrefs = Components.classes["@mozilla.org/preferences-service;1"].getService(Components.interfaces.nsIPrefBranch);
 
 function symmetricEquality(expect, a, b)
 {
@@ -490,5 +491,89 @@ add_test(function test_emptyPassword() {
   do_check_eq(url.spec, "http://z@example.com/");
   url.password = "ppppppppppp";
   do_check_eq(url.spec, "http://z:ppppppppppp@example.com/");
+  run_next_test();
+});
+
+do_register_cleanup(function () {
+  gPrefs.clearUserPref("network.standard-url.punycode-host");
+});
+
+add_test(function test_idna_host() {
+  // See bug 945240 - this test makes sure that URLs return a punycode hostname
+  // when the pref is set, or unicode otherwise.
+
+  // First we test that the old behaviour still works properly for all methods
+  // that return strings containing the hostname
+
+  // The pref has its default (false) when the first URL of this process is
+  // created.
+  let url = stringToURL("http://user:password@ält.example.org:8080/path?query#etc");
+
+  equal(url.host, "ält.example.org");
+  equal(url.hostPort, "ält.example.org:8080");
+  equal(url.prePath, "http://user:password@ält.example.org:8080");
+  equal(url.spec, "http://user:password@ält.example.org:8080/path?query#etc");
+  equal(url.specIgnoringRef, "http://user:password@ält.example.org:8080/path?query");
+  equal(url.QueryInterface(Components.interfaces.nsISensitiveInfoHiddenURI).getSensitiveInfoHiddenSpec(), "http://user:****@ält.example.org:8080/path?query#etc");
+
+  equal(url.displayHost, "ält.example.org");
+  equal(url.displayHostPort, "ält.example.org:8080");
+  equal(url.displaySpec, "http://user:password@ält.example.org:8080/path?query#etc");
+
+  equal(url.asciiHost, "xn--lt-uia.example.org");
+  equal(url.asciiHostPort, "xn--lt-uia.example.org:8080");
+  equal(url.asciiSpec, "http://user:password@xn--lt-uia.example.org:8080/path?query#etc");
+
+  url.ref = ""; // SetRef calls InvalidateCache()
+  equal(url.spec, "http://user:password@ält.example.org:8080/path?query");
+  equal(url.displaySpec, "http://user:password@ält.example.org:8080/path?query");
+  equal(url.asciiSpec, "http://user:password@xn--lt-uia.example.org:8080/path?query");
+
+  url = stringToURL("http://user:password@www.ält.com:8080/path?query#etc");
+  url.ref = "";
+  equal(url.spec, "http://user:password@www.ält.com:8080/path?query");
+
+  // The pref is read once, when the first URL object is created (URIs are
+  // hashed by their spec, so it cannot change under them). Setting it now
+  // changes nothing, in this process or after a restart: the first URL
+  // object is created before any user pref is read, so only the default in
+  // all.js counts. The punycode results that upstream checks at this point
+  // (host "xn--lt-uia.example.org", spec with the punycode host) need a build
+  // whose all.js default is true.
+  gPrefs.setBoolPref("network.standard-url.punycode-host", true);
+
+  url = stringToURL("http://user:password@ält.example.org:8080/path?query#etc");
+  equal(url.host, "ält.example.org");
+  equal(url.hostPort, "ält.example.org:8080");
+  equal(url.prePath, "http://user:password@ält.example.org:8080");
+  equal(url.spec, "http://user:password@ält.example.org:8080/path?query#etc");
+  equal(url.specIgnoringRef, "http://user:password@ält.example.org:8080/path?query");
+
+  equal(url.displayHost, "ält.example.org");
+  equal(url.asciiHost, "xn--lt-uia.example.org");
+  equal(url.asciiSpec, "http://user:password@xn--lt-uia.example.org:8080/path?query#etc");
+
+  gPrefs.clearUserPref("network.standard-url.punycode-host");
+
+  // getCommonBaseSpec() gives the host in the form .spec has, for equal and
+  // for different URIs.
+  let a = stringToURL("http://ält.example.org/dir/a.html");
+  let b = stringToURL("http://ält.example.org/dir/b.html");
+  equal(a.getCommonBaseSpec(a), "http://ält.example.org/dir/a.html");
+  equal(a.getCommonBaseSpec(b), "http://ält.example.org/dir/");
+
+  // A full-width percent sign (U+FF05) in a host is malformed; it must not
+  // turn into an escape.
+  Assert.throws(() => { stringToURL("http://ex\uFF0541mple.com/"); },
+                "full-width percent sign in a host");
+
+  run_next_test();
+});
+
+add_test(function test_normalize_ipv6() {
+  var url = stringToURL("http://example.com");
+  url.host = "[::192.9.5.5]";
+  do_check_eq(url.spec, "http://[::c009:505]/");
+
   run_next_test();
 });
