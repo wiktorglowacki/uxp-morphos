@@ -28,21 +28,181 @@ public:
 
   bool Flatten(nsAString& aOutput)
   {
-    nsAutoString flattened;
-    if (!ProcessStylesheet(flattened, false)) {
+    if (!MayContainCSSNesting(mInput)) {
+      return false;
+    }
+
+    aOutput.Truncate();
+    aOutput.SetCapacity(mInput.Length());
+    if (!ProcessStylesheet(aOutput, false)) {
+      aOutput.Truncate();
       return false;
     }
 
     SkipWhitespaceAndComments();
     if (mPos != mInput.Length() || !mSawNesting) {
+      aOutput.Truncate();
       return false;
     }
 
-    aOutput.Assign(flattened);
     return true;
   }
 
 private:
+  // Conservative zero-allocation pre-scan. Returns false only when no '{' or
+  // '&' can appear inside any qualified rule block (so mSawNesting can never
+  // become true). Any unexpected/deeply nested construct returns true so the
+  // full flattener handles it.
+  static bool
+  MayContainCSSNesting(const nsAString& aInput)
+  {
+    const char16_t* cur = aInput.BeginReading();
+    const char16_t* end = aInput.EndReading();
+
+    enum class BlockKind : uint8_t {
+      AtRule,
+      QualifiedRule,
+    };
+    enum class StatementKind : uint8_t {
+      Start,
+      AtRule,
+      Qualified,
+    };
+
+    static const uint32_t kMaxBlockDepth = 32;
+    BlockKind stack[kMaxBlockDepth];
+    uint32_t depth = 0;
+    uint32_t qualifiedDepth = 0;
+    uint32_t parenDepth = 0;
+    uint32_t bracketDepth = 0;
+    StatementKind statement = StatementKind::Start;
+
+    while (cur < end) {
+      char16_t c = *cur;
+
+      if (c == '/' && cur + 1 < end && cur[1] == '*') {
+        cur += 2;
+        bool closed = false;
+        while (cur + 1 < end) {
+          if (cur[0] == '*' && cur[1] == '/') {
+            cur += 2;
+            closed = true;
+            break;
+          }
+          ++cur;
+        }
+        if (!closed) {
+          return false;
+        }
+        continue;
+      }
+
+      if (c == '"' || c == '\'') {
+        if (statement == StatementKind::Start) {
+          statement = StatementKind::Qualified;
+        }
+        char16_t quote = c;
+        ++cur;
+        bool closed = false;
+        while (cur < end) {
+          char16_t sc = *cur++;
+          if (sc == quote) {
+            closed = true;
+            break;
+          }
+          if (sc == '\\') {
+            if (cur < end) {
+              ++cur;
+            }
+            continue;
+          }
+          if (sc == '\n' || sc == '\r' || sc == '\f') {
+            return true;
+          }
+        }
+        if (!closed) {
+          return true;
+        }
+        continue;
+      }
+
+      ++cur;
+
+      if (IsCSSWhitespace(c)) {
+        continue;
+      }
+
+      if (c == '(') {
+        if (statement == StatementKind::Start) {
+          statement = StatementKind::Qualified;
+        }
+        ++parenDepth;
+        continue;
+      }
+      if (c == ')') {
+        if (parenDepth > 0) {
+          --parenDepth;
+        }
+        continue;
+      }
+      if (c == '[') {
+        if (statement == StatementKind::Start) {
+          statement = StatementKind::Qualified;
+        }
+        ++bracketDepth;
+        continue;
+      }
+      if (c == ']') {
+        if (bracketDepth > 0) {
+          --bracketDepth;
+        }
+        continue;
+      }
+
+      if (c == '&' && qualifiedDepth > 0) {
+        return true;
+      }
+
+      if (c == '{') {
+        if (qualifiedDepth > 0 || parenDepth > 0 || bracketDepth > 0 ||
+            depth >= kMaxBlockDepth) {
+          return true;
+        }
+        BlockKind kind = (statement == StatementKind::AtRule)
+                           ? BlockKind::AtRule
+                           : BlockKind::QualifiedRule;
+        stack[depth++] = kind;
+        if (kind == BlockKind::QualifiedRule) {
+          ++qualifiedDepth;
+        }
+        statement = StatementKind::Start;
+        continue;
+      }
+
+      if (c == '}') {
+        if (parenDepth > 0 || bracketDepth > 0 || depth == 0) {
+          return true;
+        }
+        if (stack[--depth] == BlockKind::QualifiedRule) {
+          --qualifiedDepth;
+        }
+        statement = StatementKind::Start;
+        continue;
+      }
+
+      if (c == ';' && parenDepth == 0 && bracketDepth == 0) {
+        statement = StatementKind::Start;
+        continue;
+      }
+
+      if (statement == StatementKind::Start) {
+        statement = (c == '@') ? StatementKind::AtRule
+                               : StatementKind::Qualified;
+      }
+    }
+
+    return false;
+  }
   static bool
   IsCSSWhitespace(char16_t aChar)
   {
