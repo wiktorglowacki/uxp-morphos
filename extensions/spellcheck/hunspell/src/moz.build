@@ -20,7 +20,8 @@ SOURCES += [
 DEFINES['BUILDING_LIBHUNSPELL'] = True
 
 # Hunspell must be built into libxul on SunOS. See UXP Issue #2290.
-if CONFIG['OS_TARGET'] == 'SunOS':
+# MorphOS has no loadable POSIX DSOs either, so it joins the SunOS branch.
+if CONFIG['OS_TARGET'] in ('SunOS', 'MorphOS'):
 
     FINAL_LIBRARY = 'xul'
 

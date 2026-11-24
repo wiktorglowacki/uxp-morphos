@@ -31,6 +31,7 @@
  * when we know that we are checking as a result of navigation.
  */
 
+#include "mozilla/Maybe.h"
 #include "mozilla/EditorBase.h"
 #include "mozilla/EditorUtils.h"
 #include "mozilla/Services.h"
@@ -68,6 +69,7 @@
 #include "nsContentUtils.h"
 #include "nsIObserverService.h"
 #include "nsITextControlElement.h"
+#include "nsITimer.h"
 #include "prtime.h"
 
 using namespace mozilla;
@@ -77,27 +79,28 @@ using namespace mozilla::dom;
 //#define DEBUG_INLINESPELL
 
 // the number of milliseconds that we will take at once to do spellchecking
-#define INLINESPELL_CHECK_TIMEOUT 50
+// Upstream (bug 1354641) uses 1 ms. Every round first copies and splits the
+// whole remaining text into words (SetPositionAndEnd), so on a slow machine,
+// where a millisecond holds only a few words, a long text costs
+// rounds x text length. 15 ms keeps a round below one frame at 60 Hz and
+// cuts the number of rounds; the budget covers the checking, not that set-up.
+#define INLINESPELL_CHECK_TIMEOUT 15
 
 // The number of words to check before we look at the time to see if
-// INLINESPELL_CHECK_TIMEOUT ms have elapsed. This prevents us from spending
-// too much time checking the clock. Note that misspelled words count for
-// more than one word in this calculation.
-#define INLINESPELL_TIMEOUT_CHECK_FREQUENCY 50
-
-// This number is the number of checked words a misspelled word counts for
-// when we're checking the time to see if the alloted time is up for
-// spellchecking. Misspelled words take longer to process since we have to
-// create a range, so they count more. The exact number isn't very important
-// since this just controls how often we check the current time.
-#define MISSPELLED_WORD_COUNT_PENALTY 4
+// INLINESPELL_CHECK_TIMEOUT ms have elapsed. This prevents us from getting
+// stuck and not moving forward because the INLINESPELL_CHECK_TIMEOUT might
+// be too short to a low-end machine.
+#define INLINESPELL_MINIMUM_WORDS_BEFORE_TIMEOUT 5
 
 // These notifications are broadcast when spell check starts and ends.  STARTED
 // must always be followed by ENDED.
 #define INLINESPELL_STARTED_TOPIC "inlineSpellChecker-spellCheck-started"
 #define INLINESPELL_ENDED_TOPIC "inlineSpellChecker-spellCheck-ended"
 
-static const char kMaxSpellCheckSelectionSize[] = "extensions.spellcheck.inline.max-misspellings";
+static const char kMaxSpellCheckSelectionSize[] =
+  "extensions.spellcheck.inline.max-misspellings";
+static const PRTime kMaxSpellCheckTimeInUsec =
+  INLINESPELL_CHECK_TIMEOUT * PR_USEC_PER_MSEC;
 
 mozInlineSpellStatus::mozInlineSpellStatus(mozInlineSpellChecker* aSpellChecker)
     : mSpellChecker(aSpellChecker), mWordCount(0)
@@ -475,32 +478,82 @@ mozInlineSpellStatus::PositionToCollapsedRange(nsIDOMDocument* aDocument,
 
 // mozInlineSpellResume
 
-class mozInlineSpellResume : public Runnable
+// The longest a resumption waits for an idle period before it runs anyway.
+#define INLINESPELL_IDLE_DISPATCH_TIMEOUT 1000
+
+class mozInlineSpellResume final : public Runnable
+                                 , public nsITimerCallback
 {
 public:
+  NS_DECL_ISUPPORTS_INHERITED
+
   mozInlineSpellResume(const mozInlineSpellStatus& aStatus,
                        uint32_t aDisabledAsyncToken)
-    : mDisabledAsyncToken(aDisabledAsyncToken), mStatus(aStatus) {}
+    : mDisabledAsyncToken(aDisabledAsyncToken), mStatus(Some(aStatus)), mRan(false) {}
 
+  // The resumption goes to the idle queue of the main thread (bug 1370754),
+  // so that it runs between, not in front of, input and painting.  Upstream
+  // passes a 1000 ms timeout to NS_IdleDispatchToCurrentThread(); that
+  // overload does not exist in this tree, so the timeout is a timer here:
+  // whichever of the idle queue and the timer comes first runs the check,
+  // the other finds mRan set.  The timer and this object hold each other
+  // until then; nsITimer::Cancel() (also done for pending timers at
+  // shutdown) drops the timer's reference.
   nsresult Post()
   {
-    return NS_DispatchToMainThread(this);
-  }
+    nsCOMPtr<nsIRunnable> runnable(this);
+    nsresult rv = NS_IdleDispatchToCurrentThread(runnable.forget());
+    NS_ENSURE_SUCCESS(rv, rv);
 
-  NS_IMETHOD Run() override
-  {
-    // Discard the resumption if the spell checker was disabled after the
-    // resumption was scheduled.
-    if (mDisabledAsyncToken == mStatus.mSpellChecker->mDisabledAsyncToken) {
-      mStatus.mSpellChecker->ResumeCheck(&mStatus);
+    mTimer = do_CreateInstance(NS_TIMER_CONTRACTID);
+    if (mTimer) {
+      mTimer->InitWithCallback(this, INLINESPELL_IDLE_DISPATCH_TIMEOUT,
+                               nsITimer::TYPE_ONE_SHOT);
     }
     return NS_OK;
   }
 
+  NS_IMETHOD Run() override
+  {
+    if (mRan) {
+      return NS_OK;
+    }
+    mRan = true;
+    // Canceling may drop the last reference but the caller's.
+    RefPtr<mozInlineSpellResume> kungFuDeathGrip(this);
+    if (mTimer) {
+      mTimer->Cancel();
+      mTimer = nullptr;
+    }
+
+    // Discard the resumption if the spell checker was disabled after the
+    // resumption was scheduled.
+    if (mDisabledAsyncToken == mStatus->mSpellChecker->mDisabledAsyncToken) {
+      mStatus->mSpellChecker->ResumeCheck(mStatus.ptr());
+    }
+    // When the timer ran this round, this object stays in the idle queue of
+    // the main thread until the next idle period, which may be far away on a
+    // busy page. Drop what it holds (the spell checker and the ranges, which
+    // keep their document alive) now; the queued Run() returns at mRan.
+    mStatus.reset();
+    return NS_OK;
+  }
+
+  NS_IMETHOD Notify(nsITimer* aTimer) override
+  {
+    return Run();
+  }
+
 private:
+  ~mozInlineSpellResume() {}
+
   uint32_t mDisabledAsyncToken;
-  mozInlineSpellStatus mStatus;
+  Maybe<mozInlineSpellStatus> mStatus;
+  nsCOMPtr<nsITimer> mTimer;
+  bool mRan;
 };
+
+NS_IMPL_ISUPPORTS_INHERITED(mozInlineSpellResume, Runnable, nsITimerCallback)
 
 // Used as the nsIEditorSpellCheck::InitSpellChecker callback.
 class InitEditorSpellCheckCallback final : public nsIEditorSpellCheckCallback
@@ -1253,7 +1306,7 @@ mozInlineSpellChecker::ShouldSpellCheckNode(nsIEditor* aEditor,
 {
   MOZ_ASSERT(aNode);
   if (!aNode->IsContent())
-    return true;
+    return false;
 
   nsIContent *content = aNode->AsContent();
 
@@ -1500,7 +1553,13 @@ nsresult mozInlineSpellChecker::DoSpellCheck(mozInlineSpellWordUtil& aWordUtil,
   if (! editor)
     return NS_ERROR_FAILURE;
 
-  int32_t wordsSinceTimeCheck = 0;
+  int32_t wordsChecked = 0;
+
+  // The time budget of a round covers the checking only. The set-up above
+  // cannot be interrupted, so counting it saves no main-thread time; once it
+  // alone took the whole budget every round would end at the
+  // INLINESPELL_MINIMUM_WORDS_BEFORE_TIMEOUT floor and pay the set-up again
+  // for four new words.
   PRTime beginTime = PR_Now();
 
   nsAutoString wordText;
@@ -1510,7 +1569,6 @@ nsresult mozInlineSpellChecker::DoSpellCheck(mozInlineSpellWordUtil& aWordUtil,
                                             getter_AddRefs(wordRange),
                                             &dontCheckWord)) &&
          wordRange) {
-    wordsSinceTimeCheck++;
 
     // get the range for the current word.
     nsINode *beginNode;
@@ -1522,6 +1580,25 @@ nsresult mozInlineSpellChecker::DoSpellCheck(mozInlineSpellWordUtil& aWordUtil,
     endNode = wordRange->GetEndContainer(erv);
     beginOffset = wordRange->GetStartOffset(erv);
     endOffset = wordRange->GetEndOffset(erv);
+
+    // see if we've done enough words in this round and run out of time.
+    if (wordsChecked >= INLINESPELL_MINIMUM_WORDS_BEFORE_TIMEOUT &&
+        PR_Now() > PRTime(beginTime + kMaxSpellCheckTimeInUsec)) {
+      // stop checking, our time limit has been exceeded.
+#ifdef DEBUG_INLINESPELL
+      printf("We have run out of the time, schedule next round.");
+#endif
+      // move the range to encompass the stuff that needs checking.
+      nsresult rv = aStatus->mRange->SetStart(beginNode, beginOffset);
+      if (NS_FAILED(rv)) {
+        // The range might be unhappy because the beginning is after the
+        // end. This is possible when the requested end was in the middle
+        // of a word, just ignore this situation and assume we're done.
+        return NS_OK;
+      }
+      *aDoneChecking = false;
+      return NS_OK;
+    }
 
 #ifdef DEBUG_INLINESPELL
     printf("->Got word \"%s\"", NS_ConvertUTF16toUTF8(wordText).get());
@@ -1574,33 +1651,15 @@ nsresult mozInlineSpellChecker::DoSpellCheck(mozInlineSpellWordUtil& aWordUtil,
     if (NS_FAILED(rv))
       continue;
 
+    wordsChecked++;
+
     if (isMisspelled) {
-      // misspelled words count extra toward the max
-      wordsSinceTimeCheck += MISSPELLED_WORD_COUNT_PENALTY;
       AddRange(aSpellCheckSelection, wordRange);
 
       aStatus->mWordCount ++;
       if (aStatus->mWordCount >= mMaxMisspellingsPerCheck ||
-          SpellCheckSelectionIsFull())
+          SpellCheckSelectionIsFull()) {
         break;
-    }
-
-    // see if we've run out of time, only check every N words for perf
-    if (wordsSinceTimeCheck >= INLINESPELL_TIMEOUT_CHECK_FREQUENCY) {
-      wordsSinceTimeCheck = 0;
-      if (PR_Now() > PRTime(beginTime + INLINESPELL_CHECK_TIMEOUT * PR_USEC_PER_MSEC)) {
-        // stop checking, our time limit has been exceeded
-
-        // move the range to encompass the stuff that needs checking
-        rv = aStatus->mRange->SetStart(endNode, endOffset);
-        if (NS_FAILED(rv)) {
-          // The range might be unhappy because the beginning is after the
-          // end. This is possible when the requested end was in the middle
-          // of a word, just ignore this situation and assume we're done.
-          return NS_OK;
-        }
-        *aDoneChecking = false;
-        return NS_OK;
       }
     }
   }

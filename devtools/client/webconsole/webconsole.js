@@ -1382,7 +1382,14 @@ WebConsoleFrame.prototype = {
           return null;
         }
         if (timer.error) {
-          console.error(new Error(l10n.getStr(timer.error)));
+          // A devtools langpack may lack the newer strings.
+          let msg;
+          try {
+            msg = l10n.getFormatStr(timer.error, [timer.name]);
+          } catch (e) {
+            msg = timer.error + ": " + timer.name;
+          }
+          console.error(new Error(msg));
           return null;
         }
         body = l10n.getFormatStr("timerStarted", [timer.name]);

@@ -64,9 +64,19 @@ function transformPacket(packet) {
           parameters = null;
           break;
         case "time":
-          // We don't show anything for console.time calls to match Chrome's behaviour.
           parameters = null;
-          type = MESSAGE_TYPE.NULL_MESSAGE;
+          if (timer && timer.error) {
+            // A devtools langpack may lack the newer strings.
+            try {
+              messageText = l10n.getFormatStr(timer.error, [timer.name]);
+            } catch (e) {
+              messageText = timer.error + ": " + timer.name;
+            }
+            level = MESSAGE_LEVEL.WARN;
+          } else {
+            // We don't show anything for console.time calls to match Chrome's behaviour.
+            type = MESSAGE_TYPE.NULL_MESSAGE;
+          }
           break;
         case "timeEnd":
           parameters = null;

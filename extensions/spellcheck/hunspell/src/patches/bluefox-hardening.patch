@@ -1,0 +1,301 @@
+BlueFox: harden Hunspell 1.6.1 against malformed dictionaries
+
+Found by running the 1.6.1 sources under ASan/UBSan with truncated,
+absurd-count, overlong-line, bad-UTF-8 and byte-mutated .aff/.dic files.
+Not upstream changes; re-apply (or drop where fixed) on the next update.
+
+- hashmgr.cxx: AF/AM alias tables are zero-initialised, so a table that
+  ends early no longer makes ~HashMgr free() uninitialised pointers.
+- hashmgr.cxx: a bad AM index (NULL alias) is not passed to strstr().
+- filemgr.cxx: a NUL inside a line ends the line, for .aff and .dic,
+  plain and hzip. In the .dic it made hentry::blen disagree with
+  strlen() (std::out_of_range abort in SfxEntry::add); in the .aff a
+  REP pattern starting with NUL is an empty C string and strstr() then
+  walked off the word in replchars()/cpdrep_check().
+- suggestmgr.cxx: KEY/TRY lengths come from the decoded vectors, not
+  from u8_u16()'s -1 error return (size_t wrap, unbounded read).
+- suggestmgr.cxx: leftcommonsubstring() does not index [-1] on an empty
+  word with COMPLEXPREFIXES.
+- affixmgr.cxx: cpdcase_check() tolerates csconv == NULL (set only when
+  the .aff parsed completely).
+- affixmgr.cxx: table sizes from the file are only a reserve() hint and
+  are capped at 16384, so an absurd count cannot abort on allocation.
+
+- hashmgr.cxx: a word longer than 255 bytes is skipped: hentry::blen and
+  ::clen are unsigned char, a longer word made HENTRY_DATA() point into
+  the word (garbage pointer passed to strstr() with AM aliases).
+- hashmgr.cxx: FLAG UTF-8 flags are converted w_char <-> unsigned short
+  arithmetically instead of by memcpy/cast. The pun gave byte-swapped
+  flag values on big-endian, so "*" and "?" of an unparenthesised
+  COMPOUNDRULE were not recognised there.
+- affixmgr.cxx: phonetable::hash is set to -1 when the table is created.
+  A PHONE table that ends early or is corrupt returned with the hash
+  uninitialised and phonet() indexed rules[] with heap garbage on the
+  first suggestion.
+- hashmgr.cxx: add_word() frees the flag vector of
+  add_hidden_capitalized_word() when it skips a word longer than 255
+  bytes (leak on that early return).
+- hunspell.cxx: suggest() with SUGSWITHDOTS clamps the dot count to the
+  word length; it is counted on the ICONV output and could exceed the
+  unconverted word (std::out_of_range abort).
+
+diff --git a/extensions/spellcheck/hunspell/src/affixmgr.cxx b/extensions/spellcheck/hunspell/src/affixmgr.cxx
+index ffce7bb1bd..a4c8543439 100644
+--- a/extensions/spellcheck/hunspell/src/affixmgr.cxx
++++ b/extensions/spellcheck/hunspell/src/affixmgr.cxx
+@@ -1346,7 +1346,7 @@ int AffixMgr::cpdcase_check(const char* word, int pos) {
+   } else {
+     unsigned char a = *(word + pos - 1);
+     unsigned char b = *(word + pos);
+-    if ((csconv[a].ccase || csconv[b].ccase) && (a != '-') && (b != '-'))
++    if (csconv && (csconv[a].ccase || csconv[b].ccase) && (a != '-') && (b != '-'))
+       return 1;
+   }
+   return 0;
+@@ -3718,7 +3718,7 @@ bool AffixMgr::parse_reptable(const std::string& line, FileMgr* af) {
+                            af->getlinenum());
+           return false;
+         }
+-        reptable.reserve(numrep);
++        reptable.reserve(std::min(numrep, 16384));
+         np++;
+         break;
+       }
+@@ -3910,6 +3910,9 @@ bool AffixMgr::parse_phonetable(const std::string& line, FileMgr* af) {
+         }
+         phone = new phonetable;
+         phone->utf8 = (char)utf8;
++        // valid until init_phonet_hash(): a table that ends early is still used
++        for (int k = 0; k < HASHSIZE; ++k)
++          phone->hash[k] = -1;
+         np++;
+         break;
+       }
+@@ -4001,7 +4004,7 @@ bool AffixMgr::parse_checkcpdtable(const std::string& line, FileMgr* af) {
+                            af->getlinenum());
+           return false;
+         }
+-        checkcpdtable.reserve(numcheckcpd);
++        checkcpdtable.reserve(std::min(numcheckcpd, 16384));
+         np++;
+         break;
+       }
+@@ -4098,7 +4101,7 @@ bool AffixMgr::parse_defcpdtable(const std::string& line, FileMgr* af) {
+                            af->getlinenum());
+           return false;
+         }
+-        defcpdtable.reserve(numdefcpd);
++        defcpdtable.reserve(std::min(numdefcpd, 16384));
+         np++;
+         break;
+       }
+@@ -4201,7 +4204,7 @@ bool AffixMgr::parse_maptable(const std::string& line, FileMgr* af) {
+                            af->getlinenum());
+           return false;
+         }
+-        maptable.reserve(nummap);
++        maptable.reserve(std::min(nummap, 16384));
+         np++;
+         break;
+       }
+@@ -4305,7 +4308,7 @@ bool AffixMgr::parse_breaktable(const std::string& line, FileMgr* af) {
+         }
+         if (numbreak == 0)
+           return true;
+-        breaktable.reserve(numbreak);
++        breaktable.reserve(std::min(numbreak, 16384));
+         np++;
+         break;
+       }
+@@ -4412,7 +4415,7 @@ public:
+   }
+   void initialize(int numents,
+                   char opts, unsigned short aflag) {
+-    entries.reserve(numents);
++    entries.reserve(std::min(numents, 16384));
+ 
+     if (m_at == 'P') {
+       entries.push_back(new PfxEntry(m_mgr));
+diff --git a/extensions/spellcheck/hunspell/src/filemgr.cxx b/extensions/spellcheck/hunspell/src/filemgr.cxx
+index 4a14de8762..fafe4cf111 100644
+--- a/extensions/spellcheck/hunspell/src/filemgr.cxx
++++ b/extensions/spellcheck/hunspell/src/filemgr.cxx
+@@ -108,6 +108,10 @@ bool FileMgr::getline(std::string& dest) {
+   }
+   if (!ret) {
+     --linenum;
++  } else {
++    // a NUL ends the line (.aff and .dic, plain and hzip): the parsers mix
++    // std::string lengths with C string functions
++    dest.resize(strlen(dest.c_str()));
+   }
+   return ret;
+ }
+diff --git a/extensions/spellcheck/hunspell/src/hashmgr.cxx b/extensions/spellcheck/hunspell/src/hashmgr.cxx
+index 23421b567a..11ab59b7d1 100644
+--- a/extensions/spellcheck/hunspell/src/hashmgr.cxx
++++ b/extensions/spellcheck/hunspell/src/hashmgr.cxx
+@@ -183,6 +183,15 @@ int HashMgr::add_word(const std::string& in_word,
+                       int al,
+                       const std::string* in_desc,
+                       bool onlyupcase) {
++  // hentry::blen and ::clen are unsigned char (see load_tables(); this
++  // covers add() and add_with_affix())
++  if (in_word.size() > 255) {
++    // flags2 of add_hidden_capitalized_word() belongs to the entry
++    if (onlyupcase)
++      free(aff);
++    return 0;
++  }
++
+   const std::string* word = &in_word;
+   const std::string* desc = in_desc;
+ 
+@@ -253,7 +262,7 @@ int HashMgr::add_word(const std::string& in_word,
+     } else {
+       strcpy(hpw + word->size() + 1, desc->c_str());
+     }
+-    if (strstr(HENTRY_DATA(hp), MORPH_PHON))
++    if (HENTRY_DATA(hp) && strstr(HENTRY_DATA(hp), MORPH_PHON))
+       hp->var += H_OPT_PHON;
+   } else
+     hp->var = 0;
+@@ -575,6 +584,10 @@ int HashMgr::load_tables(const char* tpath, const char* key) {
+       ap_pos = ts.find('/', ap_pos);
+     }
+ 
++    // hentry::blen and ::clen are unsigned char: skip a word that cannot be stored
++    if ((ap_pos == std::string::npos ? ts.size() : ap_pos) > 255)
++      continue;
++
+     unsigned short* flags;
+     int al;
+     if (ap_pos != std::string::npos && ap_pos != ts.size()) {
+@@ -697,7 +710,9 @@ int HashMgr::decode_flags(unsigned short** result, const std::string& flags, Fil
+       *result = (unsigned short*)malloc(len * sizeof(unsigned short));
+       if (!*result)
+         return -1;
+-      memcpy(*result, &w[0], len * sizeof(short));
++      // not memcpy: the flag value must not depend on the byte order
++      for (int i = 0; i < len; ++i)
++        (*result)[i] = (unsigned short)((w[i].h << 8) + w[i].l);
+       break;
+     }
+     default: {  // Ispell's one-character flags (erfg -> e r f g)
+@@ -768,7 +783,8 @@ bool HashMgr::decode_flags(std::vector<unsigned short>& result, const std::strin
+       size_t len = w.size();
+       size_t origsize = result.size();
+       result.resize(origsize + len);
+-      memcpy(&result[origsize], &w[0], len * sizeof(short));
++      for (size_t i = 0; i < len; ++i)
++        result[origsize + i] = (unsigned short)((w[i].h << 8) + w[i].l);
+       break;
+     }
+     default: {  // Ispell's one-character flags (erfg -> e r f g)
+@@ -799,7 +815,7 @@ unsigned short HashMgr::decode_flag(const char* f) const {
+       std::vector<w_char> w;
+       u8_u16(w, f);
+       if (!w.empty())
+-          memcpy(&s, &w[0], 1 * sizeof(short));
++          s = (unsigned short)((w[0].h << 8) + w[0].l);
+       break;
+     }
+     default:
+@@ -822,8 +838,10 @@ char* HashMgr::encode_flag(unsigned short f) const {
+     stream << f;
+     ch = stream.str();
+   } else if (flag_mode == FLAG_UNI) {
+-    const w_char* w_c = (const w_char*)&f;
+-    std::vector<w_char> w(w_c, w_c + 1);
++    w_char w_c;
++    w_c.l = (unsigned char)(f & 0xff);
++    w_c.h = (unsigned char)(f >> 8);
++    std::vector<w_char> w(1, w_c);
+     u16_u8(ch, w);
+   } else {
+     ch.push_back((unsigned char)(f));
+@@ -979,9 +997,9 @@ bool HashMgr::parse_aliasf(const std::string& line, FileMgr* af) {
+           return false;
+         }
+         aliasf =
+-            (unsigned short**)malloc(numaliasf * sizeof(unsigned short*));
++            (unsigned short**)calloc(numaliasf, sizeof(unsigned short*));
+         aliasflen =
+-            (unsigned short*)malloc(numaliasf * sizeof(unsigned short));
++            (unsigned short*)calloc(numaliasf, sizeof(unsigned short));
+         if (!aliasf || !aliasflen) {
+           numaliasf = 0;
+           if (aliasf)
+@@ -1104,7 +1122,7 @@ bool HashMgr::parse_aliasm(const std::string& line, FileMgr* af) {
+                            af->getlinenum());
+           return false;
+         }
+-        aliasm = (char**)malloc(numaliasm * sizeof(char*));
++        aliasm = (char**)calloc(numaliasm, sizeof(char*));
+         if (!aliasm) {
+           numaliasm = 0;
+           return false;
+diff --git a/extensions/spellcheck/hunspell/src/hunspell.cxx b/extensions/spellcheck/hunspell/src/hunspell.cxx
+index 1ef11df341..15bae466bd 100644
+--- a/extensions/spellcheck/hunspell/src/hunspell.cxx
++++ b/extensions/spellcheck/hunspell/src/hunspell.cxx
+@@ -78,6 +78,7 @@
+ #include "hunspell.h"
+ #include "csutil.hxx"
+ 
++#include <algorithm>
+ #include <limits>
+ #include <string>
+ 
+@@ -1093,7 +1094,8 @@ std::vector<std::string> HunspellImpl::suggest(const std::string& word) {
+   // expand suggestions with dot(s)
+   if (abbv && pAMgr && pAMgr->get_sugswithdots()) {
+     for (size_t j = 0; j < slst.size(); ++j) {
+-      slst[j].append(word.substr(word.size() - abbv));
++      // abbv was counted on the ICONV output, word is the unconverted input
++      slst[j].append(word.substr(word.size() - std::min(abbv, word.size())));
+     }
+   }
+ 
+diff --git a/extensions/spellcheck/hunspell/src/suggestmgr.cxx b/extensions/spellcheck/hunspell/src/suggestmgr.cxx
+index 73ea91e3a3..d3f9721639 100644
+--- a/extensions/spellcheck/hunspell/src/suggestmgr.cxx
++++ b/extensions/spellcheck/hunspell/src/suggestmgr.cxx
+@@ -118,7 +118,8 @@ SuggestMgr::SuggestMgr(const char* tryme, unsigned int maxn, AffixMgr* aptr) {
+ 
+   if (ckey) {
+     if (utf8) {
+-      ckeyl = u8_u16(ckey_utf, ckey);
++      u8_u16(ckey_utf, ckey);
++      ckeyl = ckey_utf.size();  // u8_u16() returns -1 on bad UTF-8
+     } else {
+       ckeyl = strlen(ckey);
+     }
+@@ -129,7 +130,8 @@ SuggestMgr::SuggestMgr(const char* tryme, unsigned int maxn, AffixMgr* aptr) {
+     if (ctry)
+       ctryl = strlen(ctry);
+     if (ctry && utf8) {
+-      ctryl = u8_u16(ctry_utf, tryme);
++      u8_u16(ctry_utf, tryme);
++      ctryl = ctry_utf.size();  // u8_u16() returns -1 on bad UTF-8
+     }
+   }
+ }
+@@ -1936,7 +1938,7 @@ int SuggestMgr::leftcommonsubstring(
+   int l2 = su2.size();
+   // decapitalize dictionary word
+   if (complexprefixes) {
+-    if (su1[l1 - 1] == su2[l2 - 1])
++    if (l1 > 0 && l2 > 0 && su1[l1 - 1] == su2[l2 - 1])
+       return 1;
+   } else {
+     unsigned short idx = su2.empty() ? 0 : (su2[0].h << 8) + su2[0].l;
+@@ -1960,7 +1962,7 @@ int SuggestMgr::leftcommonsubstring(
+   if (complexprefixes) {
+     int l1 = strlen(s1);
+     int l2 = strlen(s2);
+-    if (l1 <= l2 && s2[l1 - 1] == s2[l2 - 1])
++    if (l1 > 0 && l1 <= l2 && s2[l1 - 1] == s2[l2 - 1])
+       return 1;
+   } else if (csconv) {
+     const char* olds = s1;

@@ -52,6 +52,16 @@ function doPageErrors()
       exception: true,
       strict: false,
     },
+    "performance.mark('error-name-test', {startTime: -1});": {
+      errorMessage: /Expected startTime >= 0/,
+      errorMessageName: "MSG_PMO_UNEXPECTED_START_TIME",
+      sourceName: /test_page_errors/,
+      category: "chrome javascript",
+      timeStamp: /^\d+$/,
+      error: false,
+      warning: false,
+      exception: true,
+    },
      "'use strict'; (Object.freeze({name: 'Elsa', score: 157})).score = 0;": {
       errorMessage: /read.only/,
       errorMessageName: "JSMSG_READ_ONLY",
