@@ -18,6 +18,44 @@
 #include <pthread.h>
 #include <sys/time.h>
 
+#if defined(MORPHOS)
+#include <stddef.h>
+#include <exec/semaphores.h>
+#include <proto/exec.h>
+#if !defined(_GNU_SOURCE)
+/* The SDK gates this matching declaration on _GNU_SOURCE. */
+extern int pthread_cond_timedwait_relative_np(pthread_cond_t *cond,
+                                              pthread_mutex_t *mutex,
+                                              const struct timespec *reltime);
+#endif
+/*
+ * MorphOS libpthread's pthread_mutex_lock/unlock wrap ObtainSemaphore /
+ * ReleaseSemaphore in Forbid()/Permit() lazy-init checks and a FindTask(NULL)
+ * ownership check on every call.  NSPR always initializes PRLock.mutex and
+ * PRMonitor.lock with pthread_mutex_init() (PTHREAD_MUTEX_NORMAL, initialized
+ * SignalSemaphore, incond == 0), and libpthread's pthread_cond_wait /
+ * pthread_cond_timedwait_relative_np verify SemaphoreIsMine(&m->semaphore)
+ * and unlock/relock the same SignalSemaphore, so locking m->semaphore
+ * directly is fully interoperable.
+ */
+PR_STATIC_ASSERT(offsetof(pthread_mutex_t, semaphore) == sizeof(int));
+#define PT_LOCK_MUTEX(m)   ObtainSemaphore(&(m)->semaphore)
+#define PT_UNLOCK_MUTEX(m) ReleaseSemaphore(&(m)->semaphore)
+#else
+#define PT_LOCK_MUTEX(m)                      \
+    PR_BEGIN_MACRO                            \
+        PRIntn _rv = pthread_mutex_lock(m);   \
+        PR_ASSERT(0 == _rv);                  \
+        (void)_rv;                            \
+    PR_END_MACRO
+#define PT_UNLOCK_MUTEX(m)                    \
+    PR_BEGIN_MACRO                            \
+        PRIntn _rv = pthread_mutex_unlock(m); \
+        PR_ASSERT(0 == _rv);                  \
+        (void)_rv;                            \
+    PR_END_MACRO
+#endif
+
 static pthread_mutexattr_t _pt_mattr;
 static pthread_condattr_t _pt_cvar_attr;
 
@@ -83,8 +121,7 @@ static void pt_PostNotifies(PRLock *lock, PRBool unlock)
     /* should (may) we release lock before notifying? */
     if (unlock)
     {
-        rv = pthread_mutex_unlock(&lock->mutex);
-        PR_ASSERT(0 == rv);
+        PT_UNLOCK_MUTEX(&lock->mutex);
     }
 
     notified = &post;  /* this is where we start */
@@ -171,10 +208,8 @@ PR_IMPLEMENT(void) PR_Lock(PRLock *lock)
     /* Nb: PR_Lock must not call PR_GetCurrentThread to access the |id| or
      * |tid| field of the current thread's PRThread structure because
      * _pt_root calls PR_Lock before setting thred->id and thred->tid. */
-    PRIntn rv;
     PR_ASSERT(lock != NULL);
-    rv = pthread_mutex_lock(&lock->mutex);
-    PR_ASSERT(0 == rv);
+    PT_LOCK_MUTEX(&lock->mutex);
     PR_ASSERT(0 == lock->notified.length);
     PR_ASSERT(NULL == lock->notified.link);
     PR_ASSERT(PR_FALSE == lock->locked);
@@ -192,7 +227,6 @@ PR_IMPLEMENT(void) PR_Lock(PRLock *lock)
 PR_IMPLEMENT(PRStatus) PR_Unlock(PRLock *lock)
 {
     pthread_t self = _PT_PTHREAD_SELF();
-    PRIntn rv;
 
     PR_ASSERT(lock != NULL);
     PR_ASSERT(_PT_PTHREAD_MUTEX_IS_LOCKED(lock->mutex));
@@ -206,8 +240,7 @@ PR_IMPLEMENT(PRStatus) PR_Unlock(PRLock *lock)
     lock->locked = PR_FALSE;
     if (0 == lock->notified.length)  /* shortcut */
     {
-        rv = pthread_mutex_unlock(&lock->mutex);
-        PR_ASSERT(0 == rv);
+        PT_UNLOCK_MUTEX(&lock->mutex);
     }
     else {
         pt_PostNotifies(lock, PR_TRUE);
@@ -247,6 +280,21 @@ static PRIntn pt_TimedWait(
     pthread_cond_t *cv, pthread_mutex_t *ml, PRIntervalTime timeout)
 {
     int rv;
+#if defined(MORPHOS)
+    struct timespec rel;
+    PRUint32 ticks = PR_TicksPerSecond();
+    PRUint32 secs = timeout / ticks;
+    PRUint32 rem = timeout - (secs * ticks);
+
+    rel.tv_sec = (time_t)secs;
+    rel.tv_nsec = (long)PR_IntervalToMicroseconds(rem) * (long)PT_NANOPERMICRO;
+    if (rel.tv_nsec >= (long)PT_BILLION) {
+        rel.tv_sec += rel.tv_nsec / (long)PT_BILLION;
+        rel.tv_nsec %= (long)PT_BILLION;
+    }
+
+    rv = pthread_cond_timedwait_relative_np(cv, ml, &rel);
+#else
     struct timeval now;
     struct timespec tmo;
     PRUint32 ticks = PR_TicksPerSecond();
@@ -264,6 +312,7 @@ static PRIntn pt_TimedWait(
     tmo.tv_nsec %= PT_BILLION;
 
     rv = pthread_cond_timedwait(cv, ml, &tmo);
+#endif
 
     /* NSPR doesn't report timeouts */
     return (rv == ETIMEDOUT) ? 0 : rv;
@@ -531,6 +580,9 @@ PR_IMPLEMENT(PRMonitor*) PR_NewMonitor(void)
 
     mon->notifyTimes = 0;
     mon->entryCount = 0;
+#if defined(MORPHOS)
+    mon->entryWaiters = 0;
+#endif
     mon->refCount = 1;
     mon->name = NULL;
     return mon;
@@ -577,30 +629,23 @@ PR_IMPLEMENT(void) PR_DestroyMonitor(PRMonitor *mon)
 PR_IMPLEMENT(PRIntn) PR_GetMonitorEntryCount(PRMonitor *mon)
 {
     pthread_t self = _PT_PTHREAD_SELF();
-    PRIntn rv;
     PRIntn count = 0;
 
-    rv = pthread_mutex_lock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_LOCK_MUTEX(&mon->lock);
     if (_PT_PTHREAD_SELF_EQUAL(mon->owner, self)) {
         count = mon->entryCount;
     }
-    rv = pthread_mutex_unlock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_UNLOCK_MUTEX(&mon->lock);
     return count;
 }
 
 PR_IMPLEMENT(void) PR_AssertCurrentThreadInMonitor(PRMonitor *mon)
 {
 #if defined(DEBUG) || defined(FORCE_PR_ASSERT)
-    PRIntn rv;
-
-    rv = pthread_mutex_lock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_LOCK_MUTEX(&mon->lock);
     PR_ASSERT(mon->entryCount != 0 &&
               _PT_PTHREAD_SELF_EQUAL(mon->owner, _PT_PTHREAD_SELF()));
-    rv = pthread_mutex_unlock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_UNLOCK_MUTEX(&mon->lock);
 #endif
 }
 
@@ -610,18 +655,23 @@ PR_IMPLEMENT(void) PR_EnterMonitor(PRMonitor *mon)
     PRIntn rv;
 
     PR_ASSERT(mon != NULL);
-    rv = pthread_mutex_lock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_LOCK_MUTEX(&mon->lock);
     if (mon->entryCount != 0)
     {
         if (_PT_PTHREAD_SELF_EQUAL(mon->owner, self)) {
             goto done;
         }
+#if defined(MORPHOS)
+        mon->entryWaiters += 1;
+#endif
         while (mon->entryCount != 0)
         {
             rv = pthread_cond_wait(&mon->entryCV, &mon->lock);
             PR_ASSERT(0 == rv);
         }
+#if defined(MORPHOS)
+        mon->entryWaiters -= 1;
+#endif
     }
     /* and now I have the monitor */
     PR_ASSERT(0 == mon->notifyTimes);
@@ -630,8 +680,7 @@ PR_IMPLEMENT(void) PR_EnterMonitor(PRMonitor *mon)
 
 done:
     mon->entryCount += 1;
-    rv = pthread_mutex_unlock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_UNLOCK_MUTEX(&mon->lock);
 }  /* PR_EnterMonitor */
 
 PR_IMPLEMENT(PRStatus) PR_ExitMonitor(PRMonitor *mon)
@@ -642,15 +691,13 @@ PR_IMPLEMENT(PRStatus) PR_ExitMonitor(PRMonitor *mon)
     PRIntn notifyTimes = 0;
 
     PR_ASSERT(mon != NULL);
-    rv = pthread_mutex_lock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_LOCK_MUTEX(&mon->lock);
     /* the entries should be > 0 and we'd better be the owner */
     PR_ASSERT(mon->entryCount > 0);
     PR_ASSERT(_PT_PTHREAD_SELF_EQUAL(mon->owner, self));
     if (mon->entryCount == 0 || !_PT_PTHREAD_SELF_EQUAL(mon->owner, self))
     {
-        rv = pthread_mutex_unlock(&mon->lock);
-        PR_ASSERT(0 == rv);
+        PT_UNLOCK_MUTEX(&mon->lock);
         return PR_FAILURE;
     }
 
@@ -660,15 +707,38 @@ PR_IMPLEMENT(PRStatus) PR_ExitMonitor(PRMonitor *mon)
         /* and if it transitioned to zero - notify an entry waiter */
         /* make the owner unknown */
         _PT_PTHREAD_INVALIDATE_THR_HANDLE(mon->owner);
-        notifyEntryWaiter = PR_TRUE;
         notifyTimes = mon->notifyTimes;
         mon->notifyTimes = 0;
+#if defined(MORPHOS)
+        notifyEntryWaiter = (mon->entryWaiters > 0) ? PR_TRUE : PR_FALSE;
+        if (notifyEntryWaiter || notifyTimes) {
+            /* We will access the members of 'mon' after unlocking mon->lock.
+             * Add a reference. */
+            PR_ATOMIC_INCREMENT(&mon->refCount);
+        }
+#else
+        notifyEntryWaiter = PR_TRUE;
         /* We will access the members of 'mon' after unlocking mon->lock.
          * Add a reference. */
         PR_ATOMIC_INCREMENT(&mon->refCount);
+#endif
     }
-    rv = pthread_mutex_unlock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_UNLOCK_MUTEX(&mon->lock);
+#if defined(MORPHOS)
+    if (notifyEntryWaiter || notifyTimes)
+    {
+        if (notifyTimes) {
+            pt_PostNotifiesFromMonitor(&mon->waitCV, notifyTimes);
+        }
+        if (notifyEntryWaiter) {
+            rv = pthread_cond_signal(&mon->entryCV);
+            PR_ASSERT(0 == rv);
+        }
+        /* We are done accessing the members of 'mon'. Release the
+         * reference. */
+        PR_DestroyMonitor(mon);
+    }
+#else
     if (notifyEntryWaiter)
     {
         if (notifyTimes) {
@@ -680,18 +750,18 @@ PR_IMPLEMENT(PRStatus) PR_ExitMonitor(PRMonitor *mon)
          * reference. */
         PR_DestroyMonitor(mon);
     }
+#endif
     return PR_SUCCESS;
 }  /* PR_ExitMonitor */
 
 PR_IMPLEMENT(PRStatus) PR_Wait(PRMonitor *mon, PRIntervalTime timeout)
 {
-    PRStatus rv;
+    PRIntn rv;
     PRUint32 saved_entries;
     pthread_t saved_owner;
 
     PR_ASSERT(mon != NULL);
-    rv = pthread_mutex_lock(&mon->lock);
-    PR_ASSERT(0 == rv);
+    PT_LOCK_MUTEX(&mon->lock);
     /* the entries better be positive */
     PR_ASSERT(mon->entryCount > 0);
     /* and it better be owned by us */
@@ -715,8 +785,15 @@ PR_IMPLEMENT(PRStatus) PR_Wait(PRMonitor *mon, PRIntervalTime timeout)
         pt_PostNotifiesFromMonitor(&mon->waitCV, mon->notifyTimes);
         mon->notifyTimes = 0;
     }
+#if defined(MORPHOS)
+    if (mon->entryWaiters > 0) {
+        rv = pthread_cond_signal(&mon->entryCV);
+        PR_ASSERT(0 == rv);
+    }
+#else
     rv = pthread_cond_signal(&mon->entryCV);
     PR_ASSERT(0 == rv);
+#endif
 
     if (timeout == PR_INTERVAL_NO_TIMEOUT) {
         rv = pthread_cond_wait(&mon->waitCV, &mon->lock);
@@ -726,19 +803,31 @@ PR_IMPLEMENT(PRStatus) PR_Wait(PRMonitor *mon, PRIntervalTime timeout)
     }
     PR_ASSERT(0 == rv);
 
+#if defined(MORPHOS)
+    if (mon->entryCount != 0)
+    {
+        mon->entryWaiters += 1;
+        while (mon->entryCount != 0)
+        {
+            rv = pthread_cond_wait(&mon->entryCV, &mon->lock);
+            PR_ASSERT(0 == rv);
+        }
+        mon->entryWaiters -= 1;
+    }
+#else
     while (mon->entryCount != 0)
     {
         rv = pthread_cond_wait(&mon->entryCV, &mon->lock);
         PR_ASSERT(0 == rv);
     }
+#endif
     PR_ASSERT(0 == mon->notifyTimes);
     /* reinstate the interesting information */
     mon->entryCount = saved_entries;
     _PT_PTHREAD_COPY_THR_HANDLE(saved_owner, mon->owner);
 
-    rv = pthread_mutex_unlock(&mon->lock);
-    PR_ASSERT(0 == rv);
-    return rv;
+    PT_UNLOCK_MUTEX(&mon->lock);
+    return (0 == rv) ? PR_SUCCESS : PR_FAILURE;
 }  /* PR_Wait */
 
 PR_IMPLEMENT(PRStatus) PR_Notify(PRMonitor *mon)

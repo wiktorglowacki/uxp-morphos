@@ -1457,6 +1457,9 @@ struct PRMonitor {
                                  * unlocking the internal lock if it needs to
                                  * signal entryCV, and releases the reference
                                  * after signaling entryCV. */
+#if defined(MORPHOS)
+    PRUint32 entryWaiters;      /* threads waiting on entryCV; guarded by lock */
+#endif
 #else  /* defined(_PR_PTHREADS) */
     PRLock lock;                /* lock is only held when accessing fields
                                  * of the PRMonitor, instead of being held
