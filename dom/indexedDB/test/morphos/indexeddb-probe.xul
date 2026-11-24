@@ -1,0 +1,97 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="MorphOS IndexedDB regression" width="900" height="430"
+        onload="runTests()">
+  <description id="result" value="Opening actual IndexedDB databases..."/>
+  <script type="application/javascript"><![CDATA[
+function runTests() {
+  var Cc = Components.classes, Ci = Components.interfaces;
+  Components.utils.import("resource://gre/modules/Services.jsm");
+  var started = Date.now(), phase = "start", failures = 0, database = null;
+  var output = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+  var file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+  file.initWithPath("XFER:indexeddb-probe.txt");
+  output.init(file, 0x02 | 0x08 | 0x20, 0o600, 0); output.close();
+  function log(kind, detail) {
+    var line = "MORPHOS-IDB " + (Date.now()-started) + " " + phase + " " + kind + " " + JSON.stringify(detail) + "\n";
+    dump(line);
+    output.init(file, 0x02 | 0x08 | 0x10, 0o600, 0);
+    output.write(line, line.length); output.close();
+    document.getElementById("result").setAttribute("value", line);
+  }
+  function errorInfo(error) {
+    return {name:error && error.name, message:String(error),
+            result:error && error.result, code:error && error.code,
+            stack:error && error.stack || ""};
+  }
+  function request(request, label) {
+    return new Promise(function(resolve, reject) {
+      var timer = window.setTimeout(function() { reject(new Error("Timeout in " + label)); }, 60000);
+      request.onsuccess = function() {
+        window.clearTimeout(timer); resolve(request.result);
+      };
+      request.onerror = function(event) {
+        window.clearTimeout(timer); event.preventDefault();
+        log("request-error", {label:label, error:errorInfo(request.error)});
+        reject(request.error);
+      };
+      request.onblocked = function() { log("blocked", {label:label}); };
+    });
+  }
+  function transact(mode, operation) {
+    return new Promise(function(resolve, reject) {
+      var tx = database.transaction("records", mode), value;
+      var timer = window.setTimeout(function() { reject(new Error("Transaction timeout")); }, 60000);
+      tx.oncomplete = function() { window.clearTimeout(timer); resolve(value); };
+      tx.onabort = function() { window.clearTimeout(timer); reject(tx.error || new Error("Aborted transaction")); };
+      var item = operation(tx.objectStore("records"));
+      item.onsuccess = function() { value = item.result; };
+    });
+  }
+  function test(principal, label) {
+    var name = "morphos-idb-" + label + "-" + Date.now();
+    function open() {
+      phase = label + " open";
+      var item = principal ? indexedDB.openForPrincipal(principal, name, 1) : indexedDB.open(name, 1);
+      item.onupgradeneeded = function() { item.result.createObjectStore("records"); };
+      return request(item, phase).then(function(db) { database = db; log("open-PASS", {name:db.name, version:db.version}); });
+    }
+    return Promise.resolve().then(open).then(function() {
+      phase = label + " write";
+      return transact("readwrite", function(store) { return store.put({text:"persistent-value", bytes:new Uint8Array([0, 17, 128, 255])}, "key"); });
+    }).then(function() {
+      log("write-PASS", {}); database.close(); database = null;
+      return open();
+    }).then(function() {
+      phase = label + " reopened read";
+      return transact("readonly", function(store) { return store.get("key"); });
+    }).then(function(value) {
+      if (!value || value.text !== "persistent-value" || value.bytes.length !== 4 ||
+          value.bytes[0] !== 0 || value.bytes[1] !== 17 || value.bytes[2] !== 128 || value.bytes[3] !== 255) {
+        throw new Error("Reopened value did not survive structured cloning and storage");
+      }
+      log("read-PASS", {text:value.text, bytes:Array.from(value.bytes)});
+      database.close(); database = null;
+      phase = label + " delete";
+      return request(principal ? indexedDB.deleteForPrincipal(principal, name) : indexedDB.deleteDatabase(name), phase);
+    }).then(function() { log("delete-PASS", {}); }).catch(function(error) {
+      ++failures; log("FAIL", errorInfo(error));
+      if (database) { database.close(); database = null; }
+    });
+  }
+  var profile = Services.dirsvc.get("ProfD", Ci.nsIFile);
+  try { log("disk-space", {path:profile.path, available:profile.diskSpaceAvailable}); }
+  catch (error) { log("disk-space-error", errorInfo(error)); }
+  var principal = Services.scriptSecurityManager.createCodebasePrincipal(
+    Services.io.newURI("https://idb.morphos.invalid", null, null), {});
+  test(null, "system").then(function() { return test(principal, "content"); }).then(function() {
+    var verdict = "MORPHOS-IDB:" + (failures ? "FAIL" : "PASS");
+    log(verdict, {failures:failures}); document.title = verdict;
+    document.getElementById("result").setAttribute("value", verdict);
+    if (/[?&]quit=1(?:&|$)/.test(document.location.search)) {
+      window.setTimeout(function() { Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit); }, 1000);
+    }
+  });
+}
+  ]]></script>
+</window>

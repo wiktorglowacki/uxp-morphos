@@ -114,8 +114,9 @@ DOMStorageObserver::Notify(const char* aTopic,
                            const nsAString& aOriginAttributesPattern,
                            const nsACString& aOriginScope)
 {
-  for (uint32_t i = 0; i < mSinks.Length(); ++i) {
-    DOMStorageObserverSink* sink = mSinks[i];
+  nsTObserverArray<DOMStorageObserverSink*>::ForwardIterator iter(mSinks);
+  while (iter.HasMore()) {
+    DOMStorageObserverSink* sink = iter.GetNext();
     sink->Observe(aTopic, aOriginAttributesPattern, aOriginScope);
   }
 }

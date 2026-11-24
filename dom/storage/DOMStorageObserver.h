@@ -9,7 +9,7 @@
 #include "nsIObserver.h"
 #include "nsITimer.h"
 #include "nsWeakReference.h"
-#include "nsTArray.h"
+#include "nsTObserverArray.h"
 #include "nsString.h"
 
 namespace mozilla {
@@ -56,7 +56,7 @@ private:
   static DOMStorageObserver* sSelf;
 
   // Weak references
-  nsTArray<DOMStorageObserverSink*> mSinks;
+  nsTObserverArray<DOMStorageObserverSink*> mSinks;
   nsCOMPtr<nsITimer> mDBThreadStartDelayTimer;
 };
 
