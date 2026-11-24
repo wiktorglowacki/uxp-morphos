@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <exec/system.h>
 #include <exec/tasks.h>
 #include "cubeb/cubeb.h"
 #include "cubeb-internal.h"
@@ -86,6 +87,26 @@ ahi_pace_spend(struct ahi_pace * p, double ms)
 static double
 ahi_now_ms(void)
 {
+  static double sMsPerTick = 0.0;
+  static int sTbInit = 0;
+  if (!__atomic_load_n(&sTbInit, __ATOMIC_ACQUIRE)) {
+    double ms = 0.0;
+    ULONG tbFreq = 0;
+    if (NewGetSystemAttrsA(&tbFreq, sizeof(tbFreq),
+                           SYSTEMINFOTYPE_TBCLOCKFREQUENCY, NULL) == sizeof(tbFreq) &&
+        tbFreq > 0) {
+      ms = 1000.0 / (double)tbFreq;
+    }
+    Forbid();
+    if (!sTbInit) {
+      sMsPerTick = ms;
+      __atomic_store_n(&sTbInit, 1, __ATOMIC_RELEASE);
+    }
+    Permit();
+  }
+  if (sMsPerTick > 0.0) {
+    return (double)__builtin_ppc_get_timebase() * sMsPerTick;
+  }
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
@@ -106,7 +127,7 @@ struct cubeb_stream {
   uint64_t command, acknowledged;
   uint32_t rate, channels, frames, count;
   cubeb_sample_format format;
-  float volume;
+  Fixed volume;
   uint64_t position;
   uint32_t queued_frames;
   void * input;
@@ -246,6 +267,8 @@ ahi_thread(void * arg)
   struct AHIRequest * request[AHI_MAX_REQUESTS] = { NULL };
   uint32_t pending[AHI_MAX_REQUESTS] = { 0 };
   uint32_t inflight = 0, last = s->count - 1;
+  uint32_t queued_frames = 0;
+  uint64_t acknowledged = 0;
   int running = 0, draining = 0, primed = 0;
   BYTE wake_bit = -1;
   ULONG wait_mask = 0;
@@ -305,21 +328,32 @@ ahi_thread(void * arg)
     if (shutdown)
       break;
 
-    for (i = 0; i < s->count; ++i) {
-      if (pending[i] && CheckIO((struct IORequest *)request[i])) {
-        struct IOStdReq * io = &request[i]->ahir_Std;
-        uint32_t bytes = pending[i] * s->channels * sizeof(int16_t);
-        int error = WaitIO((struct IORequest *)request[i]);
-        if (error || io->io_Actual != bytes)
-          failed = 1;
+    {
+      uint64_t done_pos = 0;
+      uint32_t done_queued = 0;
+      for (i = 0; i < s->count; ++i) {
+        if (pending[i] && CheckIO((struct IORequest *)request[i])) {
+          struct IOStdReq * io = &request[i]->ahir_Std;
+          uint32_t bytes = pending[i] * s->channels * sizeof(int16_t);
+          int error = WaitIO((struct IORequest *)request[i]);
+          if (error || io->io_Actual != bytes)
+            failed = 1;
+          done_queued += pending[i];
+          if (!error && io->io_Actual <= bytes &&
+              io->io_Actual % (s->channels * sizeof(int16_t)) == 0)
+            done_pos += io->io_Actual / (s->channels * sizeof(int16_t));
+          pending[i] = 0;
+          --inflight;
+        }
+      }
+      if (done_queued) {
+        queued_frames -= done_queued;
+        __atomic_store_n(&s->queued_frames, queued_frames, __ATOMIC_RELEASE);
+      }
+      if (done_pos) {
         pthread_mutex_lock(&s->mutex);
-        s->queued_frames -= pending[i];
-        if (!error && io->io_Actual <= bytes &&
-            io->io_Actual % (s->channels * sizeof(int16_t)) == 0)
-          s->position += io->io_Actual / (s->channels * sizeof(int16_t));
+        s->position += done_pos;
         pthread_mutex_unlock(&s->mutex);
-        pending[i] = 0;
-        --inflight;
       }
     }
 
@@ -330,14 +364,20 @@ ahi_thread(void * arg)
          queue after every pause. */
       ahi_abort(request, pending, s->count, last);
       inflight = 0;
-      pthread_mutex_lock(&s->mutex);
-      s->position += s->queued_frames;
-      s->queued_frames = 0;
-      pthread_mutex_unlock(&s->mutex);
+      if (queued_frames) {
+        pthread_mutex_lock(&s->mutex);
+        s->position += queued_frames;
+        pthread_mutex_unlock(&s->mutex);
+        queued_frames = 0;
+        __atomic_store_n(&s->queued_frames, 0, __ATOMIC_RELEASE);
+      }
       if (running)
         s->state_cb(s, s->user, CUBEB_STATE_STOPPED);
       running = 0;
-      ahi_acknowledge(s, command);
+      if (command != acknowledged) {
+        ahi_acknowledge(s, command);
+        acknowledged = command;
+      }
       {
         int should_wait;
         pthread_mutex_lock(&s->mutex);
@@ -357,12 +397,15 @@ ahi_thread(void * arg)
       primed = 0;
       s->state_cb(s, s->user, CUBEB_STATE_STARTED);
     }
-    ahi_acknowledge(s, command);
+    if (command != acknowledged) {
+      ahi_acknowledge(s, command);
+      acknowledged = command;
+    }
 
     if (draining && !inflight) {
       pthread_mutex_lock(&s->mutex);
       if (s->command == command)
-        s->requested = 0;
+        __atomic_store_n(&s->requested, 0, __ATOMIC_RELEASE);
       pthread_mutex_unlock(&s->mutex);
       running = 0;
       s->state_cb(s, s->user, CUBEB_STATE_DRAINED);
@@ -376,9 +419,8 @@ ahi_thread(void * arg)
       int16_t * buffer;
       long frames;
       double start, took;
-      pthread_mutex_lock(&s->mutex);
-      requested = s->requested && !s->shutdown;
-      pthread_mutex_unlock(&s->mutex);
+      requested = __atomic_load_n(&s->requested, __ATOMIC_ACQUIRE) &&
+                  !__atomic_load_n(&s->shutdown, __ATOMIC_ACQUIRE);
       if (!requested)
         break;
       i = (last + 1) % s->count;
@@ -420,10 +462,9 @@ ahi_thread(void * arg)
       request[i]->ahir_Type = s->channels == 1 ? AHIST_M16S : AHIST_S16S;
       request[i]->ahir_Frequency = s->rate;
       request[i]->ahir_Position = 0x8000;
-      pthread_mutex_lock(&s->mutex);
-      request[i]->ahir_Volume = (Fixed)(s->volume * 65536.0f);
-      s->queued_frames += frames;
-      pthread_mutex_unlock(&s->mutex);
+      request[i]->ahir_Volume = __atomic_load_n(&s->volume, __ATOMIC_ACQUIRE);
+      queued_frames += frames;
+      __atomic_store_n(&s->queued_frames, queued_frames, __ATOMIC_RELEASE);
       request[i]->ahir_Link = pending[last] ? request[last] : NULL;
       pending[i] = frames;
       ++inflight;
@@ -445,14 +486,18 @@ ahi_thread(void * arg)
 error:
     ahi_abort(request, pending, s->count, last);
     inflight = 0;
+    queued_frames = 0;
+    __atomic_store_n(&s->queued_frames, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&s->mutex);
     if (s->command == command)
-      s->requested = 0;
-    s->queued_frames = 0;
+      __atomic_store_n(&s->requested, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s->mutex);
     running = 0;
     s->state_cb(s, s->user, CUBEB_STATE_ERROR);
-    ahi_acknowledge(s, command);
+    if (command != acknowledged) {
+      ahi_acknowledge(s, command);
+      acknowledged = command;
+    }
   }
 
 cleanup:
@@ -549,14 +594,25 @@ ahi_stream_init(cubeb * context, cubeb_stream ** stream, char const * name,
   if (s->count > AHI_MAX_REQUESTS) s->count = AHI_MAX_REQUESTS;
   s->frames = (latency + s->count - 1) / s->count;
   if (s->frames < 128) s->frames = 128;
-  s->volume = 1.0f;
+  s->volume = (Fixed)(1.0f * 65536.0f);
   {
-    char const * boost = getenv("BLUEFOX_AHI_BOOST");
-    if (!boost)
-      boost = getenv("POWERFOX_AHI_BOOST");
-    s->pace.share = (boost && *boost ? atoi(boost) : AHI_BOOST_SHARE) / 100.0;
-    if (s->pace.share < 0)
-      s->pace.share = 0;
+    static int boost_init = 0;
+    static double boost_share = 0.0;
+    if (!__atomic_load_n(&boost_init, __ATOMIC_ACQUIRE)) {
+      char const * boost = getenv("BLUEFOX_AHI_BOOST");
+      if (!boost)
+        boost = getenv("POWERFOX_AHI_BOOST");
+      double share = (boost && *boost ? atoi(boost) : AHI_BOOST_SHARE) / 100.0;
+      if (share < 0.0)
+        share = 0.0;
+      Forbid();
+      if (!boost_init) {
+        boost_share = share;
+        __atomic_store_n(&boost_init, 1, __ATOMIC_RELEASE);
+      }
+      Permit();
+    }
+    s->pace.share = boost_share;
   }
   s->data_cb = data_callback;
   s->state_cb = state_callback;
@@ -625,7 +681,7 @@ ahi_set_running(cubeb_stream * s, int running)
   pthread_mutex_lock(&s->mutex);
   while (s->command != s->acknowledged)
     pthread_cond_wait(&s->condition, &s->mutex);
-  s->requested = running;
+  __atomic_store_n(&s->requested, running, __ATOMIC_RELEASE);
   command = ++s->command;
   Signal(s->task, s->wake_mask);
   while (s->acknowledged < command)
@@ -641,7 +697,7 @@ static void
 ahi_stream_destroy(cubeb_stream * s)
 {
   pthread_mutex_lock(&s->mutex);
-  s->shutdown = 1;
+  __atomic_store_n(&s->shutdown, 1, __ATOMIC_RELEASE);
   Signal(s->task, s->wake_mask);
   pthread_mutex_unlock(&s->mutex);
   pthread_join(s->thread, NULL);
@@ -662,9 +718,7 @@ ahi_position(cubeb_stream * s, uint64_t * position)
 static int
 ahi_latency(cubeb_stream * s, uint32_t * latency)
 {
-  pthread_mutex_lock(&s->mutex);
-  *latency = s->queued_frames;
-  pthread_mutex_unlock(&s->mutex);
+  *latency = __atomic_load_n(&s->queued_frames, __ATOMIC_ACQUIRE);
   return CUBEB_OK;
 }
 
@@ -674,7 +728,7 @@ ahi_volume(cubeb_stream * s, float volume)
   if (!(volume >= 0.0f && volume <= 1.0f))
     return CUBEB_ERROR_INVALID_PARAMETER;
   pthread_mutex_lock(&s->mutex);
-  s->volume = volume;
+  __atomic_store_n(&s->volume, (Fixed)(volume * 65536.0f), __ATOMIC_RELEASE);
   pthread_mutex_unlock(&s->mutex);
   return CUBEB_OK;
 }
