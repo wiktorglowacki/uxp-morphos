@@ -307,9 +307,10 @@ QuoteString(Sprinter* sp, const CharT* s, size_t length, char16_t quote)
         /* Move t forward from s past un-quote-worthy characters. */
         char16_t c = *t;
         while (c < 127 && isprint(c) && c != quote && c != '\\' && c != '\t') {
-            c = *++t;
+            ++t;
             if (t == end)
                 break;
+            c = *t;
         }
 
         {

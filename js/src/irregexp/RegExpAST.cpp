@@ -55,6 +55,11 @@ FOR_EACH_REG_EXP_TREE_TYPE(MAKE_TYPE_CASE)
 FOR_EACH_REG_EXP_TREE_TYPE(MAKE_TYPE_CASE)
 #undef MAKE_TYPE_CASE
 
+// CaptureRegisters() is O(1) for every node: each node caches the interval of
+// its subtree when it is built (children are always complete before their
+// parent is constructed). It used to recurse over the whole subtree with no
+// stack check, from RegExpQuantifier::ToNode, before any checked ToNode had
+// gone deep.
 static Interval
 ListCaptureRegisters(const RegExpTreeVector& children)
 {
@@ -79,12 +84,13 @@ RegExpDisjunction::RegExpDisjunction(RegExpTreeVector* alternatives)
         min_match_ = Min(min_match_, alternative->min_match());
         max_match_ = Max(max_match_, alternative->max_match());
     }
+    capture_registers_ = ListCaptureRegisters(*alternatives);
 }
 
 Interval
 RegExpDisjunction::CaptureRegisters()
 {
-    return ListCaptureRegisters(alternatives());
+    return capture_registers_;
 }
 
 bool
@@ -132,12 +138,13 @@ RegExpAlternative::RegExpAlternative(RegExpTreeVector* nodes)
         int node_max_match = node->max_match();
         max_match_ = IncreaseBy(max_match_, node_max_match);
     }
+    capture_registers_ = ListCaptureRegisters(*nodes);
 }
 
 Interval
 RegExpAlternative::CaptureRegisters()
 {
-    return ListCaptureRegisters(nodes());
+    return capture_registers_;
 }
 
 bool
@@ -223,7 +230,7 @@ RegExpText::AppendToText(RegExpText* text)
 Interval
 RegExpQuantifier::CaptureRegisters()
 {
-    return body()->CaptureRegisters();
+    return capture_registers_;
 }
 
 // ----------------------------------------------------------------------------
@@ -244,8 +251,7 @@ RegExpCapture::IsAnchoredAtEnd()
 Interval
 RegExpCapture::CaptureRegisters()
 {
-    Interval self(StartRegister(index()), EndRegister(index()));
-    return self.Union(body()->CaptureRegisters());
+    return capture_registers_;
 }
 
 // ----------------------------------------------------------------------------
@@ -254,7 +260,7 @@ RegExpCapture::CaptureRegisters()
 Interval
 RegExpLookaround::CaptureRegisters()
 {
-    return body()->CaptureRegisters();
+    return capture_registers_;
 }
 
 bool

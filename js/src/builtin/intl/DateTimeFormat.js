@@ -897,9 +897,8 @@ function dateTimeFormatLocaleData() {
  *
  * Spec: ECMAScript Internationalization API Specification, 12.1.5.
  */
-function dateTimeFormatFormatToBind() {
+function dateTimeFormatFormatToBind(date) {
     // Steps 1.a.i-ii
-    var date = arguments.length > 0 ? arguments[0] : undefined;
     var x = (date === undefined) ? std_Date_now() : ToNumber(date);
 
     // Step 1.a.iii.
@@ -939,7 +938,7 @@ _SetCanonicalName(Intl_DateTimeFormat_format_get, "get format");
  *
  * Spec: ECMAScript Internationalization API Specification, 12.4.4.
  */
-function Intl_DateTimeFormat_formatToParts() {
+function Intl_DateTimeFormat_formatToParts(date) {
     // Steps 1-3.
     var dtf = UnwrapDateTimeFormat(this, "formatToParts");
 
@@ -947,7 +946,6 @@ function Intl_DateTimeFormat_formatToParts() {
     getDateTimeFormatInternals(dtf);
 
     // Steps 4-5.
-    var date = arguments.length > 0 ? arguments[0] : undefined;
     var x = (date === undefined) ? std_Date_now() : ToNumber(date);
 
     // Step 6.

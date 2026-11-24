@@ -966,6 +966,7 @@ class GCRuntime
     static IncrementalProgress sweepShapeTree(GCRuntime* gc, FreeOp* fop, Zone* zone,
                                               SliceBudget& budget, AllocKind kind);
     void endSweepPhase(bool lastGC, AutoLockForExclusiveAccess& lock);
+    bool allCCVisibleZonesWereCollected() const;
     void sweepZones(FreeOp* fop, bool lastGC);
     void decommitAllWithoutUnlocking(const AutoLockGC& lock);
     void startDecommit();
@@ -1059,6 +1060,14 @@ class GCRuntime
   private:
     bool chunkAllocationSinceLastGC;
     int64_t lastGCTime;
+
+    /*
+     * The last LAST_DITCH GC (an allocation failed at the heap limit): when it
+     * ran (PRMJ_Now, 0 = never) and whether the allocation still failed after
+     * it.  See tryNewTenuredThing.
+     */
+    int64_t lastDitchGCTime;
+    bool lastDitchGCWasFutile;
 
     JSGCMode mode;
 

@@ -242,7 +242,7 @@ function Intl_PluralRules_resolvedOptions() {
     var result = {
         locale: internals.locale,
         type: internals.type,
-        pluralCategories: callFunction(std_Array_slice, internals.pluralCategories, 0),
+        pluralCategories,
         minimumIntegerDigits: internals.minimumIntegerDigits,
     };
 

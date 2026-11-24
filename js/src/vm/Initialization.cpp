@@ -10,6 +10,7 @@
 #include "mozilla/Assertions.h"
 
 #include <ctype.h>
+#include <stdio.h>
 
 #include "jstypes.h"
 
@@ -79,7 +80,9 @@ JS::detail::InitWithFailureDiagnostic(bool isDebugBuild)
     MOZ_ASSERT(!JSRuntime::hasLiveRuntimes(),
                "how do we have live runtimes before JS_Init?");
 
+    fprintf(stderr, "jsinit enter\n"); fflush(stderr);
     PRMJ_NowInit();
+    fprintf(stderr, "jsinit prmj\n"); fflush(stderr);
 
     // The first invocation of `ProcessCreation` creates a temporary thread
     // and crashes if that fails, i.e. because we're out of memory. To prevent
@@ -87,6 +90,7 @@ JS::detail::InitWithFailureDiagnostic(bool isDebugBuild)
     // startup.
     bool ignored;
     mozilla::TimeStamp::ProcessCreation(ignored);
+    fprintf(stderr, "jsinit proccreation\n"); fflush(stderr);
 
 #ifdef DEBUG
     CheckMessageParameterCounts();
@@ -94,6 +98,7 @@ JS::detail::InitWithFailureDiagnostic(bool isDebugBuild)
 
     using js::TlsPerThreadData;
     RETURN_IF_FAIL(TlsPerThreadData.init());
+    fprintf(stderr, "jsinit tls\n"); fflush(stderr);
 
 #if defined(DEBUG) || defined(JS_OOM_BREAKPOINT)
     RETURN_IF_FAIL(js::oom::InitThreadType());
@@ -101,24 +106,40 @@ JS::detail::InitWithFailureDiagnostic(bool isDebugBuild)
 #endif
 
     RETURN_IF_FAIL(js::Mutex::Init());
+    fprintf(stderr, "jsinit mutex\n"); fflush(stderr);
 
     RETURN_IF_FAIL(js::wasm::InitInstanceStaticData());
+    fprintf(stderr, "jsinit wasm\n"); fflush(stderr);
 
     js::gc::InitMemorySubsystem(); // Ensure gc::SystemPageSize() works.
     RETURN_IF_FAIL(js::gc::InitializeStaticData());
+    fprintf(stderr, "jsinit gcstatic\n"); fflush(stderr);
     
     RETURN_IF_FAIL(js::jit::InitProcessExecutableMemory());
+    fprintf(stderr, "jsinit execmem\n"); fflush(stderr);
 
     MOZ_ALWAYS_TRUE(js::MemoryProtectionExceptionHandler::install());
+    fprintf(stderr, "jsinit memprot\n"); fflush(stderr);
 
     RETURN_IF_FAIL(js::jit::InitializeIon());
+    fprintf(stderr, "jsinit ion\n"); fflush(stderr);
 
     js::DateTimeInfo::init();
+    fprintf(stderr, "jsinit datetime\n"); fflush(stderr);
 
     UErrorCode err = U_ZERO_ERROR;
     u_init(&err);
-    if (U_FAILURE(err))
+    if (U_FAILURE(err)) {
+#if defined(__MORPHOS__)
+        /* The UErrorCode distinguishes file access (4) from bad data (3)
+         * and missing resources (2); the caller only aborts with a string. */
+#ifdef XP_MORPHOS
+        fprintf(stderr, "u_init failed: err=%d\n", (int)err);
+        fflush(stderr);
+#endif
+#endif
         return "u_init() failed";
+    }
 
     RETURN_IF_FAIL(js::CreateHelperThreadsState());
     RETURN_IF_FAIL(FutexRuntime::initialize());
@@ -149,7 +170,7 @@ JS_ShutDown(void)
 
     js::DestroyHelperThreadsState();
 
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
     js::PurgePPC32KChunkCache();
 #endif
 

@@ -1123,6 +1123,7 @@ class irregexp::RegExpCompiler
     inline void DecrementRecursionDepth() { recursion_depth_--; }
 
     void SetRegExpTooBig() { reg_exp_too_big_ = true; }
+    inline bool isRegExpTooBig() { return reg_exp_too_big_; }
 
     inline bool ignore_case() { return ignore_case_; }
     inline bool ascii() { return ascii_; }
@@ -1141,6 +1142,8 @@ class irregexp::RegExpCompiler
     LifoAlloc* alloc() const { return alloc_; }
 
     static const int kNoRegister = -1;
+
+    bool CheckOverRecursed();
 
   private:
     EndNode* accept_;
@@ -1171,6 +1174,20 @@ class RecursionCheck
   private:
     RegExpCompiler* compiler_;
 };
+
+static inline bool
+IsLatin1Equivalent(char16_t c, RegExpCompiler* compiler)
+{
+    if (c <= kMaxOneByteCharCode)
+        return true;
+
+    if (!compiler->ignore_case())
+        return false;
+
+    char16_t converted = ConvertNonLatin1ToLatin1(c, compiler->unicode());
+
+    return converted != 0 && converted <= kMaxOneByteCharCode;
+}
 
 // Attempts to compile the regexp using an Irregexp code generator.  Returns
 // a fixed array or a null handle depending on whether it succeeded.
@@ -1288,6 +1305,15 @@ irregexp::CompilePattern(JSContext* cx, HandleRegExpShared shared, RegExpCompile
                                                       &compiler,
                                                       compiler.accept());
     RegExpNode* node = captured_body;
+
+    // If ToNode gave up because the parse tree is nested too deeply, stop
+    // before anything else walks that tree: IsAnchoredAtEnd/IsAnchoredAtStart
+    // below recurse over it with no stack check of their own.
+    if (compiler.isRegExpTooBig()) {
+        JS_ReportErrorASCII(cx, "regexp too big");
+        return RegExpCode();
+    }
+
     bool is_end_anchored = data->tree->IsAnchoredAtEnd();
     bool is_start_anchored = sticky || data->tree->IsAnchoredAtStart();
     int max_length = data->tree->max_match();
@@ -1316,6 +1342,12 @@ irregexp::CompilePattern(JSContext* cx, HandleRegExpShared shared, RegExpCompile
             node = loop_node;
         }
     }
+
+    if (compiler.isRegExpTooBig()) {
+        JS_ReportErrorASCII(cx, "regexp too big");
+        return RegExpCode();
+    }
+
     if (is_ascii) {
         node = node->FilterASCII(RegExpCompiler::kMaxRecursion, ignore_case, unicode);
         // Do it again to propagate the new nodes to places where they were not
@@ -1429,6 +1461,9 @@ RegExpCharacterClass::ToNode(RegExpCompiler* compiler, RegExpNode* on_success)
 RegExpNode*
 RegExpDisjunction::ToNode(RegExpCompiler* compiler, RegExpNode* on_success)
 {
+    if (!compiler->CheckOverRecursed())
+        return on_success;
+
     const RegExpTreeVector& alternatives = this->alternatives();
     size_t length = alternatives.length();
     ChoiceNode* result = compiler->alloc()->newInfallible<ChoiceNode>(compiler->alloc(), length);
@@ -1521,6 +1556,9 @@ RegExpQuantifier::ToNode(int min,
 
     if (max == 0)
         return on_success;  // This can happen due to recursion.
+
+    if (!compiler->CheckOverRecursed())
+        return on_success;
 
     bool body_can_be_empty = (body->min_match() == 0);
     int body_start_reg = RegExpCompiler::kNoRegister;
@@ -1701,6 +1739,9 @@ RegExpEmpty::ToNode(RegExpCompiler* compiler, RegExpNode* on_success)
 RegExpNode*
 RegExpLookaround::ToNode(RegExpCompiler* compiler, RegExpNode* on_success)
 {
+    if (!compiler->CheckOverRecursed())
+        return on_success;
+
     int stack_pointer_register = compiler->AllocateRegister();
     int position_register = compiler->AllocateRegister();
 
@@ -1770,6 +1811,9 @@ RegExpCapture::ToNode(RegExpTree* body,
                       RegExpNode* on_success)
 {
     MOZ_ASSERT(body);
+    if (!compiler->CheckOverRecursed())
+        return on_success;
+
     int start_reg = RegExpCapture::StartRegister(index);
     int end_reg = RegExpCapture::EndRegister(index);
     if (compiler->read_backward()) {
@@ -1783,6 +1827,9 @@ RegExpCapture::ToNode(RegExpTree* body,
 RegExpNode*
 RegExpAlternative::ToNode(RegExpCompiler* compiler, RegExpNode* on_success)
 {
+    if (!compiler->CheckOverRecursed())
+        return on_success;
+
     const RegExpTreeVector& children = nodes();
     RegExpNode* current = on_success;
     if (compiler->read_backward()) {
@@ -2063,10 +2110,16 @@ BoyerMooreLookahead::EmitSkipInstructions(RegExpMacroAssembler* masm)
 }
 
 bool
+RegExpCompiler::CheckOverRecursed()
+{
+    JS_CHECK_RECURSION(cx(), SetRegExpTooBig(); return false);
+    return true;
+}
+
+bool
 BoyerMooreLookahead::CheckOverRecursed()
 {
-    JS_CHECK_RECURSION(compiler()->cx(), compiler()->SetRegExpTooBig(); return false);
-    return true;
+    return compiler()->CheckOverRecursed();
 }
 
 // -------------------------------------------------------------------
@@ -3235,38 +3288,34 @@ EmitSimpleCharacter(RegExpCompiler* compiler,
     return bound_checked;
 }
 
-// Only emits non-letters (things that don't have case).  Only used for case
-// independent matches.
+// Emit character for case independent match, when GetCaseIndependentLetters
+// returns single character.
+// This is used by the following 2 cases:
+//   * non-letters (things that don't have case)
+//   * letters that map across Latin1 and non-Latin1, and non-Latin1 case is
+//     filtered out because of Latin1 match
 static inline bool
-EmitAtomNonLetter(RegExpCompiler* compiler,
-                  char16_t c,
-                  jit::Label* on_failure,
-                  int cp_offset,
-                  bool check,
-                  bool preloaded)
+EmitAtomSingle(RegExpCompiler* compiler,
+               char16_t c,
+               jit::Label* on_failure,
+               int cp_offset,
+               bool check,
+               bool preloaded)
 {
     RegExpMacroAssembler* macro_assembler = compiler->macro_assembler();
+    // FIXME: `ascii` actually means latin1 (bug 1338841).
     bool ascii = compiler->ascii();
     char16_t chars[kEcma262UnCanonicalizeMaxWidth];
     int length = GetCaseIndependentLetters(c, ascii, compiler->unicode(), chars);
-    if (length < 1) {
-        // This can't match.  Must be an ASCII subject and a non-ASCII character.
-        // We do not need to do anything since the ASCII pass already handled this.
-        return false;  // Bounds not checked.
-    }
+    if (length != 1)
+        return false;
+
     bool checked = false;
-    // We handle the length > 1 case in a later pass.
-    if (length == 1) {
-        if (ascii && c > kMaxOneByteCharCode) {
-            // Can't match - see above.
-            return false;  // Bounds not checked.
-        }
-        if (!preloaded) {
-            macro_assembler->LoadCurrentCharacter(cp_offset, on_failure, check);
-            checked = check;
-        }
-        macro_assembler->CheckNotCharacter(c, on_failure);
+    if (!preloaded) {
+        macro_assembler->LoadCurrentCharacter(cp_offset, on_failure, check);
+        checked = check;
     }
+    macro_assembler->CheckNotCharacter(chars[0], on_failure);
     return checked;
 }
 
@@ -3311,10 +3360,9 @@ ShortCutEmitCharacterPair(RegExpMacroAssembler* macro_assembler,
     return false;
 }
 
-// Only emits letters (things that have case).  Only used for case independent
-// matches.
+// Emit a case independent match with multiple equivalent characters.
 static inline bool
-EmitAtomLetter(RegExpCompiler* compiler,
+EmitAtomMulti(RegExpCompiler* compiler,
                char16_t c,
                jit::Label* on_failure,
                int cp_offset,
@@ -3416,19 +3464,19 @@ TextNode::TextEmitPass(RegExpCompiler* compiler,
                 switch (pass) {
                   case NON_ASCII_MATCH:
                     MOZ_ASSERT(ascii);
-                    if (quarks[j] > kMaxOneByteCharCode) {
+                    if (!IsLatin1Equivalent(quarks[j], compiler)) {
                         assembler->JumpOrBacktrack(backtrack);
                         return;
                     }
                     break;
-                  case NON_LETTER_CHARACTER_MATCH:
-                    emit_function = &EmitAtomNonLetter;
+                  case CASE_SINGLE_CHARACTER_MATCH:
+                    emit_function = &EmitAtomSingle;
                     break;
                   case SIMPLE_CHARACTER_MATCH:
                     emit_function = &EmitSimpleCharacter;
                     break;
-                  case CASE_CHARACTER_MATCH:
-                    emit_function = &EmitAtomLetter;
+                  case CASE_MULTI_CHARACTER_MATCH:
+                    emit_function = &EmitAtomMulti;
                     break;
                   default:
                     break;
@@ -3479,7 +3527,7 @@ TextNode::SkipPass(int int_pass, bool ignore_case)
     TextEmitPassType pass = static_cast<TextEmitPassType>(int_pass);
     if (ignore_case)
         return pass == SIMPLE_CHARACTER_MATCH;
-    return pass == NON_LETTER_CHARACTER_MATCH || pass == CASE_CHARACTER_MATCH;
+    return pass == CASE_SINGLE_CHARACTER_MATCH || pass == CASE_MULTI_CHARACTER_MATCH;
 }
 
 // This generates the code to match a text node.  A text node can contain

@@ -86,8 +86,7 @@ ReportBadArrayType(JSContext* cx)
 static bool
 ReportOutOfRange(JSContext* cx)
 {
-    // Use JSMSG_BAD_INDEX here even if it is generic, since that is
-    // the message used by NonStandardToIndex for its initial range checking.
+    // Use the same error as ToIndex's initial range checking.
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_BAD_INDEX);
     return false;
 }
@@ -117,7 +116,7 @@ static bool
 GetTypedArrayIndex(JSContext* cx, HandleValue v, Handle<TypedArrayObject*> view, uint32_t* offset)
 {
     uint64_t index;
-    if (!NonStandardToIndex(cx, v, &index))
+    if (!ToIndex(cx, v, &index))
         return false;
     if (index >= view->length())
         return ReportOutOfRange(cx);
@@ -179,7 +178,7 @@ WaitValueMatches(Handle<TypedArrayObject*> view, uint32_t offset, uint64_t expec
 {
     SharedMem<void*> viewData = view->viewDataShared();
     if (view->type() == Scalar::BigInt64) {
-#ifdef JS_CODEGEN_PPC_OSX
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
         uint64_t value = jit::AtomicOperations::loadSafeWhenRacy(
             viewData.cast<uint64_t*>() + offset);
         return __builtin_bswap64(value) == expected;
@@ -189,7 +188,7 @@ WaitValueMatches(Handle<TypedArrayObject*> view, uint32_t offset, uint64_t expec
 #endif
     }
 
-#ifdef JS_CODEGEN_PPC_OSX
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
     uint32_t value = uint32_t(jit::AtomicOperations::loadSafeWhenRacy(
         viewData.cast<int32_t*>() + offset));
     return __builtin_bswap32(value) == uint32_t(expected);
@@ -1555,6 +1554,8 @@ AtomicsObject::initClass(JSContext* cx, Handle<GlobalObject*> global)
         return nullptr;
 
     if (!JS_DefineFunctions(cx, Atomics, AtomicsMethods))
+        return nullptr;
+    if (!DefineToStringTag(cx, Atomics, cx->names().Atomics))
         return nullptr;
 
     RootedValue AtomicsValue(cx, ObjectValue(*Atomics));

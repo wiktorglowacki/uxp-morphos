@@ -48,9 +48,12 @@ using JS::ubi::CoarseType;
 using JS::ubi::Concrete;
 using JS::ubi::Edge;
 using JS::ubi::EdgeRange;
-using JS::ubi::Node;
 using JS::ubi::EdgeVector;
 using JS::ubi::StackFrame;
+// Note: no `using JS::ubi::Node;` -- the MorphOS SDK brings a global
+// `struct Node` (<exec/nodes.h>) into these translation units, and the
+// unqualified name would then refer to that instead.  The member definitions
+// below are qualified explicitly.
 using JS::ubi::TracerConcrete;
 using JS::ubi::TracerConcreteWithCompartment;
 
@@ -164,29 +167,29 @@ Concrete<void>::edges(JSContext*, bool) const {
     MOZ_CRASH("null ubi::Node");
 }
 
-Node::Size
+JS::ubi::Node::Size
 Concrete<void>::size(mozilla::MallocSizeOf mallocSizeof) const
 {
     MOZ_CRASH("null ubi::Node");
 }
 
-struct Node::ConstructFunctor : public js::BoolDefaultAdaptor<Value, false> {
-    template <typename T> bool operator()(T* t, Node* node) { node->construct(t); return true; }
+struct JS::ubi::Node::ConstructFunctor : public js::BoolDefaultAdaptor<Value, false> {
+    template <typename T> bool operator()(T* t, JS::ubi::Node* node) { node->construct(t); return true; }
 };
 
-Node::Node(const JS::GCCellPtr &thing)
+JS::ubi::Node::Node(const JS::GCCellPtr &thing)
 {
     DispatchTyped(ConstructFunctor(), thing, this);
 }
 
-Node::Node(HandleValue value)
+JS::ubi::Node::Node(HandleValue value)
 {
     if (!DispatchTyped(ConstructFunctor(), value, this))
         construct<void>(nullptr);
 }
 
 Value
-Node::exposeToJS() const
+JS::ubi::Node::exposeToJS() const
 {
     Value v;
 
@@ -261,7 +264,7 @@ class EdgeVectorTracer : public JS::CallbackTracer {
         // ownership of name; if the append succeeds, the vector element
         // then takes ownership; if the append fails, then the temporary
         // retains it, and its destructor will free it.
-        if (!vec->append(mozilla::Move(Edge(name16, Node(thing))))) {
+        if (!vec->append(mozilla::Move(Edge(name16, JS::ubi::Node(thing))))) {
             okay = false;
             return;
         }

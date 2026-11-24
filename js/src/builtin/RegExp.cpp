@@ -722,6 +722,15 @@ IsRegExpInstanceOrPrototype(HandleValue v)
     return StandardProtoKeyOrNull(&v.toObject()) == JSProto_RegExp;
 }
 
+// True only for the RegExp.prototype object of the current compartment: a
+// wrapper for another global's RegExp.prototype has no standard proto key,
+// so the getters below throw for it (bug 1355558).
+MOZ_ALWAYS_INLINE bool
+IsRegExpPrototype(HandleValue v)
+{
+    return !IsRegExpObject(v) && IsRegExpInstanceOrPrototype(v);
+}
+
 // ES 2017 draft 21.2.5.4.
 MOZ_ALWAYS_INLINE bool
 regexp_global_impl(JSContext* cx, const CallArgs& args)
@@ -745,7 +754,14 @@ js::regexp_global(JSContext* cx, unsigned argc, JS::Value* vp)
 {
     // Steps 1-3.
     CallArgs args = CallArgsFromVp(argc, vp);
-    return CallNonGenericMethod<IsRegExpInstanceOrPrototype, regexp_global_impl>(cx, args);
+
+    // Step 3.a.
+    if (IsRegExpPrototype(args.thisv())) {
+        args.rval().setUndefined();
+        return true;
+    }
+
+    return CallNonGenericMethod<IsRegExpObject, regexp_global_impl>(cx, args);
 }
 
 // ES 2017 draft 21.2.5.5.
@@ -771,7 +787,14 @@ js::regexp_ignoreCase(JSContext* cx, unsigned argc, JS::Value* vp)
 {
     // Steps 1-3.
     CallArgs args = CallArgsFromVp(argc, vp);
-    return CallNonGenericMethod<IsRegExpInstanceOrPrototype, regexp_ignoreCase_impl>(cx, args);
+
+    // Step 3.a.
+    if (IsRegExpPrototype(args.thisv())) {
+        args.rval().setUndefined();
+        return true;
+    }
+
+    return CallNonGenericMethod<IsRegExpObject, regexp_ignoreCase_impl>(cx, args);
 }
 
 // ES 2017 draft 21.2.5.7.
@@ -797,7 +820,14 @@ js::regexp_multiline(JSContext* cx, unsigned argc, JS::Value* vp)
 {
     // Steps 1-3.
     CallArgs args = CallArgsFromVp(argc, vp);
-    return CallNonGenericMethod<IsRegExpInstanceOrPrototype, regexp_multiline_impl>(cx, args);
+
+    // Step 3.a.
+    if (IsRegExpPrototype(args.thisv())) {
+        args.rval().setUndefined();
+        return true;
+    }
+
+    return CallNonGenericMethod<IsRegExpObject, regexp_multiline_impl>(cx, args);
 }
 
 // ES 2018 dotAll
@@ -820,7 +850,14 @@ bool
 js::regexp_dotAll(JSContext* cx, unsigned argc, JS::Value* vp)
 {
     CallArgs args = CallArgsFromVp(argc, vp);
-    return CallNonGenericMethod<IsRegExpInstanceOrPrototype, regexp_dotAll_impl>(cx, args);
+
+    // Step 3.a.
+    if (IsRegExpPrototype(args.thisv())) {
+        args.rval().setUndefined();
+        return true;
+    }
+
+    return CallNonGenericMethod<IsRegExpObject, regexp_dotAll_impl>(cx, args);
 }
 
 // ES 2017 draft rev32 21.2.5.10.
@@ -855,7 +892,14 @@ regexp_source(JSContext* cx, unsigned argc, JS::Value* vp)
 {
     // Steps 1-4.
     CallArgs args = CallArgsFromVp(argc, vp);
-    return CallNonGenericMethod<IsRegExpInstanceOrPrototype, regexp_source_impl>(cx, args);
+
+    // Step 3.a.
+    if (IsRegExpPrototype(args.thisv())) {
+        args.rval().setString(cx->names().emptyRegExp);
+        return true;
+    }
+
+    return CallNonGenericMethod<IsRegExpObject, regexp_source_impl>(cx, args);
 }
 
 // ES 2017 draft 21.2.5.12.
@@ -881,7 +925,14 @@ js::regexp_sticky(JSContext* cx, unsigned argc, JS::Value* vp)
 {
     // Steps 1-3.
     CallArgs args = CallArgsFromVp(argc, vp);
-    return CallNonGenericMethod<IsRegExpInstanceOrPrototype, regexp_sticky_impl>(cx, args);
+
+    // Step 3.a.
+    if (IsRegExpPrototype(args.thisv())) {
+        args.rval().setUndefined();
+        return true;
+    }
+
+    return CallNonGenericMethod<IsRegExpObject, regexp_sticky_impl>(cx, args);
 }
 
 // ES 2017 draft 21.2.5.15.
@@ -907,7 +958,14 @@ js::regexp_unicode(JSContext* cx, unsigned argc, JS::Value* vp)
 {
     // Steps 1-3.
     CallArgs args = CallArgsFromVp(argc, vp);
-    return CallNonGenericMethod<IsRegExpInstanceOrPrototype, regexp_unicode_impl>(cx, args);
+
+    // Step 3.a.
+    if (IsRegExpPrototype(args.thisv())) {
+        args.rval().setUndefined();
+        return true;
+    }
+
+    return CallNonGenericMethod<IsRegExpObject, regexp_unicode_impl>(cx, args);
 }
 
 // ES 2022 22.2.5.6.
@@ -933,7 +991,14 @@ js::regexp_hasIndices(JSContext* cx, unsigned argc, JS::Value* vp)
 {
     // Steps 1-3.
     CallArgs args = CallArgsFromVp(argc, vp);
-    return CallNonGenericMethod<IsRegExpInstanceOrPrototype, regexp_hasIndices_impl>(cx, args);
+
+    // Step 3.a.
+    if (IsRegExpPrototype(args.thisv())) {
+        args.rval().setUndefined();
+        return true;
+    }
+
+    return CallNonGenericMethod<IsRegExpObject, regexp_hasIndices_impl>(cx, args);
 }
 
 const JSPropertySpec js::regexp_properties[] = {

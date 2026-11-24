@@ -115,6 +115,7 @@ js::Nursery::Nursery(JSRuntime* rt)
   , minorGcCount_(0)
   , freeMallocedBuffersTask(nullptr)
   , sweepActions_(nullptr)
+  , mallocedSweepActions_(nullptr)
 {}
 
 bool
@@ -133,9 +134,6 @@ js::Nursery::init(uint32_t maxNurseryBytes, AutoLockGC& lock)
     /* If no chunks are specified then the nursery is permenantly disabled. */
     if (maxNurseryChunks_ == 0)
         return true;
-
-    if (!cellsWithUid_.init())
-        return false;
 
     AutoMaybeStartBackgroundAllocation maybeBgAlloc;
     updateNumChunksLocked(1, maybeBgAlloc, lock);
@@ -652,11 +650,11 @@ js::Nursery::doCollection(JSRuntime* rt, JS::gcreason::Reason reason,
     collectToFixedPoint(mover, tenureCounts);
     maybeEndProfile(ProfileKey::CollectToFP);
 
-    // Sweep compartments to update the array buffer object's view lists.
-    maybeStartProfile(ProfileKey::SweepArrayBufferViewList);
-    for (CompartmentsIter c(rt, SkipAtoms); !c.done(); c.next())
-        c->sweepAfterMinorGC(&mover);
-    maybeEndProfile(ProfileKey::SweepArrayBufferViewList);
+    // Sweep to update any pointers to nursery objects that have now been
+    // tenured.
+    maybeStartProfile(ProfileKey::Sweep);
+    sweep(&mover);
+    maybeEndProfile(ProfileKey::Sweep);
 
     // Update any slot or element pointers whose destination has been tenured.
     maybeStartProfile(ProfileKey::UpdateJitActivations);
@@ -673,9 +671,9 @@ js::Nursery::doCollection(JSRuntime* rt, JS::gcreason::Reason reason,
     freeMallocedBuffers();
     maybeEndProfile(ProfileKey::FreeMallocedBuffers);
 
-    maybeStartProfile(ProfileKey::Sweep);
-    sweep();
-    maybeEndProfile(ProfileKey::Sweep);
+    maybeStartProfile(ProfileKey::ClearNursery);
+    clear();
+    maybeEndProfile(ProfileKey::ClearNursery);
 
     maybeStartProfile(ProfileKey::ClearStoreBuffer);
     rt->gc.storeBuffer.clear();
@@ -740,20 +738,31 @@ js::Nursery::waitBackgroundFreeEnd()
 }
 
 void
-js::Nursery::sweep()
+js::Nursery::sweep(JSTracer* trc)
 {
-    /* Sweep unique id's in all in-use chunks. */
-    for (CellsWithUniqueIdSet::Enum e(cellsWithUid_); !e.empty(); e.popFront()) {
-        JSObject* obj = static_cast<JSObject*>(e.front());
-        if (!IsForwarded(obj))
+    // Sweep unique IDs first before we sweep any tables that may be keyed based
+    // on them.
+    for (Cell* cell : cellsWithUid_) {
+        JSObject* obj = static_cast<JSObject*>(cell);
+        if (!IsForwarded(obj)) {
             obj->zone()->removeUniqueId(obj);
-        else
-            MOZ_ASSERT(Forwarded(obj)->zone()->hasUniqueId(Forwarded(obj)));
+        } else {
+            JSObject* dst = Forwarded(obj);
+            dst->zone()->transferUniqueId(dst, obj);
+        }
     }
     cellsWithUid_.clear();
 
-    runSweepActions();
+    for (CompartmentsIter c(runtime(), SkipAtoms); !c.done(); c.next())
+        c->sweepAfterMinorGC(trc);
+
     sweepDictionaryModeObjects();
+}
+
+void
+js::Nursery::clear()
+{
+    runSweepActions();
 
     {
 #ifdef JS_CRASH_DIAGNOSTICS
@@ -896,11 +905,21 @@ js::Nursery::queueSweepAction(SweepThunk thunk, void* data)
 
     AutoEnterOOMUnsafeRegion oomUnsafe;
     auto action = reinterpret_cast<SweepAction*>(allocate(sizeof(SweepAction)));
+    if (action) {
+        new (action) SweepAction(thunk, data, sweepActions_);
+        sweepActions_ = action;
+        return;
+    }
+
+    // Bug 1371234: the nursery is full.  That is not an out-of-memory
+    // condition, so do not crash: keep the action on the malloc heap until
+    // the next minor GC.  Only a failing malloc is fatal now.
+    action = js_pod_malloc<SweepAction>();
     if (!action)
         oomUnsafe.crash("Nursery::queueSweepAction");
 
-    new (action) SweepAction(thunk, data, sweepActions_);
-    sweepActions_ = action;
+    new (action) SweepAction(thunk, data, mallocedSweepActions_);
+    mallocedSweepActions_ = action;
 }
 
 void
@@ -913,6 +932,12 @@ js::Nursery::runSweepActions()
     for (auto action = sweepActions_; action; action = action->next)
         action->thunk(action->data);
     sweepActions_ = nullptr;
+
+    while (SweepAction* action = mallocedSweepActions_) {
+        mallocedSweepActions_ = action->next;
+        action->thunk(action->data);
+        js_free(action);
+    }
 }
 
 bool

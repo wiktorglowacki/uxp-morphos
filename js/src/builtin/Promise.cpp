@@ -1287,7 +1287,7 @@ NewPromiseCapability(JSContext* cx, HandleObject C, MutableHandle<PromiseCapabil
 
     // Steps 1-2.
     if (!IsConstructor(C)) {
-        ReportValueError(cx, JSMSG_NOT_CONSTRUCTOR, -1, cVal, nullptr);
+        ReportValueError(cx, JSMSG_NOT_CONSTRUCTOR, JSDVG_SEARCH_STACK, cVal, nullptr);
         return false;
     }
 
@@ -1439,8 +1439,12 @@ TriggerPromiseReactions(JSContext* cx, HandleValue reactionsVal, JS::PromiseStat
 
     RootedObject reactions(cx, &reactionsVal.toObject());
 
-    if (reactions->is<PromiseReactionRecord>() || IsWrapper(reactions))
+    if (reactions->is<PromiseReactionRecord>() ||
+        IsWrapper(reactions) ||
+        JS_IsDeadWrapper(reactions))
+    {
         return EnqueuePromiseReactionJob(cx, reactions, valueOrReason, state);
+    }
 
     HandleNativeObject reactionsList = reactions.as<NativeObject>();
     uint32_t reactionsCount = reactionsList->getDenseInitializedLength();
@@ -3731,7 +3735,7 @@ Promise_static_withResolvers(JSContext* cx, unsigned argc, Value* vp)
 
     // Step 1.
     if (!args.thisv().isObject()) {
-        ReportValueError(cx, JSMSG_NOT_CONSTRUCTOR, -1, args.thisv(), nullptr);
+        ReportValueError(cx, JSMSG_NOT_CONSTRUCTOR, JSDVG_SEARCH_STACK, args.thisv(), nullptr);
         return false;
     }
     RootedObject C(cx, &args.thisv().toObject());

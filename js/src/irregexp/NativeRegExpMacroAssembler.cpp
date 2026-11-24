@@ -824,7 +824,7 @@ NativeRegExpMacroAssembler::CheckNotBackReferenceImpl(int start_reg, bool read_b
         masm.addPtr(input_end_pointer, current_position);
         if (read_backward) {
           // Offset by length when matching backwards.
-          masm.subPtr(temp1, current_position);
+          masm.subPtr(temp0, current_position);
         }
 
         masm.setupUnalignedABICall(temp1);
@@ -856,7 +856,7 @@ NativeRegExpMacroAssembler::CheckNotBackReferenceImpl(int start_reg, bool read_b
         masm.x_mr(addressTempRegister, input_end_pointer);
         masm.add(addressTempRegister, addressTempRegister, current_position);
         if (read_backward)
-            masm.subf(addressTempRegister, temp1, addressTempRegister);
+            masm.subf(addressTempRegister, temp0, addressTempRegister);
         masm.stw(addressTempRegister, stackPointerRegister, 4);
 
         masm.stw(temp0, stackPointerRegister, 8);

@@ -9,6 +9,8 @@
 #include "mozilla/EndianUtils.h"
 #include "mozilla/TypeTraits.h"
 
+#include <string.h>
+
 #include "js/CompileOptions.h"
 #include "js/Transcoding.h"
 #include "jsatom.h"
@@ -26,19 +28,23 @@ class XDRBuffer {
     }
 
     const uint8_t* read(size_t n) {
-        MOZ_ASSERT(cursor_ < buffer_.length());
-        uint8_t* ptr = &buffer_[cursor_];
+        if (cursor_ > buffer_.length() || n > buffer_.length() - cursor_)
+            return nullptr;
+        const uint8_t* ptr = buffer_.begin() + cursor_;
         cursor_ += n;
         return ptr;
     }
 
     const char* readCString() {
-        char* ptr = reinterpret_cast<char*>(&buffer_[cursor_]);
-        uint8_t* end = reinterpret_cast<uint8_t*>(strchr(ptr, '\0')) + 1;
-        MOZ_ASSERT(buffer_.begin() < end);
-        MOZ_ASSERT(end <= buffer_.end());
+        if (cursor_ >= buffer_.length())
+            return nullptr;
+        const uint8_t* ptr = buffer_.begin() + cursor_;
+        const void* terminator = memchr(ptr, '\0', buffer_.length() - cursor_);
+        if (!terminator)
+            return nullptr;
+        const uint8_t* end = static_cast<const uint8_t*>(terminator) + 1;
         cursor_ = end - buffer_.begin();
-        return ptr;
+        return reinterpret_cast<const char*>(ptr);
     }
 
     uint8_t* write(size_t n) {
@@ -170,7 +176,10 @@ class XDRState : public XDRCoderBase
                 return fail(JS::TranscodeResult_Throw);
             *ptr = *n;
         } else {
-            *n = *buf.read(sizeof(*n));
+            const uint8_t* ptr = buf.read(sizeof(*n));
+            if (!ptr)
+                return fail(JS::TranscodeResult_Failure_BadDecode);
+            *n = *ptr;
         }
         return true;
     }
@@ -183,6 +192,8 @@ class XDRState : public XDRCoderBase
             mozilla::LittleEndian::writeUint16(ptr, *n);
         } else {
             const uint8_t* ptr = buf.read(sizeof(*n));
+            if (!ptr)
+                return fail(JS::TranscodeResult_Failure_BadDecode);
             *n = mozilla::LittleEndian::readUint16(ptr);
         }
         return true;
@@ -196,6 +207,8 @@ class XDRState : public XDRCoderBase
             mozilla::LittleEndian::writeUint32(ptr, *n);
         } else {
             const uint8_t* ptr = buf.read(sizeof(*n));
+            if (!ptr)
+                return fail(JS::TranscodeResult_Failure_BadDecode);
             *n = mozilla::LittleEndian::readUint32(ptr);
         }
         return true;
@@ -209,6 +222,8 @@ class XDRState : public XDRCoderBase
             mozilla::LittleEndian::writeUint64(ptr, *n);
         } else {
             const uint8_t* ptr = buf.read(sizeof(*n));
+            if (!ptr)
+                return fail(JS::TranscodeResult_Failure_BadDecode);
             *n = mozilla::LittleEndian::readUint64(ptr);
         }
         return true;
@@ -254,11 +269,8 @@ class XDRState : public XDRCoderBase
         uint32_t actual = magic;
         if (!codeUint32(&actual))
             return false;
-        if (actual != magic) {
-            // Fail in debug, but only soft-fail in release
-            MOZ_ASSERT(false, "Bad XDR marker");
+        if (actual != magic)
             return fail(JS::TranscodeResult_Failure_BadDecode);
-        }
         return true;
     }
 
@@ -271,7 +283,10 @@ class XDRState : public XDRCoderBase
                 return fail(JS::TranscodeResult_Throw);
             memcpy(ptr, bytes, len);
         } else {
-            memcpy(bytes, buf.read(len), len);
+            const uint8_t* ptr = buf.read(len);
+            if (!ptr)
+                return fail(JS::TranscodeResult_Failure_BadDecode);
+            memcpy(bytes, ptr, len);
         }
         return true;
     }
@@ -291,6 +306,8 @@ class XDRState : public XDRCoderBase
             memcpy(ptr, *sp, n);
         } else {
             *sp = buf.readCString();
+            if (!*sp)
+                return fail(JS::TranscodeResult_Failure_BadDecode);
         }
         return true;
     }
@@ -305,6 +322,20 @@ class XDRState : public XDRCoderBase
 
 using XDREncoder = XDRState<XDR_ENCODE>;
 using XDRDecoder = XDRState<XDR_DECODE>;
+
+class XDRDecoderWithOptions : public XDRDecoder
+{
+    const JS::ReadOnlyCompileOptions* options_;
+
+  public:
+    XDRDecoderWithOptions(ExclusiveContext* cx, const JS::ReadOnlyCompileOptions& options,
+                          JS::TranscodeBuffer& buffer, size_t cursor = 0)
+      : XDRDecoder(cx, buffer, cursor), options_(&options)
+    {}
+
+    bool hasOptions() const override { return true; }
+    const JS::ReadOnlyCompileOptions& options() override { return *options_; }
+};
 
 class XDROffThreadDecoder : public XDRDecoder
 {

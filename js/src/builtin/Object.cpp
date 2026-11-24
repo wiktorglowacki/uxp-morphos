@@ -965,20 +965,24 @@ js::GetOwnPropertyKeys(JSContext* cx, const JS::CallArgs& args, unsigned flags)
         return false;
 
     // Step 11.
-    AutoValueVector vals(cx);
-    if (!vals.resize(keys.length()))
+    if (keys.length() > UINT32_MAX) {
+        ReportAllocationOverflow(cx);
+        return false;
+    }
+    RootedArrayObject aobj(cx, NewDenseFullyAllocatedArray(cx, uint32_t(keys.length())));
+    if (!aobj)
         return false;
 
+    RootedValue value(cx);
     for (size_t i = 0, len = keys.length(); i < len; i++) {
         MOZ_ASSERT_IF(JSID_IS_SYMBOL(keys[i]), flags & JSITER_SYMBOLS);
         MOZ_ASSERT_IF(!JSID_IS_SYMBOL(keys[i]), !(flags & JSITER_SYMBOLSONLY));
-        if (!IdToStringOrSymbol(cx, keys[i], vals[i]))
+        if (!IdToStringOrSymbol(cx, keys[i], &value))
             return false;
+        // Publish only initialized elements: converting the next key may GC.
+        aobj->setDenseInitializedLength(i + 1);
+        aobj->initDenseElement(i, value);
     }
-
-    JSObject* aobj = NewDenseCopiedArray(cx, vals.length(), vals.begin());
-    if (!aobj)
-        return false;
 
     args.rval().setObject(*aobj);
     return true;

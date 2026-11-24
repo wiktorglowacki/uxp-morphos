@@ -1600,8 +1600,20 @@ js::XDRScriptRegExpObject(XDRState<mode>* xdr, MutableHandle<RegExpObject*> objp
     if (!XDRAtom(xdr, &source) || !xdr->codeUint32(&flagsword))
         return false;
     if (mode == XDR_DECODE) {
+        if (flagsword & ~uint32_t(AllFlags))
+            return xdr->fail(JS::TranscodeResult_Failure_BadDecode);
         RegExpFlag flags = RegExpFlag(flagsword);
-        RegExpObject* reobj = RegExpObject::create(xdr->cx(), source, flags, nullptr,
+        Maybe<CompileOptions> options;
+        Maybe<TokenStream> tokenStream;
+        if (!xdr->cx()->isJSContext()) {
+            if (!xdr->hasOptions())
+                return xdr->fail(JS::TranscodeResult_Failure_BadDecode);
+            options.emplace(xdr->cx(), xdr->options());
+            tokenStream.emplace(xdr->cx(), *options, (const char16_t*) nullptr, 0,
+                                (frontend::StrictModeGetter*) nullptr);
+        }
+        RegExpObject* reobj = RegExpObject::create(xdr->cx(), source, flags,
+                                                   tokenStream ? tokenStream.ptr() : nullptr,
                                                    xdr->lifoAlloc());
         if (!reobj)
             return false;

@@ -32,6 +32,9 @@ XDRState<mode>::postProcessContextErrors(ExclusiveContext* cx)
     if (cx->isJSContext() && cx->asJSContext()->isExceptionPending()) {
         MOZ_ASSERT(resultCode_ == JS::TranscodeResult_Ok);
         resultCode_ = JS::TranscodeResult_Throw;
+    } else if (!cx->isJSContext() && resultCode_ == JS::TranscodeResult_Ok) {
+        // Off-thread errors are reported later through the parse task.
+        resultCode_ = JS::TranscodeResult_Throw;
     }
 }
 
@@ -59,6 +62,8 @@ XDRState<mode>::codeChars(char16_t* chars, size_t nchars)
 {
     if (nchars == 0)
         return true;
+    if (nchars > SIZE_MAX / sizeof(char16_t))
+        return fail(JS::TranscodeResult_Failure_BadDecode);
     size_t nbytes = nchars * sizeof(char16_t);
     if (mode == XDR_ENCODE) {
         uint8_t* ptr = buf.write(nbytes);
@@ -67,6 +72,8 @@ XDRState<mode>::codeChars(char16_t* chars, size_t nchars)
         mozilla::NativeEndian::copyAndSwapToLittleEndian(ptr, chars, nchars);
     } else {
         const uint8_t* ptr = buf.read(nbytes);
+        if (!ptr)
+            return fail(JS::TranscodeResult_Failure_BadDecode);
         mozilla::NativeEndian::copyAndSwapFromLittleEndian(chars, ptr, nchars);
     }
     return true;
@@ -80,6 +87,12 @@ VersionCheck(XDRState<mode>* xdr)
     if (!xdr->cx()->buildIdOp() || !xdr->cx()->buildIdOp()(&buildId))
         return xdr->fail(JS::TranscodeResult_Failure_BadBuildId);
     MOZ_ASSERT(!buildId.empty());
+    // XDR schema changes must invalidate caches even if the embedder reuses its build ID.
+    static const char schema[] = "\0pf-xdr-lazy-flags-1";
+    if (!buildId.append(schema, sizeof(schema) - 1)) {
+        ReportOutOfMemory(xdr->cx());
+        return xdr->fail(JS::TranscodeResult_Throw);
+    }
 
     uint32_t buildIdLength;
     if (mode == XDR_ENCODE)

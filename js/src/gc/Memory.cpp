@@ -62,7 +62,13 @@ SystemPageSize()
 static bool
 DecommitEnabled()
 {
+#if defined(XP_MORPHOS)
+    // madvise() is a no-op on MorphOS: scanning every free arena to "decommit"
+    // it only costs GC time, and the bookkeeping forces an extra GC slice.
+    return false;
+#else
     return pageSize == ArenaSize;
+#endif
 }
 
 /*
@@ -525,6 +531,11 @@ MapAlignedPages(size_t size, size_t alignment)
     MOZ_ASSERT_IF(alignment < allocGranularity, allocGranularity % alignment == 0);
     MOZ_ASSERT_IF(alignment > allocGranularity, alignment % allocGranularity == 0);
 
+#ifdef XP_MORPHOS
+    // mmap edge trims retain native storage; allocate the exact aligned chunk.
+    void* p = MorphOSMapAlignedMemory(size, alignment);
+    return p == MAP_FAILED ? nullptr : p;
+#else
     void* p = MapMemory(size);
 
     /* Special case: If we want page alignment, no further work is needed. */
@@ -550,6 +561,7 @@ MapAlignedPages(size_t size, size_t alignment)
 
     MOZ_ASSERT(OffsetFromAligned(p, alignment) == 0);
     return p;
+#endif
 }
 
 static void*

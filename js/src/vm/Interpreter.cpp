@@ -1136,7 +1136,6 @@ enum HandleErrorContinuation
 static HandleErrorContinuation
 ProcessTryNotes(JSContext* cx, EnvironmentIter& ei, InterpreterRegs& regs)
 {
-    bool inForOfIterClose = false;
     for (TryNoteIterInterpreter tni(cx, regs); !tni.done(); ++tni) {
         JSTryNote* tn = *tni;
 
@@ -1146,37 +1145,10 @@ ProcessTryNotes(JSContext* cx, EnvironmentIter& ei, InterpreterRegs& regs)
             if (cx->isClosingGenerator())
                 break;
 
-            // If IteratorClose due to abnormal completion threw inside a
-            // for-of loop, it is not catchable by try statements inside of
-            // the for-of loop.
-            //
-            // This is handled by this weirdness in the exception handler
-            // instead of in bytecode because it is hard to do so in bytecode:
-            //
-            //   1. IteratorClose emitted due to abnormal completion (break,
-            //   throw, return) are emitted inline, at the source location of
-            //   the break, throw, or return statement. For example:
-            //
-            //     for (x of iter) {
-            //       try { return; } catch (e) { }
-            //     }
-            //
-            //   From the try-note nesting's perspective, the IteratorClose
-            //   resulting from |return| is covered by the inner try, when it
-            //   should not be.
-            //
-            //   2. Try-catch notes cannot be disjoint. That is, we can't have
-            //   multiple notes with disjoint pc ranges jumping to the same
-            //   catch block.
-            if (inForOfIterClose)
-                break;
             SettleOnTryNote(cx, tn, ei, regs);
             return CatchContinuation;
 
           case JSTRY_FINALLY:
-            // See note above.
-            if (inForOfIterClose)
-                break;
             SettleOnTryNote(cx, tn, ei, regs);
             return FinallyContinuation;
 
@@ -1215,12 +1187,7 @@ ProcessTryNotes(JSContext* cx, EnvironmentIter& ei, InterpreterRegs& regs)
             break;
           }
 
-          case JSTRY_FOR_OF_ITERCLOSE:
-            inForOfIterClose = true;
-            break;
-
           case JSTRY_FOR_OF:
-            inForOfIterClose = false;
             break;
 
           case JSTRY_LOOP:
@@ -1361,38 +1328,47 @@ JS_STATIC_ASSERT(JSOP_IFNE_LENGTH == JSOP_IFEQ_LENGTH);
 JS_STATIC_ASSERT(JSOP_IFNE == JSOP_IFEQ + 1);
 
 /*
- * Compute the implicit |this| parameter for a call expression where the callee
- * funval was resolved from an unqualified name reference to a property on obj
- * (an object on the env chain).
+ * Compute the implicit |this| value used by a call expression with an
+ * unqualified name reference. The environment the binding was found on is
+ * passed as argument, env.
  *
- * We can avoid computing |this| eagerly and push the implicit callee-coerced
- * |this| value, undefined, if either of these conditions hold:
+ * The implicit |this| is |undefined| for all environment types except
+ * WithEnvironmentObject and (BlueFox, Firefox 56 behaviour) a
+ * NonSyntacticVariablesObject. The former is the case for |with(...) {...}|
+ * expressions or if the embedding uses a non-syntactic
+ * WithEnvironmentObject; the latter for frame scripts, which get the |this|
+ * of the NSVO's enclosing environment (the frame-script global).
  *
- * 1. The nominal |this|, obj, is a global object.
- *
- * 2. The nominal |this|, obj, has one of LexicalEnvironment or Call class (this
- *    is what IsCacheableEnvironment tests). Such objects-as-envs must be
- *    censored with undefined.
- *
- * Otherwise, we bind |this| to the result of GetThisValue(). Only names inside
- * |with| statements and embedding-specific environment objects fall into this
- * category.
- *
- * If the callee is a strict mode function, then code implementing JSOP_THIS
- * in the interpreter and JITs will leave undefined as |this|. If funval is a
- * function not in strict mode, JSOP_THIS code replaces undefined with funval's
- * global.
+ * NOTE: A non-syntactic WithEnvironmentObject may have a corresponding
+ * extensible LexicalEnviornmentObject, but it will not be considered as an
+ * implicit |this|. This is for compatibility with the Gecko subscript loader.
  */
 static inline Value
-ComputeImplicitThis(JSObject* obj)
+ComputeImplicitThis(JSObject* env)
 {
-    if (obj->is<GlobalObject>())
+    // Fast-path for GlobalObject
+    if (env->is<GlobalObject>())
         return UndefinedValue();
 
-    if (IsCacheableEnvironment(obj))
-        return UndefinedValue();
+    // WithEnvironmentObjects have an actual implicit |this|
+    if (env->is<WithEnvironmentObject>())
+        return GetThisValue(env->as<WithEnvironmentObject>().withThis());
 
-    return GetThisValue(obj);
+    // BlueFox: a NonSyntacticVariablesObject (frame scripts) keeps the Firefox
+    // 56 implicit |this|, the |this| of its enclosing environment (the
+    // frame-script global), for legacy add-ons. Firefox 57 returns undefined
+    // here (bug 1394490). This never yields an internal environment.
+    if (env->is<NonSyntacticVariablesObject>())
+        return GetThisValue(env->enclosingEnvironment());
+
+    // Debugger environments need special casing, as despite being
+    // non-syntactic, they wrap syntactic environments and should not be
+    // treated like other embedding-specific non-syntactic environments.
+    if (env->is<DebugEnvironmentProxy>())
+        return ComputeImplicitThis(&env->as<DebugEnvironmentProxy>().environment());
+
+    MOZ_ASSERT(env->is<EnvironmentObject>());
+    return UndefinedValue();
 }
 
 static MOZ_ALWAYS_INLINE bool
@@ -1548,8 +1524,19 @@ SetObjectElementOperation(JSContext* cx, HandleObject obj, HandleId id, HandleVa
         }
     }
 
-    if (obj->isNative() && !JSID_IS_INT(id) && !JSObject::setHadElementsAccess(cx, obj))
-        return false;
+    // Set the HadElementsAccess flag on the object if needed. This flag is
+    // used to do more eager dictionary-mode conversion for objects that are
+    // used as hashmaps. Set this flag only for objects with many properties,
+    // to avoid unnecessary Shape changes.
+    if (obj->isNative() &&
+        JSID_IS_ATOM(id) &&
+        !obj->as<NativeObject>().inDictionaryMode() &&
+        !obj->hadElementsAccess() &&
+        obj->as<NativeObject>().slotSpan() > PropertyTree::MAX_HEIGHT_WITH_ELEMENTS_ACCESS / 3)
+    {
+        if (!JSObject::setHadElementsAccess(cx, obj))
+            return false;
+    }
 
     ObjectOpResult result;
     return SetProperty(cx, obj, id, value, receiver, result) &&
@@ -2741,8 +2728,7 @@ END_CASE(JSOP_GETPROP)
 
 CASE(JSOP_GETPROP_SUPER)
 {
-    ReservedRooted<JSObject*> receiver(&rootObject0);
-    FETCH_OBJECT(cx, -2, receiver);
+    ReservedRooted<Value> receiver(&rootValue0, REGS.sp[-2]);
     ReservedRooted<JSObject*> obj(&rootObject1, &REGS.sp[-1].toObject());
     MutableHandleValue rref = REGS.stackHandleAt(-2);
 
@@ -2863,8 +2849,9 @@ END_CASE(JSOP_GETELEM)
 
 CASE(JSOP_GETELEM_SUPER)
 {
-    ReservedRooted<JSObject*> receiver(&rootObject0);
-    FETCH_OBJECT(cx, -3, receiver);
+    // The receiver is used as it is: a primitive |this| is not boxed.  It is
+    // copied because res below is the same stack slot.
+    ReservedRooted<Value> receiver(&rootValue0, REGS.sp[-3]);
     HandleValue rval = REGS.stackHandleAt(-2);
     ReservedRooted<JSObject*> obj(&rootObject1, &REGS.sp[-1].toObject());
 

@@ -119,15 +119,27 @@ function RadixSort(array, len, buffer, nbytes, signed, floating, comparefn) {
         // Verify that the buffer is non-null
         assert(buffer !== null, "Attached data buffer should be reified when array length is >= 128.");
 
-        view = new Int32Array(buffer);
+        // The array may be a view on part of its buffer: map exactly its
+        // elements, not the first |len| words of the buffer (which also need
+        // not be a multiple of four bytes long).
+        let offset = IsTypedArray(array)
+                     ? TypedArrayByteOffset(array)
+                     : callFunction(CallTypedArrayMethodIfWrapped, array,
+                                    "TypedArrayByteOffsetMethod");
+        view = new Int32Array(buffer, offset, len);
 
         // Flip sign bit for positive numbers; flip all bits for negative
-        // numbers
+        // numbers. A NaN with the sign bit set (above -Infinity, 0xFF800000,
+        // i.e. -8388608 as an int32) stays as it is: it then sorts among the
+        // flipped positive NaNs, after +Infinity, instead of before
+        // -Infinity. It comes back from the restore step below as the
+        // positive NaN with the same payload.
         for (let i = 0; i < len; i++) {
-            if (view[i] & signMask) {
-                view[i] ^= 0xFFFFFFFF;
-            } else {
-                view[i] ^= signMask
+            let bits = view[i];
+            if (bits >= 0) {
+                view[i] = bits ^ signMask;
+            } else if (bits <= -8388608) {
+                view[i] = bits ^ 0xFFFFFFFF;
             }
         }
     } else if (signed) {

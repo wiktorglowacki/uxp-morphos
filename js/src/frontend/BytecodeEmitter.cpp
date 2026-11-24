@@ -5116,8 +5116,10 @@ BytecodeEmitter::emitForOf(ForNode* forNode, const EmitterScope* headLexicalEmit
         allowSelfHostedIter = true;
     }
 
-    // Evaluate the expression being iterated.
-    if (!emitTree(forHeadExpr))                           // ITERABLE
+    // Evaluate the expression being iterated. The forHeadExpr should use a
+    // distinct TDZCheckCache to evaluate since (abstractly) it runs in its own
+    // LexicalEnvironment.
+    if (!emitTreeInBranch(forHeadExpr))                   // ITERABLE
         return false;
     if (iterKind == IteratorKind::Async) {
         if (!emitAsyncIterator())                         // ITER
@@ -5304,7 +5306,7 @@ BytecodeEmitter::emitForIn(ForNode* forNode, const EmitterScope* headLexicalEmit
 
     // Evaluate the expression being iterated.
     ParseNode* expr = forInHead->kid3();
-    if (!emitTree(expr))                                  // EXPR
+    if (!emitTreeInBranch(expr))                            // EXPR
         return false;
 
     // Convert the value to the appropriate sort of iterator object for the
@@ -6892,8 +6894,6 @@ BytecodeEmitter::emitStatement(UnaryNode* exprStmt)
                     return false;
             }
         } else {
-            current->currentLine = parser->tokenStream.srcCoords.lineNum(expr->pn_pos.begin);
-            current->lastColumn = 0;
             if (!reportExtraWarning(expr, JSMSG_USELESS_EXPR))
                 return false;
         }

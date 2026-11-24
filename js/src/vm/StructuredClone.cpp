@@ -743,9 +743,9 @@ SCInput::readChars(char16_t* p, size_t nchars)
 void
 SCInput::getPtr(uint64_t data, void** ptr)
 {
-    // No endianness conversion is used for pointers, since they are not sent
-    // across address spaces anyway.
-    *ptr = reinterpret_cast<void*>(data);
+    // Transfer-map pointers use the same little-endian representation as
+    // the rest of the structured-clone buffer.
+    *ptr = reinterpret_cast<void*>(NativeEndian::swapFromLittleEndian(data));
 }
 
 bool
@@ -1030,13 +1030,8 @@ JSStructuredCloneWriter::parseTransferable()
             return reportDataCloneError(JS_SCERR_TRANSFERABLE);
         tObj = &v.toObject();
 
-        // Backward compatibility, see bug 1302036 and bug 1302037.
-        if (tObj->is<SharedArrayBufferObject>()) {
-            if (!JS_ReportErrorFlagsAndNumberASCII(cx, JSREPORT_WARNING, GetErrorMessage,
-                                                   nullptr, JSMSG_SC_SAB_TRANSFER))
-                return false;
-            continue;
-        }
+        if (tObj->is<SharedArrayBufferObject>())
+            return reportDataCloneError(JS_SCERR_TRANSFERABLE);
 
         // No duplicates allowed
         auto p = transferableObjects.lookupForAdd(tObj);
@@ -2035,7 +2030,7 @@ JSStructuredCloneReader::readV1ArrayBuffer(uint32_t arrayType, uint32_t nelems,
     ArrayBufferObject& buffer = obj->as<ArrayBufferObject>();
     MOZ_ASSERT(buffer.byteLength() == nbytes);
 
-#ifdef JS_CODEGEN_PPC_OSX
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
     // Version 1 stored typed-array elements in little-endian byte order.
     // The PPC backend also keeps typed-array storage little-endian, so retain
     // the serialized representation instead of converting it to host order.
@@ -2367,7 +2362,8 @@ JSStructuredCloneReader::readTransferMap()
         return false;
     }
 
-    headerPos.write(PairToUInt64(SCTAG_TRANSFER_MAP_HEADER, SCTAG_TM_TRANSFERRING));
+    headerPos.write(NativeEndian::swapToLittleEndian(
+        PairToUInt64(SCTAG_TRANSFER_MAP_HEADER, SCTAG_TM_TRANSFERRING)));
 
     uint64_t numTransferables;
     MOZ_ALWAYS_TRUE(in.readPair(&tag, &data));
@@ -2444,7 +2440,8 @@ JSStructuredCloneReader::readTransferMap()
 
         // Mark the SCTAG_TRANSFER_MAP_* entry as no longer owned by the input
         // buffer.
-        pos.write(PairToUInt64(tag, JS::SCTAG_TMO_UNOWNED));
+        pos.write(NativeEndian::swapToLittleEndian(
+            PairToUInt64(tag, JS::SCTAG_TMO_UNOWNED)));
         MOZ_ASSERT(!pos.done());
 
         if (!allObjs.append(ObjectValue(*obj)))
@@ -2457,7 +2454,8 @@ JSStructuredCloneReader::readTransferMap()
     //MOZ_ASSERT(tag == SCTAG_TRANSFER_MAP_HEADER);
     //MOZ_ASSERT(TransferableMapHeader(data) == SCTAG_TM_TRANSFERRING);
 #endif
-    headerPos.write(PairToUInt64(SCTAG_TRANSFER_MAP_HEADER, SCTAG_TM_TRANSFERRED));
+    headerPos.write(NativeEndian::swapToLittleEndian(
+        PairToUInt64(SCTAG_TRANSFER_MAP_HEADER, SCTAG_TM_TRANSFERRED)));
 
     return true;
 }

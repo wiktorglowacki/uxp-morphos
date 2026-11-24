@@ -37,6 +37,10 @@ function TypedArrayLengthMethod() {
     return TypedArrayLength(this);
 }
 
+function TypedArrayByteOffsetMethod() {
+    return TypedArrayByteOffset(this);
+}
+
 function TypedArrayContentTypeIsBigIntMethod() {
     return IsBigInt64TypedArray(this) || IsBigUint64TypedArray(this);
 }
@@ -330,7 +334,8 @@ function TypedArrayEvery(callbackfn/*, thisArg*/) {
     return true;
 }
 
-// ES6 draft rev29 (2014/12/06) 22.2.3.8 %TypedArray%.prototype.fill(value [, start [, end ]])
+// ES2018 draft rev ad2d1c60c5dc42a806696d4b58b4dca42d1f7dd4
+// 22.2.3.8 %TypedArray%.prototype.fill ( value [ , start [ , end ] ] )
 function TypedArrayFill(value, start = 0, end = undefined) {
     // This function is not generic.
     if (!IsObject(this) || !IsTypedArray(this)) {
@@ -338,36 +343,54 @@ function TypedArrayFill(value, start = 0, end = undefined) {
                             "TypedArrayFill");
     }
 
-    GetAttachedArrayBuffer(this);
-
-    // Steps 1-2.
+    // Step 1.
     var O = this;
 
-    // Steps 3-5.
+    // Step 2.
+    var buffer = GetAttachedArrayBuffer(this);
+
+    // Step 3.
     var len = TypedArrayLength(O);
 
-    // Steps 6-7.
+    // Step 4 (with the ToBigInt branch of the later specification, for this
+    // tree's BigInt typed arrays).
+    if (IsBigInt64TypedArray(O) || IsBigUint64TypedArray(O))
+        value = ToBigInt(value);
+    else
+        value = ToNumber(value);
+
+    // Step 5.
     var relativeStart = ToInteger(start);
 
-    // Step 8.
+    // Step 6.
     var k = relativeStart < 0
             ? std_Math_max(len + relativeStart, 0)
             : std_Math_min(relativeStart, len);
 
-    // Steps 9-10.
+    // Step 7.
     var relativeEnd = end === undefined ? len : ToInteger(end);
 
-    // Step 11.
+    // Step 8.
     var final = relativeEnd < 0
                 ? std_Math_max(len + relativeEnd, 0)
                 : std_Math_min(relativeEnd, len);
 
-    // Step 12.
+    // Step 9.
+    if (buffer === null) {
+        // A typed array previously using inline storage may acquire a
+        // buffer, so we must check with the source.
+        buffer = ViewedArrayBufferIfReified(O);
+    }
+
+    if (IsDetachedBuffer(buffer))
+        ThrowTypeError(JSMSG_TYPED_ARRAY_DETACHED);
+
+    // Step 10.
     for (; k < final; k++) {
         O[k] = value;
     }
 
-    // Step 13.
+    // Step 11.
     return O;
 }
 
@@ -1197,6 +1220,9 @@ function TypedArraySlice(start, end) {
     // Step 9.
     var A = TypedArraySpeciesCreateWithLength(O, count);
 
+    if (count > 0)
+        GetAttachedArrayBuffer(O);
+
     // Step 14.a.
     var n = 0;
 
@@ -1333,14 +1359,21 @@ function TypedArrayCompareInt(x, y) {
     return 0;
 }
 
-// ES6 draft 20151210 22.2.3.26 %TypedArray%.prototype.sort ( comparefn ).
+// ES2018 draft rev 3bbc87cd1b9d3bf64c3e68ca2fe9c5a3f2c304c0
+// 22.2.3.26 %TypedArray%.prototype.sort ( comparefn )
 function TypedArraySort(comparefn) {
     // This function is not generic.
 
     // Step 1.
-    var obj = this;
+    if (comparefn !== undefined) {
+        if (!IsCallable(comparefn))
+            ThrowTypeError(JSMSG_NOT_FUNCTION, DecompileArg(0, comparefn));
+    }
 
     // Step 2.
+    var obj = this;
+
+    // Step 3.
     var isTypedArray = IsObject(obj) && IsTypedArray(obj);
 
     var buffer;
@@ -1350,13 +1383,17 @@ function TypedArraySort(comparefn) {
         buffer = callFunction(CallTypedArrayMethodIfWrapped, obj, "GetAttachedArrayBufferMethod");
     }
 
-    // Step 3.
+    // Step 4.
     var len;
     if (isTypedArray) {
         len = TypedArrayLength(obj);
     } else {
         len = callFunction(CallTypedArrayMethodIfWrapped, obj, "TypedArrayLengthMethod");
     }
+
+    // Arrays with less than two elements remain unchanged when sorted.
+    if (len <= 1)
+        return obj;
 
     if (comparefn === undefined) {
         // CountingSort doesn't invoke the comparator function.
@@ -1380,39 +1417,51 @@ function TypedArraySort(comparefn) {
 
     // To satisfy step 2 from TypedArray SortCompare described in 22.2.3.26
     // the user supplied comparefn is wrapped.
-    var wrappedCompareFn = comparefn;
-    comparefn = function(x, y) {
+    var wrappedCompareFn = function(x, y) {
         // Step a.
-        var v = wrappedCompareFn(x, y);
+        var v = ToNumber(comparefn(x, y));
+
         // Step b.
-        if (buffer === null) {
-            // A typed array previously using inline storage may acquire a
-            // buffer, so we must check with the source.
-            if (isTypedArray) {
-                buffer = GetAttachedArrayBuffer(obj);
-            } else {
-                buffer = callFunction(CallTypedArrayMethodIfWrapped, obj,
-                                      "GetAttachedArrayBufferMethod");
-            }
-        }
-        var bufferDetached;
+        var length;
         if (isTypedArray) {
-            bufferDetached = IsDetachedBuffer(buffer);
+            length = TypedArrayLength(obj);
         } else {
-            // This is totally cheating and only works because we know `obj`
-            // and `buffer` are same-compartment".
-            bufferDetached = callFunction(CallTypedArrayMethodIfWrapped, obj,
-                                          buffer, "IsDetachedBuffer");
+            length = callFunction(CallTypedArrayMethodIfWrapped, obj, "TypedArrayLengthMethod");
         }
-        if (bufferDetached)
+
+        // It's faster for us to check the typed array's length than to check
+        // for detached buffers.  The length is at least 2 here (see above),
+        // so it can only be 0 when the buffer was detached.
+        if (length === 0)
             ThrowTypeError(JSMSG_TYPED_ARRAY_DETACHED);
-        // Step c. is redundant, see:
-        // https://bugzilla.mozilla.org/show_bug.cgi?id=1121937#c36
-        // Step d.
-        return v;
+
+        // Steps c-d. NaN counts as +0, so that such a pair keeps its order.
+        return v !== v ? 0 : v;
     }
 
-    return QuickSort(obj, len, comparefn);
+    // Sort a copy and write it back, as TypedArrayToSorted does: a comparator
+    // that throws then leaves the array as it was (an in-place sort left an
+    // element duplicated and another one lost), and MergeSort is stable.
+    //
+    // ponytail: only up to 2^20 elements.  The copy and the merge buffers
+    // take 3-5 times the array (8 bytes per element each) in malloc memory,
+    // which the GC heap limit does not count and this machine has no swap
+    // for.  A larger array is sorted in place as before: not stable, and a
+    // throwing comparator can leave it damaged.  An auxiliary typed array of
+    // the same type would lift the ceiling if it ever matters.
+    if (len > 1048576)
+        return QuickSort(obj, len, wrappedCompareFn);
+
+    var sortedList = new List();
+    for (var k = 0; k < len; k++)
+        sortedList[k] = obj[k];
+
+    MergeSort(sortedList, len, wrappedCompareFn);
+
+    for (var j = 0; j < len; j++)
+        obj[j] = sortedList[j];
+
+    return obj;
 }
 
 // ES2017 draft rev f8a9be8ea4bd97237d176907a1e3080dce20c68f
@@ -2050,6 +2099,9 @@ function SharedArrayBufferSlice(start, end) {
 
     // Step 14.
     if (new_ === O)
+        ThrowTypeError(JSMSG_SAME_SHARED_ARRAY_BUFFER_RETURNED);
+
+    if (SharedArrayBuffersMemorySame(new_, O))
         ThrowTypeError(JSMSG_SAME_SHARED_ARRAY_BUFFER_RETURNED);
 
     // Step 15.

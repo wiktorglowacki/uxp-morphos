@@ -183,7 +183,7 @@ NameIsOnEnvironment(Scope* scope, JSAtom* name)
 #endif
 
 /* static */ NameLocation
-EmitterScope::searchInEnclosingScope(JSAtom* name, Scope* scope, uint8_t hops)
+EmitterScope::searchInEnclosingScope(ExclusiveContext* cx, JSAtom* name, Scope* scope, uint8_t hops)
 {
     for (ScopeIter si(scope); si; si++) {
         MOZ_ASSERT(NameIsOnEnvironment(si.scope(), name));
@@ -196,6 +196,58 @@ EmitterScope::searchInEnclosingScope(JSAtom* name, Scope* scope, uint8_t hops)
                 JSScript* script = si.scope()->as<FunctionScope>().script();
                 if (script->funHasExtensibleScope())
                     return NameLocation::Dynamic();
+
+                // Keep helper threads and incremental GC on the original path.
+                // shortcut: cap index size; revisit if larger scopes dominate profiles.
+                uint32_t bindingCount = si.scope()->as<FunctionScope>().numBindings();
+                if (cx && cx->isJSContext() && !cx->asJSContext()->runtime()->gc.isIncrementalGCInProgress() &&
+                    bindingCount >= 128 && bindingCount <= 8192 &&
+                    (script->strict() || script->functionHasParameterExprs() ||
+                     si.scope()->as<FunctionScope>().numPositionalFormalParameters() <= 1))
+                {
+                    auto& cache = cx->asJSContext()->caches.enclosingFunctionScopeCache;
+                    if (cache.scope != si.scope()) {
+                        if (cache.candidate != si.scope()) {
+                            cache.purge();
+                            cache.candidate = si.scope();
+                        } else if (!cache.scope) {
+                            bool ok = cache.map.init();
+                            if (ok) {
+                                for (BindingIter bi(si.scope()); bi; bi++) {
+                                    JSAtom* atom = bi.name();
+                                    if (!atom)
+                                        continue;
+                                    BindingLocation loc = bi.location();
+                                    uint64_t value = loc.kind() == BindingLocation::Kind::Environment
+                                        ? (uint64_t(loc.slot()) << 8) | uint8_t(bi.kind())
+                                        : UINT64_MAX;
+                                    if (cache.map.has(atom) || !cache.map.putNew(atom, value)) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (ok)
+                                cache.scope = si.scope();
+                            else
+                                cache.purge();
+                        }
+                    }
+                    if (cache.scope == si.scope()) {
+                        auto entry = cache.map.lookup(name);
+                        if (!entry) {
+                            // The complete index rules out this scope.
+                            break;
+                        }
+                        uint64_t value = entry->value();
+                        if (value != UINT64_MAX) {
+                            NameLocation result = NameLocation::EnvironmentCoordinate(
+                                BindingKind(uint8_t(value)), hops, uint32_t(value >> 8));
+                            MOZ_ASSERT(result == searchInEnclosingScope(nullptr, name, si.scope(), hops));
+                            return result;
+                        }
+                    }
+                }
 
                 for (BindingIter bi(si.scope()); bi; bi++) {
                     if (bi.name() != name)
@@ -318,7 +370,7 @@ EmitterScope::searchAndCache(BytecodeEmitter* bce, JSAtom* name)
     // chain encompassing the compilation.
     if (!loc) {
         inCurrentScript = false;
-        loc = Some(searchInEnclosingScope(name, bce->sc->compilationEnclosingScope(), hops));
+        loc = Some(searchInEnclosingScope(bce->cx, name, bce->sc->compilationEnclosingScope(), hops));
     }
 
     // Each script has its own frame. A free name that is accessed

@@ -352,9 +352,25 @@ class MOZ_STACK_CLASS TryNoteIter
 
     void settle() {
         for (; tn_ != tnEnd_; ++tn_) {
-            /* If pc is out of range, try the next one. */
-            if (pcOffset_ - tn_->start >= tn_->length)
+            if (!pcInRange())
                 continue;
+
+            // IteratorClose for a non-local jump is emitted inline, possibly
+            // inside a try block that the jump is leaving. Such a catch must
+            // not intercept an exception from closing the enclosing for-of.
+            // Skip to that for-of before filtering by stack depth: closing
+            // has already popped values, so the filter may hide its marker.
+            if (tn_->kind == JSTRY_FOR_OF_ITERCLOSE) {
+                do {
+                    ++tn_;
+                    MOZ_ASSERT(tn_ != tnEnd_);
+                    MOZ_ASSERT_IF(pcInRange(), tn_->kind != JSTRY_FOR_OF_ITERCLOSE);
+                } while (!(pcInRange() && tn_->kind == JSTRY_FOR_OF));
+
+                // Recheck the range and kind of the next note too: a sibling
+                // try block can follow this loop without covering this pc.
+                continue;
+            }
 
             /*
              * We have a note that covers the exception pc but we must check
@@ -399,6 +415,11 @@ class MOZ_STACK_CLASS TryNoteIter
     void operator++() {
         ++tn_;
         settle();
+    }
+
+    bool pcInRange() const {
+        // Unsigned subtraction checks both ends of the range at once.
+        return pcOffset_ - tn_->start < tn_->length;
     }
 
     bool done() const { return tn_ == tnEnd_; }

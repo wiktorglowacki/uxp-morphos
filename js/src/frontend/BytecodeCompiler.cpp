@@ -609,6 +609,7 @@ frontend::CompileModule(ExclusiveContext* cx, const JS::ReadOnlyCompileOptions& 
     CompileOptions options(cx, optionsInput);
     options.maybeMakeStrictMode(true); // ES6 10.2.1 Module code is always strict mode code.
     options.setIsRunOnce(true);
+    options.allowHTMLComments = false;
 
     RootedScope emptyGlobalScope(cx, &cx->global()->emptyGlobalScope());
     BytecodeCompiler compiler(cx, alloc, options, srcBuf, emptyGlobalScope,
@@ -648,6 +649,9 @@ frontend::CompileLazyFunction(JSContext* cx, Handle<LazyScript*> lazy, const cha
            .setColumn(lazy->column())
            .setNoScriptRval(false)
            .setSelfHostingMode(false);
+    // A function in a module was syntax-parsed without HTML-like comments;
+    // tokenize it the same way when it is delazified (bug 1340145).
+    options.allowHTMLComments = !lazy->hasModuleGoal();
 
     AutoCompilationTraceLogger traceLogger(cx, TraceLogger_ParserCompileLazy, options);
 
@@ -695,13 +699,6 @@ frontend::CompileLazyFunction(JSContext* cx, Handle<LazyScript*> lazy, const cha
 
     if (!NameFunctions(cx, pn))
         return false;
-
-    // XDR the newly delazified function.
-    if (script->scriptSource()->hasEncoder() &&
-        !script->scriptSource()->xdrEncodeFunction(cx, fun, sourceObject))
-    {
-        return false;
-    }
 
     return true;
 }

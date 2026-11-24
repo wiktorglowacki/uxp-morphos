@@ -989,7 +989,27 @@ js::TraceLoggerForCurrentThread()
 TraceLoggerThread*
 TraceLoggerThreadState::forThread(const Thread::Id& thread)
 {
-    return nullptr;
+    MOZ_ASSERT(initialized);
+    if (!offThreadEnabled)
+        return nullptr;
+
+    LockGuard<Mutex> guard(lock);
+    ThreadLoggerHashMap::AddPtr p = threadLoggers.lookupForAdd(thread);
+    if (p)
+        return p->value();
+
+    TraceLoggerThread* logger = js_new<TraceLoggerThread>();
+    if (!logger)
+        return nullptr;
+    if (!logger->init() || !threadLoggers.add(p, thread, logger)) {
+        js_delete(logger);
+        return nullptr;
+    }
+
+    if (graphSpewingEnabled)
+        logger->initGraph();
+    logger->enable();
+    return logger;
 }
 
 bool

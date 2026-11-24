@@ -2833,7 +2833,8 @@ js::AddTypePropertyId(ExclusiveContext* cx, ObjectGroup* group, JSObject* obj, j
 void
 js::AddTypePropertyId(ExclusiveContext* cx, ObjectGroup* group, JSObject* obj, jsid id, const Value& value)
 {
-    AddTypePropertyId(cx, group, obj, id, TypeSet::GetValueType(value));
+    TypeSet::Type type = TypeSet::GetValueType(value);
+    AddTypePropertyId(cx, group, obj, id, type);
 }
 
 void

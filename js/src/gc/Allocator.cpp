@@ -13,6 +13,7 @@
 #include "jit/JitCompartment.h"
 #include "vm/Runtime.h"
 #include "vm/String.h"
+#include "vm/Time.h"
 
 #include "jsobjinlines.h"
 
@@ -165,15 +166,36 @@ GCRuntime::tryNewTenuredThing(ExclusiveContext* cx, AllocKind kind, size_t thing
         t = reinterpret_cast<T*>(refillFreeListFromAnyThread(cx, kind, thingSize));
 
         if (MOZ_UNLIKELY(!t && allowGC && cx->isJSContext())) {
+            GCRuntime& gc = cx->asJSContext()->gc;
+
+            // A heap that is full of live things stays full: when the last
+            // such GC was a short while ago and the allocation still failed
+            // after it, another one costs a full non-incremental GC of the
+            // whole heap (seconds here) for every allocation that needs an
+            // arena, chrome's included, and frees nothing.  Report the
+            // failure at once then.  The other GC triggers are untouched, so
+            // memory that is released meanwhile is still collected.
+            // (Upstream added minLastDitchGCPeriod for this later.)
+            static const int64_t MinLastDitchGCPeriodUsec = 30 * PRMJ_USEC_PER_SEC;
+            int64_t now = PRMJ_Now();
+            if (gc.lastDitchGCWasFutile && gc.lastDitchGCTime &&
+                now - gc.lastDitchGCTime < MinLastDitchGCPeriodUsec)
+            {
+                ReportOutOfMemory(cx);
+                return nullptr;
+            }
+
             // We have no memory available for a new chunk; perform an
             // all-compartments, non-incremental, shrinking GC and wait for
             // sweeping to finish.
             JS::PrepareForFullGC(cx->asJSContext());
             AutoKeepAtoms keepAtoms(cx->perThreadData);
-            cx->asJSContext()->gc.gc(GC_SHRINK, JS::gcreason::LAST_DITCH);
-            cx->asJSContext()->gc.waitBackgroundSweepOrAllocEnd();
+            gc.gc(GC_SHRINK, JS::gcreason::LAST_DITCH);
+            gc.waitBackgroundSweepOrAllocEnd();
 
             t = tryNewTenuredThing<T, NoGC>(cx, kind, thingSize);
+            gc.lastDitchGCTime = PRMJ_Now();
+            gc.lastDitchGCWasFutile = !t;
             if (!t)
                 ReportOutOfMemory(cx);
         }

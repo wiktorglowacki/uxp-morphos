@@ -31,9 +31,10 @@ function FUNC_NAME(rx, S, lengthS, replaceValue, fullUnicode
     var lastIndex = 0;
     rx.lastIndex = 0;
 
-#if defined(FUNCTIONAL) || defined(SUBSTITUTION)
+#if defined(FUNCTIONAL) || defined(SUBSTITUTION) || defined(ELEMBASE)
     // Clone RegExp object here to avoid the effect of RegExp#compile,
-    // that may be called in replaceValue function.
+    // that may be called in replaceValue function. The ELEMBASE variant
+    // calls replaceValue too, when the element lookup fails (bug 1343363).
     rx = regexp_clone(rx);
 #endif
 

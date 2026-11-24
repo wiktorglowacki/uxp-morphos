@@ -2502,7 +2502,7 @@ StoreTypedObjectScalar(T* target, T value)
     *target = value;
 }
 
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
 static inline int16_t
 LoadTypedObjectScalar(int16_t* target)
 {

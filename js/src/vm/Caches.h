@@ -59,6 +59,22 @@ struct EnvironmentCoordinateNameCache {
     void purge();
 };
 
+// shortcut: one scope per context; use a bounded multi-scope cache if profiles show thrashing.
+// Purged before every major GC; scopes and atoms are tenured.
+struct EnclosingFunctionScopeCache {
+    using Map = HashMap<JSAtom*, uint64_t, DefaultHasher<JSAtom*>, SystemAllocPolicy>;
+    Scope* candidate = nullptr;
+    Scope* scope = nullptr;
+    Map map;
+
+    void purge() {
+        candidate = nullptr;
+        scope = nullptr;
+        if (map.initialized())
+            map.finish();
+    }
+};
+
 struct EvalCacheEntry
 {
     JSLinearString* str;
@@ -292,6 +308,7 @@ class ContextCaches
   public:
     js::GSNCache gsnCache;
     js::EnvironmentCoordinateNameCache envCoordinateNameCache;
+    js::EnclosingFunctionScopeCache enclosingFunctionScopeCache;
     js::NewObjectCache newObjectCache;
     js::NativeIterCache nativeIterCache;
     js::UncompressedSourceCache uncompressedSourceCache;

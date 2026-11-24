@@ -130,7 +130,12 @@ static bool
 PluralRules(JSContext* cx, unsigned argc, Value* vp)
 {
     CallArgs args = CallArgsFromVp(argc, vp);
-    return PluralRules(cx, args, args.isConstructing());
+
+    // Step 1: Intl.PluralRules cannot be invoked as a function (bug 1333621).
+    if (!ThrowIfNotConstructing(cx, args, "Intl.PluralRules"))
+        return false;
+
+    return PluralRules(cx, args, true);
 }
 
 bool

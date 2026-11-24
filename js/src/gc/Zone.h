@@ -493,6 +493,7 @@ struct Zone : public JS::shadow::Zone,
         MOZ_ASSERT(!IsInsideNursery(tgt));
         MOZ_ASSERT(CurrentThreadCanAccessRuntime(runtimeFromMainThread()));
         MOZ_ASSERT(js::CurrentThreadCanAccessZone(this));
+        MOZ_ASSERT(!uniqueIds_.has(tgt));
         uniqueIds_.rekeyIfMoved(src, tgt);
     }
 

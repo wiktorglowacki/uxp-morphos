@@ -2352,7 +2352,7 @@ BigInt* BigInt::asUintN(ExclusiveContext* cx, HandleBigInt x, uint64_t bits) {
   size_t length = CeilDiv(bits, DigitBits);
   bool isNegative = false;
 
-  BigInt* res = createUninitialized(cx, length, isNegative);
+  RootedBigInt res(cx, createUninitialized(cx, length, isNegative));
   if (!res) {
     return nullptr;
   }
@@ -2363,10 +2363,12 @@ BigInt* BigInt::asUintN(ExclusiveContext* cx, HandleBigInt x, uint64_t bits) {
     res->setDigit(i, x->digit(i));
   }
 
-  Digit mask = Digit(-1) >> (DigitBits - (bits % DigitBits));
+  size_t retainedBits = bits % DigitBits;
+  Digit mask = retainedBits == 0 ? Digit(-1)
+                                : Digit(-1) >> (DigitBits - retainedBits);
   res->setDigit(length - 1, x->digit(length - 1) & mask);
 
-  return res;
+  return trimHighZeroDigits(cx, res);
 }
 
 BigInt* BigInt::asIntN(ExclusiveContext* cx, HandleBigInt x, uint64_t bits) {
@@ -2808,12 +2810,21 @@ double BigInt::numberValue(BigInt* x) {
                                              << (64 - SignificandWidth);
     constexpr uint64_t ExtraBit = LeastSignificantBit >> 1;
 
-    // When the first bit outside the significand is set, the overall value
-    // is rounded: downward (i.e. no change to the bits) if the least
-    // significant bit in the significand is zero, upward if it instead is
-    // one.
-    if ((shiftedMantissa & ExtraBit) &&
-        (shiftedMantissa & LeastSignificantBit)) {
+    // Round to nearest, ties to even. Bits below the rounding bit can be in
+    // digits that were not copied into shiftedMantissa.
+    bool roundUp = false;
+    if (shiftedMantissa & ExtraBit) {
+      roundUp = (shiftedMantissa & LeastSignificantBit) != 0;
+      MOZ_ASSERT(exponent > SignificandWidth);
+      size_t roundingBit = exponent - SignificandWidth - 1;
+      size_t roundingDigit = roundingBit / DigitBits;
+      Digit lowerBitsMask = (Digit(1) << (roundingBit % DigitBits)) - 1;
+      roundUp |= (x->digit(roundingDigit) & lowerBitsMask) != 0;
+      for (size_t i = 0; i < roundingDigit && !roundUp; i++) {
+        roundUp = x->digit(i) != 0;
+      }
+    }
+    if (roundUp) {
       // We're rounding upward: add to the significand bits.  If they
       // overflow, the exponent must also be increased.  If *that*
       // overflows, return the appropriate infinity.

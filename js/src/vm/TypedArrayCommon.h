@@ -212,10 +212,11 @@ template<> struct TypeIDOfType<float> { static const Scalar::Type id = Scalar::F
 template<> struct TypeIDOfType<double> { static const Scalar::Type id = Scalar::Float64; };
 template<> struct TypeIDOfType<uint8_clamped> { static const Scalar::Type id = Scalar::Uint8Clamped; };
 
+// MorphOS native consumers share these buffers directly; keep every scalar in host order.
 class SharedOps
 {
   public:
-#ifndef JS_CODEGEN_PPC_OSX
+#if !defined(JS_CODEGEN_PPC_OSX) || defined(XP_MORPHOS)
     template<typename T>
     static T load(SharedMem<T*> addr) {
         return js::jit::AtomicOperations::loadSafeWhenRacy(addr);
@@ -327,7 +328,7 @@ class SharedOps
 class UnsharedOps
 {
   public:
-#ifndef JS_CODEGEN_PPC_OSX
+#if !defined(JS_CODEGEN_PPC_OSX) || defined(XP_MORPHOS)
     template<typename T>
     static T load(SharedMem<T*> addr) {
         return *addr.unwrapUnshared();
@@ -581,7 +582,9 @@ class ElementSpecific
                    "use setFromTypedArray instead of this method");
 
         uint32_t i = 0;
-        if (source->isNative()) {
+        if (source->isNative() && !target->hasDetachedBuffer() && !target->isOutOfBounds() &&
+            offset <= target->length() && len <= target->length() - offset)
+        {
             // Attempt fast-path infallible conversion of dense elements up to
             // the first potentially side-effectful lookup or conversion.
             uint32_t bound = Min(source->as<NativeObject>().getDenseInitializedLength(), len);
@@ -612,9 +615,12 @@ class ElementSpecific
             if (!valueToNative(cx, v, &n))
                 return false;
 
-            len = Min(len, target->length());
-            if (i >= len)
-                break;
+            if (target->hasDetachedBuffer()) {
+                JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_TYPED_ARRAY_DETACHED);
+                return false;
+            }
+            if (target->isOutOfBounds() || offset + i >= target->length())
+                continue;
 
             // Compute every iteration in case getElement/valueToNative is wacky.
             SharedMem<T*> dest =
@@ -898,18 +904,12 @@ class TypedArrayMethods
 
         Rooted<SomeTypedArray*> target(cx, &args.thisv().toObject().as<SomeTypedArray>());
 
-        // The first argument must be either a typed array or arraylike.
-        if (args.length() == 0 || !args[0].isObject()) {
-            JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_TYPED_ARRAY_BAD_ARGS);
-            return false;
-        }
-
-        int32_t offset = 0;
+        double targetOffset = 0;
         if (args.length() > 1) {
-            if (!ToInt32(cx, args[1], &offset))
+            if (!ToInteger(cx, args[1], &targetOffset))
                 return false;
 
-            if (offset < 0) {
+            if (targetOffset < 0) {
                 JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_BAD_INDEX);
                 return false;
             }
@@ -925,14 +925,21 @@ class TypedArrayMethods
         }
 
         uint32_t targetLength = target->length();
-        if (uint32_t(offset) > targetLength) {
-            JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_BAD_INDEX);
+        RootedObject arg0(cx, ToObject(cx, args.get(0)));
+        if (!arg0)
+            return false;
+
+        RootedObject typedSource(cx);
+        JSObject* unwrapped = CheckedUnwrap(arg0);
+        if (!unwrapped) {
+            JS_ReportErrorASCII(cx, "Permission denied to access object");
             return false;
         }
+        if (unwrapped->is<TypedArrayObject>())
+            typedSource = unwrapped;
 
-        RootedObject arg0(cx, &args[0].toObject());
-        if (arg0->is<TypedArrayObject>()) {
-            Rooted<TypedArrayObject*> source(cx, &arg0->as<TypedArrayObject>());
+        if (typedSource) {
+            Rooted<TypedArrayObject*> source(cx, &typedSource->as<TypedArrayObject>());
             if (source->hasDetachedBuffer()) {
                 JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_TYPED_ARRAY_DETACHED);
                 return false;
@@ -942,25 +949,37 @@ class TypedArrayMethods
                 return false;
             }
 
+            if (targetOffset > targetLength) {
+                JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_BAD_INDEX);
+                return false;
+            }
+            uint32_t offset = uint32_t(targetOffset);
             if (source->length() > targetLength - offset) {
                 JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_BAD_ARRAY_LENGTH);
                 return false;
             }
 
-            if (!setFromTypedArray(cx, target, arg0, offset))
+            if (!setFromTypedArray(cx, target, typedSource, offset))
                 return false;
         } else {
             uint32_t len;
             if (!GetLengthProperty(cx, arg0, &len))
                 return false;
 
+            if (targetOffset > targetLength) {
+                JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_BAD_INDEX);
+                return false;
+            }
+            uint32_t offset = uint32_t(targetOffset);
             if (len > targetLength - offset) {
                 JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_BAD_ARRAY_LENGTH);
                 return false;
             }
 
-            if (!setFromNonTypedArray(cx, target, arg0, len, offset))
-                return false;
+            if (len > 0) {
+                if (!setFromNonTypedArray(cx, target, arg0, len, offset))
+                    return false;
+            }
         }
 
         args.rval().setUndefined();

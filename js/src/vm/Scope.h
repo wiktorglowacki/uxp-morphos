@@ -579,6 +579,10 @@ class FunctionScope : public Scope
         return data().nonPositionalFormalStart;
     }
 
+    uint32_t numBindings() const {
+        return data().length;
+    }
+
     static bool isSpecialName(ExclusiveContext* cx, JSAtom* name);
 
     static Shape* getEmptyEnvironmentShape(ExclusiveContext* cx, bool hasParameterExprs);

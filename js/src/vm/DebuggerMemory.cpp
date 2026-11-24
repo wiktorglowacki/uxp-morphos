@@ -33,7 +33,10 @@ using namespace js;
 
 using JS::ubi::BreadthFirst;
 using JS::ubi::Edge;
-using JS::ubi::Node;
+// No `using JS::ubi::Node;`: the MorphOS SDK's <exec/nodes.h> (reached through
+// <pthread.h> via mozilla/ThreadLocal.h) declares a global `struct Node`, and a
+// global using-declaration for the same name is ill-formed.  Uses are written
+// qualified (JS::ubi::Node) instead.
 
 using mozilla::Forward;
 using mozilla::Maybe;

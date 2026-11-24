@@ -5056,6 +5056,8 @@ Debugger::endTraceLogger(JSContext* cx, unsigned argc, Value* vp)
     return true;
 }
 
+#endif // JS_TRACE_LOGGING
+
 bool
 Debugger::isCompilableUnit(JSContext* cx, unsigned argc, Value* vp)
 {
@@ -5110,6 +5112,7 @@ Debugger::isCompilableUnit(JSContext* cx, unsigned argc, Value* vp)
 }
 
 
+#ifdef JS_TRACE_LOGGING
 bool
 Debugger::drainTraceLoggerScriptCalls(JSContext* cx, unsigned argc, Value* vp)
 {
@@ -9668,19 +9671,13 @@ DebuggerObject::getErrorMessageName(JSContext* cx, HandleDebuggerObject object,
     if (!getErrorReport(cx, referent, report))
         return false;
 
-    if (!report) {
+    if (!report || !report->errorMessageName) {
         result.set(nullptr);
         return true;
     }
 
-    const JSErrorFormatString* efs = GetErrorMessage(nullptr, report->errorNumber);
-    if (!efs) {
-        result.set(nullptr);
-        return true;
-    }
-
-    RootedString str(cx, JS_NewStringCopyZ(cx, efs->name));
-    if (!cx->compartment()->wrap(cx, &str))
+    RootedString str(cx, JS_NewStringCopyZ(cx, report->errorMessageName));
+    if (!str || !cx->compartment()->wrap(cx, &str))
         return false;
 
     result.set(str);

@@ -104,6 +104,7 @@ class RegExpDisjunction : public RegExpTree
     RegExpTreeVector* alternatives_;
     int min_match_;
     int max_match_;
+    Interval capture_registers_;
 };
 
 class RegExpAlternative : public RegExpTree
@@ -127,6 +128,7 @@ class RegExpAlternative : public RegExpTree
     RegExpTreeVector* nodes_;
     int min_match_;
     int max_match_;
+    Interval capture_registers_;
 };
 
 class RegExpAssertion : public RegExpTree {
@@ -295,7 +297,8 @@ class RegExpQuantifier : public RegExpTree
         min_(min),
         max_(max),
         min_match_(min * body->min_match()),
-        quantifier_type_(type)
+        quantifier_type_(type),
+        capture_registers_(body->CaptureRegisters())
     {
         if (max > 0 && body->max_match() > kInfinity / max) {
             max_match_ = kInfinity;
@@ -333,14 +336,24 @@ class RegExpQuantifier : public RegExpTree
     int min_match_;
     int max_match_;
     QuantifierType quantifier_type_;
+    Interval capture_registers_;
 };
 
 class RegExpCapture : public RegExpTree
 {
   public:
+    // The parser creates a capture with a null body and fills it in with
+    // set_body() once the group is closed. The capture interval and the match
+    // lengths are cached there, so that asking a capture for them does not
+    // walk down a chain of nested groups (no stack check, no guard page).
     explicit RegExpCapture(RegExpTree* body, int index)
-      : body_(body), index_(index), name_(nullptr)
-    {}
+      : body_(nullptr), index_(index), name_(nullptr),
+        min_match_(0), max_match_(0),
+        capture_registers_(StartRegister(index), EndRegister(index))
+    {
+        if (body)
+            set_body(body);
+    }
 
     virtual void* Accept(RegExpVisitor* visitor, void* data);
     virtual RegExpNode* ToNode(RegExpCompiler* compiler,
@@ -354,10 +367,15 @@ class RegExpCapture : public RegExpTree
     virtual bool IsAnchoredAtEnd();
     virtual Interval CaptureRegisters();
     virtual bool IsCapture();
-    virtual int min_match() { return body_->min_match(); }
-    virtual int max_match() { return body_->max_match(); }
+    virtual int min_match() { return min_match_; }
+    virtual int max_match() { return max_match_; }
     RegExpTree* body() { return body_; }
-    void set_body(RegExpTree* body) { body_ = body; }
+    void set_body(RegExpTree* body) {
+        body_ = body;
+        min_match_ = body->min_match();
+        max_match_ = body->max_match();
+        capture_registers_ = capture_registers_.Union(body->CaptureRegisters());
+    }
     int index() { return index_; }
     const CharacterVector* name() const { return name_; }
     void set_name(const CharacterVector* name) { name_ = name; }
@@ -368,6 +386,9 @@ class RegExpCapture : public RegExpTree
     RegExpTree* body_;
     int index_;
     const CharacterVector* name_;
+    int min_match_;
+    int max_match_;
+    Interval capture_registers_;
 };
 
 class RegExpLookaround : public RegExpTree
@@ -384,7 +405,8 @@ class RegExpLookaround : public RegExpTree
         is_positive_(is_positive),
         capture_count_(capture_count),
         capture_from_(capture_from),
-        type_(type)
+        type_(type),
+        capture_registers_(body->CaptureRegisters())
     {}
 
     virtual void* Accept(RegExpVisitor* visitor, void* data);
@@ -408,6 +430,7 @@ class RegExpLookaround : public RegExpTree
     int capture_count_;
     int capture_from_;
     Type type_;
+    Interval capture_registers_;
 };
 
 typedef InfallibleVector<RegExpCapture*, 1> RegExpCaptureVector;

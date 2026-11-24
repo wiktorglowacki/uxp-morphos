@@ -34,6 +34,18 @@
 using namespace js;
 using namespace js::irregexp;
 
+static char16_t
+CanonicalizeIgnoreCase(char16_t c)
+{
+    // Legacy folding preserves multi-unit uppercase mappings and non-ASCII to ASCII.
+    if (unicode::CanUpperCaseSpecialCasing(c)) {
+        MOZ_ASSERT(unicode::LengthUpperCaseSpecialCasing(c) > 1);
+        return c;
+    }
+    char16_t upper = unicode::ToUpperCase(c);
+    return c >= 128 && upper < 128 ? c : upper;
+}
+
 template <typename CharT>
 int
 irregexp::CaseInsensitiveCompareStrings(const CharT* substring1, const CharT* substring2,
@@ -46,8 +58,8 @@ irregexp::CaseInsensitiveCompareStrings(const CharT* substring1, const CharT* su
         char16_t c1 = substring1[i];
         char16_t c2 = substring2[i];
         if (c1 != c2) {
-            c1 = unicode::ToLowerCase(c1);
-            c2 = unicode::ToLowerCase(c2);
+            c1 = CanonicalizeIgnoreCase(c1);
+            c2 = CanonicalizeIgnoreCase(c2);
             if (c1 != c2)
                 return 0;
         }

@@ -30,7 +30,9 @@ function ArrayIndexOf(searchElement /*, fromIndex*/) {
   }
 
   /* Step 9. */
-  if (IsPackedArray(O)) {
+  // ToInteger(fromIndex) above may have shortened the array, so the packed
+  // path also needs every index below |len| to still exist (bug 1364363).
+  if (IsPackedArray(O) && O.length >= len) {
     for (; k < len; k++) {
       if (O[k] === searchElement) return k;
     }
@@ -72,7 +74,8 @@ function ArrayLastIndexOf(searchElement /*, fromIndex*/) {
   else k = n;
 
   /* Step 8. */
-  if (IsPackedArray(O)) {
+  // See ArrayIndexOf for the length check (bug 1364363).
+  if (IsPackedArray(O) && O.length >= len) {
     for (; k >= 0; k--) {
       if (O[k] === searchElement) return k;
     }
@@ -900,7 +903,9 @@ function ArrayIteratorNext() {
   var itemKind = UnsafeGetInt32FromReservedSlot(obj, ITERATOR_SLOT_ITEM_KIND);
 
   // Step 8-9.
-  var len = IsPossiblyWrappedTypedArray(a)
+  // Native arrays have an own uint32 length; wrappers use the generic path.
+  var array = GuardToArrayObject(a);
+  var len = array !== null ? array.length : IsPossiblyWrappedTypedArray(a)
     ? PossiblyWrappedTypedArrayLength(a)
     : ToLength(a.length);
 

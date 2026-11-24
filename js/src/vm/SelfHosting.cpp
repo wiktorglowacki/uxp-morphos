@@ -190,7 +190,22 @@ static bool
 intrinsic_IsConstructor(JSContext* cx, unsigned argc, Value* vp)
 {
     CallArgs args = CallArgsFromVp(argc, vp);
-    args.rval().setBoolean(IsConstructor(args[0]));
+    MOZ_ASSERT(args.length() == 1);
+
+    RootedValue val(cx, args[0]);
+    if (!IsConstructor(val)) {
+        args.rval().setBoolean(false);
+        return true;
+    }
+
+    RootedObject obj(cx, &val.toObject());
+    if (!IsWrapper(obj)) {
+        args.rval().setBoolean(true);
+        return true;
+    }
+
+    obj = UncheckedUnwrap(obj);
+    args.rval().setBoolean(obj && obj->isConstructor());
     return true;
 }
 
@@ -1114,6 +1129,28 @@ intrinsic_PossiblyWrappedArrayBufferByteLength(JSContext* cx, unsigned argc, Val
 
     uint32_t length = obj->as<T>().byteLength();
     args.rval().setInt32(mozilla::AssertedCast<int32_t>(length));
+    return true;
+}
+
+static bool
+intrinsic_SharedArrayBuffersMemorySame(JSContext* cx, unsigned argc, Value* vp)
+{
+    CallArgs args = CallArgsFromVp(argc, vp);
+    MOZ_ASSERT(args.length() == 2);
+
+    JSObject* lhs = CheckedUnwrap(&args[0].toObject());
+    if (!lhs) {
+        JS_ReportErrorASCII(cx, "Permission denied to access object");
+        return false;
+    }
+    JSObject* rhs = CheckedUnwrap(&args[1].toObject());
+    if (!rhs) {
+        JS_ReportErrorASCII(cx, "Permission denied to access object");
+        return false;
+    }
+
+    args.rval().setBoolean(lhs->as<SharedArrayBufferObject>().rawBufferObject() ==
+                           rhs->as<SharedArrayBufferObject>().rawBufferObject());
     return true;
 }
 
@@ -2424,6 +2461,9 @@ static const JSFunctionSpec intrinsic_functions[] = {
 
     JS_FN("_SetCanonicalName",       intrinsic_SetCanonicalName,        2,0),
 
+    JS_INLINABLE_FN("GuardToArrayObject",
+                    intrinsic_GuardToBuiltin<ArrayObject>, 1,0,
+                    IntrinsicGuardToArrayObject),
     JS_INLINABLE_FN("GuardToArrayIterator",
                     intrinsic_GuardToBuiltin<ArrayIteratorObject>, 1,0,
                     IntrinsicGuardToArrayIterator),
@@ -2497,6 +2537,8 @@ static const JSFunctionSpec intrinsic_functions[] = {
           intrinsic_PossiblyWrappedArrayBufferByteLength<SharedArrayBufferObject>, 1,0),
     JS_FN("SharedArrayBufferCopyData",
           intrinsic_ArrayBufferCopyData<SharedArrayBufferObject>,       6,0),
+    JS_FN("SharedArrayBuffersMemorySame",
+          intrinsic_SharedArrayBuffersMemorySame,                       2,0),
 
     JS_FN("IsUint8TypedArray",        intrinsic_IsUint8TypedArray,      1,0),
     JS_FN("IsInt8TypedArray",         intrinsic_IsInt8TypedArray,       1,0),
@@ -2879,9 +2921,19 @@ JSRuntime::initSelfHosting(JSContext* cx)
     {
         return false;
     }
+#if defined(XP_MORPHOS)
+    MorphOSTrace("selfhost: evaluating %u bytes", (unsigned)srcLen);
+#endif
 
-    if (!Evaluate(cx, options, src, srcLen, &rv))
+    if (!Evaluate(cx, options, src, srcLen, &rv)) {
+#if defined(XP_MORPHOS)
+        MorphOSTrace("selfhost: evaluate failed");
+#endif
         return false;
+    }
+#if defined(XP_MORPHOS)
+    MorphOSTrace("selfhost: done");
+#endif
 
     return true;
 }
