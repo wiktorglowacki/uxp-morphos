@@ -240,6 +240,11 @@ pref("dom.url.getters_decode_hash", false);
 // significantly increase the number of compartments in the system.
 pref("dom.compartment_per_addon", true);
 
+// Cache compiled external classic scripts in their validated HTTP cache entry.
+pref("dom.script_loader.bytecode_cache.enabled", true);
+// -2 reads only, -1 records eagerly, 0 records after repeated fetches.
+pref("dom.script_loader.bytecode_cache.strategy", 0);
+
 // Fastback caching - if this pref is negative, then we calculate the number
 // of content viewers to cache based on the amount of available memory.
 pref("browser.sessionhistory.max_total_viewers", -1);
@@ -355,11 +360,23 @@ pref("media.dormant-on-pause-timeout-ms", 10000);
 pref("media.cache_size", 512000);
 // When a network connection is suspended, don't resume it until the
 // amount of buffered data falls below this threshold (in seconds).
-pref("media.cache_resume_threshold", 999999);
+pref("media.cache_resume_threshold", 30);
 // Stop reading ahead when our buffered data is this many seconds ahead
 // of the current playback position. This limit can stop us from using arbitrary
 // amounts of network bandwidth prefetching huge videos.
-pref("media.cache_readahead_limit", 999999);
+pref("media.cache_readahead_limit", 60);
+
+// We'll throttle the download if the download rate is throttle-factor times
+// the estimated playback rate, AND we satisfy the cache readahead_limit
+// above. The estimated playback rate is time_duration/length_in_bytes.
+// This means we'll only throttle the download if there's no concern that
+// throttling would cause us to stop and buffer.
+pref("media.throttle-factor", 2);
+// By default, we'll throttle media download once we've reached the the
+// readahead_limit if the download is fast. This pref toggles the "and the
+// download is fast" check off, so that we can always throttle the download
+// once the readaheadd limit is reached even on a slow network.
+pref("media.throttle-regardless-of-download-rate", false);
 
 // Master HTML5 media volume scale.
 pref("media.volume_scale", "1.0");
@@ -401,6 +418,24 @@ pref("media.ffmpeg.enabled", true);
 #endif
 #if defined(MOZ_FFVPX)
 pref("media.ffvpx.enabled", true);
+// Loop-filter (deblocking) skip for the FFmpeg video decoders, as an AVDiscard
+// number: 0 off (default), 8 non-reference frames, 16 bidirectional, 32 non-key,
+// 48 all. Applies to H.264 and VP8; takes effect for the next video.
+pref("media.ffvpx.skip-loop-filter", 0);
+#endif
+#ifdef XP_MORPHOS
+// One e5500 core decodes 720p60 H.264 at ~27 frames/s. When every decoded
+// frame is already late, show the newest one instead of none (false =
+// upstream: drop them all, the picture stands still). Read per video.
+pref("media.morphos.show-late-frames", true);
+// H.264 above this frame rate (taken from the samples' durations) is decoded
+// without its non-reference frames, roughly half the work: 720p60 then shows
+// ~30 frames/s instead of a still. 0 = never. Applies from the next packet.
+pref("media.morphos.skip-nonref-above-fps", 30);
+// Video whose short side is above this (in pixels: 720p, not portrait 480p)
+// is decoded without the loop filter (deblocking) except on IDR frames, unless media.ffvpx.skip-loop-filter sets
+// a level of its own. 0 = never. Takes effect for the next video.
+pref("media.morphos.skip-loop-filter-above-height", 480);
 #endif
 #ifdef MOZ_GMP
 pref("media.gmp.decoder.enabled", false);
@@ -557,13 +592,26 @@ pref("media.getusermedia.audiocapture.enabled", false);
 // TextTrack WebVTT Region extension support.
 pref("media.webvtt.regions.enabled", false);
 
+// WebVTT pseudo element (::cue) support.
+pref("media.webvtt.pseudo.enabled", true);
+
 // AudioTrack and VideoTrack support
 pref("media.track.enabled", false);
 
 // Whether to enable MediaSource support.
 pref("media.mediasource.enabled", true);
 pref("media.mediasource.mp4.enabled", true);
+#ifdef XP_MORPHOS
+// VP9 over MSE is off by default: software VP9 is too slow here. Measured on
+// the X5000 (e5500, no AltiVec), same YouTube clip at 480p: VP9 over MSE
+// dropped 72 % of frames (8.9 fps shown), H.264 over MSE dropped 11 %
+// (28.7 fps shown). With this false, sites fall back to H.264. VP8 over MSE,
+// audio/webm (Opus) over MSE and direct WebM files are unaffected. Set it to
+// true in about:config to get VP9 over MSE back (page reload, no restart).
+pref("media.mediasource.webm.enabled", false);
+#else
 pref("media.mediasource.webm.enabled", true);
+#endif
 pref("media.mediasource.webm.audio.enabled", true);
 
 #ifdef MOZ_AV1
@@ -605,8 +653,16 @@ pref("media.video-queue.default-size", 10);
 // By default, send all of them.
 pref("media.video-queue.send-to-compositor-size", 9999);
 
+// Without a compositor a video is repainted when its current frame changes.
+// Minimum time in milliseconds between two such repaints; 0 = every frame.
+pref("media.morphos.min-repaint-interval-ms", 0);
+
 // Whether to disable the video stats to prevent fingerprinting
 pref("media.video_stats.enabled", true);
+
+// Whether MediaFormatReader may skip video to the next key frame when
+// decoding falls behind the playback position.
+pref("media.decoder.skip-to-next-key-frame.enabled", true);
 
 // Weather we allow AMD switchable graphics
 pref("layers.amd-switchable-gfx.enabled", true);
@@ -1105,6 +1161,14 @@ pref("editor.use_css",                       false);
 pref("editor.css.default_length_unit",       "px");
 pref("editor.resizing.preserve_ratio",       true);
 pref("editor.positioning.offset",            0);
+// Bug 1297414: document.execCommand("defaultParagraphSeparator") and the
+// Enter-key handling that comes with it (Enter in a <div>, <div>/<p> as the
+// paragraph separator, formatBlock moving non-editable nodes). Off: the
+// command is unknown and Enter behaves as before.
+pref("editor.defaultParagraphSeparator.enabled", false);
+// Whether a new HTML editor starts with <div> as its paragraph separator
+// (otherwise <br>). Only read when the pref above is true.
+pref("editor.use_div_for_default_newlines",  false);
 
 // Scripts & Windows prefs
 pref("dom.disable_beforeunload",            false);
@@ -1162,6 +1226,12 @@ pref("dom.forms.color", true);
 // Support for input type=date and type=time.
 pref("dom.forms.datetime", true);
 
+// A complete but invalid date typed into the date box (30 February) empties
+// the element's value and sets validity.badInput; clearing one field of a
+// date or time box empties the value as well (bug 1372369). Off: such input
+// leaves the previous value in place, as before.
+pref("dom.forms.datetime.bad-input", false);
+
 // Enable time picker UI.
 pref("dom.forms.datetime.timepicker", false);
 
@@ -1210,8 +1280,9 @@ pref("content.cors.bypass_preflight_request", false);
 // Disable popups from plugins by default
 //   0 = openAllowed
 //   1 = openControlled
-//   2 = openAbused
-pref("privacy.popups.disable_from_plugins", 2);
+//   2 = openBlocked
+//   3 = openAbused
+pref("privacy.popups.disable_from_plugins", 3);
 #endif
 
 // Send "Sec-GPC" HTTP header, disabled by default
@@ -1289,7 +1360,14 @@ pref("javascript.options.mem.gc_max_empty_chunk_count", 30);
 
 pref("javascript.options.showInConsole", false);
 
-pref("javascript.options.shared_memory", true);
+// SharedArrayBuffer and Atomics are off by default.  MorphOS has no process
+// isolation and no memory protection between tasks, so the reason upstream
+// disabled shared memory in January 2018 (a shared buffer plus a counting
+// worker is a high-resolution timer for Spectre-class side channels) applies
+// more strongly here.  Threaded WebAssembly can turn this on deliberately
+// later.  The pref is read when a global is created: it covers content
+// windows, workers, chrome globals and sandboxes alike.
+pref("javascript.options.shared_memory", false);
 
 pref("javascript.options.throw_on_debuggee_would_run", false);
 pref("javascript.options.dump_stack_on_debuggee_would_run", false);
@@ -1479,6 +1557,10 @@ pref("network.http.accept.style", "text/css,*/*;q=0.1");
 // Prefs allowing granular control of referers
 // 0=don't send any, 1=send only on clicks, 2=send on image requests as well
 pref("network.http.sendRefererHeader",      2);
+// Default policy for requests without an explicit site policy:
+// 0=no-referrer, 1=same-origin, 2=strict-origin-when-cross-origin,
+// 3=no-referrer-when-downgrade (default).
+pref("network.http.referer.userControlPolicy", 3);
 // false=real referer, true=spoof referer (use target URI as referer)
 pref("network.http.referer.spoofSource", false);
 // 0=full URI, 1=scheme+host+port+path, 2=scheme+host+port
@@ -1503,7 +1585,7 @@ pref("network.http.redirection-limit", 20);
 // NOTE: separate values with comma+space (", "): see bug 576033
 pref("network.http.accept-encoding", "gzip, deflate, br");
 
-pref("network.http.pipelining"      , true);
+pref("network.http.pipelining"      , false);
 pref("network.http.pipelining.ssl"  , false); // disable pipelining over SSL
 pref("network.http.pipelining.abtest", false);
 pref("network.http.proxy.pipelining", false);
@@ -1573,7 +1655,7 @@ pref("network.http.spdy.enabled.http2", true);
 pref("network.http.spdy.enabled.deps", true);
 pref("network.http.spdy.enforce-tls-profile", false);
 pref("network.http.spdy.chunk-size", 16000);
-pref("network.http.spdy.timeout", 180);
+pref("network.http.spdy.timeout", 170);
 pref("network.http.spdy.coalesce-hostnames", true);
 pref("network.http.spdy.persistent-settings", false);
 pref("network.http.spdy.ping-threshold", 58);
@@ -1707,7 +1789,7 @@ pref("network.IDN_show_punycode", false);
 // IDN-safe. Otherwise, they're treated as unsafe and punycode will be used
 // for displaying them in the UI (e.g. URL bar), unless they conform to one of
 // the profiles specified in
-// http://www.unicode.org/reports/tr36/proposed.html#Security_Levels_and_Alerts
+// https://www.unicode.org/reports/tr39/#Restriction_Level_Detection
 // If "network.IDN.restriction_profile" is "high", the Highly Restrictive
 // profile is used.
 // If "network.IDN.restriction_profile" is "moderate", the Moderately
@@ -1716,7 +1798,7 @@ pref("network.IDN_show_punycode", false);
 // Note that these preferences are referred to ONLY when
 // "network.IDN_show_punycode" is false. In other words, all IDNs will be shown
 // in punycode if "network.IDN_show_punycode" is true.
-pref("network.IDN.restriction_profile", "moderate");
+pref("network.IDN.restriction_profile", "high");
 pref("network.IDN.use_whitelist", false);
 
 // ccTLDs
@@ -1890,6 +1972,22 @@ pref("network.standard-url.encode-utf8", true);
 
 // The maximum allowed length for a URL - 1MB default
 pref("network.standard-url.max-length", 1048576);
+
+// Whether nsIURI.host/.hostPort/.prePath/.spec return the punycode (ASCII)
+// host of an internationalized domain name. If false they return the UTF-8
+// host as before bug 945240 (when it is safe to display); the host is stored
+// as punycode either way, and displayHost/displaySpec/asciiHost do not depend
+// on this pref. False as in Firefox 56.
+// Build-time default only; a profile cannot change it. The value is read
+// once, when the first URL object is created, and that is while XPCOM starts
+// (chrome manifests), before prefs.js and user.js are read: a value set in
+// about:config or user.js is never seen, not even after a restart. Only this
+// line (or another default pref file) decides. It is not re-read later on
+// purpose: URIs are hashed by their spec, and those created before a
+// re-read would differ from those created after it.
+// Before this default is ever changed to true: history and saved logins for
+// IDN sites are keyed by the UTF-8 host and are not migrated.
+pref("network.standard-url.punycode-host", false);
 
 // Idle timeout for ftp control connections - 5 minute default
 pref("network.ftp.idleConnectionTimeout", 300);
@@ -2542,7 +2640,7 @@ pref("layout.css.float-logical-values.enabled", true);
 pref("layout.css.image-orientation.enabled", true);
 
 // Is support for the font-display @font-face descriptor enabled?
-pref("layout.css.font-display.enabled", false);
+pref("layout.css.font-display.enabled", true);
 
 // Enable the font variation stub code?
 pref("layout.css.font-variations.stub", true);
@@ -2573,6 +2671,10 @@ pref("layout.css.is-where-pseudo.enabled", true);
 
 // Is support for the ::slotted() selector enabled?
 pref("layout.css.slotted-pseudo.enabled", true);
+
+// Is support for <style scoped> enabled in content documents?
+// Chrome and about:reader documents always have it.
+pref("layout.css.scoped-style.enabled", false);
 
 // Is support for the :scope selector enabled?
 pref("layout.css.scope-pseudo.enabled", true);
@@ -2659,7 +2761,7 @@ pref("layout.css.scroll-behavior.damping-ratio", "1.0");
 pref("layout.css.scroll-snap.enabled", true);
 
 // Is support for CSS shape-outside enabled?
-pref("layout.css.shape-outside.enabled", false);
+pref("layout.css.shape-outside.enabled", true);
 
 // Is support for document.fonts enabled?
 pref("layout.css.font-loading-api.enabled", true);
@@ -2681,6 +2783,9 @@ pref("layout.css.nesting.enabled", true);
 // style sheet? Otherwise, they are added before rules preceding
 // @import are processed, which is problematic for cascade layers.
 pref("layout.css.load-imported-sheets-in-order", true);
+
+// Is effect of xml:base disabled for style attribute?
+pref("layout.css.style-attr-with-xml-base.disabled", true);
 
 // pref for which side vertical scrollbars should be on
 // 0 = end-side in UI direction
@@ -3186,6 +3291,137 @@ pref("ui.mouse.radius.inputSource.touchOnly", true);
 #ifdef XP_MACOSX
 // When true, if available, the system resize grip will be visible
 pref("ui.mouse.resize_grip", true);
+#endif
+
+#ifdef XP_MORPHOS
+// Single-process, main-thread painting: there is no GPU compositor, and the
+// off-main-thread path ends in CompositorBridgeChild::InitSameProcess, whose
+// MOZ_RELEASE_ASSERT would abort the browser when the Chromium IPC/thread
+// setup cannot run here.
+pref("layers.offmainthreadcomposition.force-disabled", true);
+pref("layers.acceleration.disabled", true);
+// The Skia GPU window lane. On by default; the admission self-tests fall back
+// to software (and log "skia-gpu: off: ...") on anything that is not the
+// R300-R500 TinyGL renderer, so a machine without one costs one probe at
+// startup. This is the user switch; MOZ_MORPHOS_SKIA_GPU overrides it for
+// testers ("1" on, "0" off). A change needs a restart.
+pref("morphos.gpu.acceleration", true);
+// <video> on the cgxvideo overlay plane. MOZ_MORPHOS_OVERLAY=0/off/no
+// overrides it for testers. Read once, by the first paint: a change needs a
+// restart.
+pref("morphos.video.overlay", true);
+// GC heap limit in MB (JSGC_MAX_BYTES), -1 elsewhere. There is no virtual
+// memory: without a limit a page that keeps making objects runs until
+// AllocVec fails for everyone on the machine, and a GC chunk refused in the
+// middle of a minor GC is an abort ("Failed to allocate object while
+// tenuring"), not an error. At the limit the allocating script gets an "out
+// of memory" exception instead and the browser goes on.
+// The limit has to be reachable before RAM runs out: GC things come with
+// about as much again in malloc'd slots, elements and buffers, which the
+// limit does not count, and the browser's other memory is about 500 MB.
+// 500 + 2 x 448 = 1396 MB; the X5000 has about 1.7 GB free after boot and the
+// G4 lane 2 GB in all (768 would need 2036 MB and was never reached).
+// The limit is per runtime: the main thread (chrome and all tabs) has one,
+// and every worker has its own, read from dom.workers.options.mem.max first.
+pref("javascript.options.mem.max", 448);
+pref("dom.workers.options.mem.max", 128);
+// WebGL 1 through TinyGL, non-conformant (4 texture units, fixed limits where
+// the driver has no query, no MSAA, no stencil, no WebGL 2). Engine default is
+// false; enabled by default in BlueFox app prefs (basilisk.js) from v57.2.
+// Read at each context creation, so no restart is needed. max-size: cap on
+// drawing buffers and renderbuffers, and the side of each context's BitMap
+// (read once). depth: depth backbuffers (DEPTH_COMPONENT24). trace (an int;
+// read once; test runs only): 1 logs the draw path to bluefox-webgl.log, 2 also
+// writes a line before every call that can reach the GPU, 3 also waits 20 ms
+// after each such line (for a live reader of a log in RAM:); a bool in a
+// profile is refused.
+// max-draws-per-frame (testing): draws past this many are skipped until the
+// next readPixels or colour clear (each presented frame makes one); 0 means
+// no limit. It counts every draw of the context, Gecko's own blit quads (GPU
+// video and image uploads) included.
+// textures-beyond-bitmap: report the driver's texture size limits (2048)
+// instead of capping them at the BitMap side, for the hardware check of the
+// scissor beyond the BitMap (read once; test runs only until it passes).
+// invert-front-face: swap CW and CCW, because TinyGL culls the wrong faces in
+// framebuffer objects (measured on the X5000; read once; false turns it off).
+// emulate-draw-offsets: TinyGL ignores glDrawArrays' first, so such draws go
+// through 32-bit indices, as do UNSIGNED_INT indices at an offset; false
+// (test runs only, read once) shows the driver's own behaviour.
+// wide-indices (one test launch, read once): such draws past vertex 65535
+// are refused until TinyGL is shown to draw index values above 65535 right;
+// true sends them.
+// finish-checks (diagnosis, read once): every glFlush of a WebGL context
+// becomes a glFinish and every glReadPixels gets one first; with trace >= 2
+// each has a line before and after, so a stopped GPU is caught at the first
+// sync after the work that stopped it. trace >= 2 also stamps each line with
+// the time of day and adds the window's present steps ("present: ...").
+// vertex-budget-kb (read once; at most 3072; 0 off): a glFinish before a draw
+// that would bring the vertex data sent since the last glFinish past this many
+// KiB: a bound on unsynchronised work, counted for all WebGL contexts
+// together. A WebGL context never swaps, and 4.2 MB of draws with no
+// glFinish damaged the driver machine-wide on the X5000 (cause not known; for
+// float VBOs it is not TinyGL's documented 4 MB GART ring, which client arrays
+// and non-float VBO arrays use). A glFinish costs at most 0.5 ms there.
+// upload-budget-kb (read once; at most 1024; 0 off): a glFinish before a
+// buffer or texture upload that would bring the bytes TinyGL stages in its
+// 1 MB staging buffer since the last glFinish past this many KiB (counted in
+// 4 KiB pages, textures at 4 bytes a texel); an upload larger than the budget
+// gets a glFinish before and after it.
+// max-vertices-per-draw (read once; 0 off): TRIANGLES, LINES and POINTS draws
+// with more vertices go to TinyGL in chunks of whole primitives.
+// arrays-max-vertices (read once; 0 off): a glDrawArrays of more vertices, any
+// mode, is drawn through generated UNSIGNED_INT indices. TinyGL splits a
+// larger glDrawArrays into 1020-vertex packets that all start at vertex 0.
+// budget-sync (read once): what the budgets (and leaving a WebGL context with
+// work counted) use as their sync: "finish" (glFinish), "readpixels1" (a 1x1
+// glReadPixels of the bound framebuffer), "readpixels-full" (a glReadPixels
+// of the viewport) or "none" (no driver call; trace lines only). On the X5000
+// budget glFinish calls can return immediately without waiting for the GPU, so
+// readback sync modes are available for testing.
+pref("morphos.webgl.enabled", false);
+pref("morphos.webgl.max-size", 1024);
+pref("morphos.webgl.depth", true);
+pref("morphos.webgl.trace", 0);
+pref("morphos.webgl.max-draws-per-frame", 0);
+pref("morphos.webgl.textures-beyond-bitmap", false);
+pref("morphos.webgl.invert-front-face", true);
+pref("morphos.webgl.emulate-draw-offsets", true);
+pref("morphos.webgl.finish-checks", false);
+pref("morphos.webgl.wide-indices", false);
+pref("morphos.webgl.vertex-budget-kb", 2048);
+pref("morphos.webgl.upload-budget-kb", 512);
+pref("morphos.webgl.max-vertices-per-draw", 0);
+pref("morphos.webgl.arrays-max-vertices", 1020);
+pref("morphos.webgl.budget-sync", "finish");
+// stall-ms (read once; 0 off): a glFinish, glFlush or glReadPixels of a WebGL
+// context that takes longer ends WebGL for this run: no further GL call from
+// WebGL, its contexts are lost for good, new ones are refused, and
+// bluefox-webgl.log gets the fragment shader of the program in use. On the
+// X5000 some shaders make the first sync after a draw take 1.1 s, after which
+// the machine needs a cold start; this cannot undo that, it stops the page.
+// 1000 is the driver's own wait; honest syncs reach 591 ms in QEMU.
+// refuse-stalled-shaders (read once): such a shader's hash is kept in the
+// profile (webgl-stalled-shaders.txt), and once it has stalled in two runs a
+// program with it fails to link ("refused: known to stall this driver").
+pref("morphos.webgl.stall-ms", 1000);
+pref("morphos.webgl.refuse-stalled-shaders", true);
+// max-arith-varyings (read once; 0 off): on an R500 board (the X5000's X1950)
+// a fragment shader that reads more than this many varyings (gl_FragCoord and
+// gl_PointCoord included) fails to link ("refused: this graphics driver cannot
+// run a fragment shader that reads N interpolated inputs"): two draw nothing
+// there, three stall the driver. A texture-coordinate varying counts too.
+// r500-rules (read once): on, off, or auto = on unless the screen's board is
+// an ATI one known not to be an R500 (QEMU's Radeon 9700 runs them all).
+pref("morphos.webgl.max-arith-varyings", 1);
+pref("morphos.webgl.r500-rules", "auto");
+// R500 varying budget and the GLSL preprocessor workaround; both on by default.
+pref("morphos.webgl.keep-varyings", true);
+pref("morphos.webgl.trust-r500fix", true);
+pref("accessibility.force_disabled", 1);
+// No GfxInfo component on MorphOS, and no hardware video decoding either.
+pref("media.hardware-video-decoding.enabled", false);
+// Install the shipped distribution addons in new profiles.
+pref("extensions.installDistroAddons", true);
 #endif
 
 #ifdef XP_WIN
@@ -3983,8 +4219,12 @@ pref("ui.allow_platform_file_picker", true);
 pref("widget.allow-gtk-native-file-chooser", false);
 #endif
 
+#ifndef XP_MORPHOS
+// MorphOS has no /etc: without the pref nsOSHelperAppService skips the lookup
+// (a user-set value still works).
 pref("helpers.global_mime_types_file", "/etc/mime.types");
 pref("helpers.global_mailcap_file", "/etc/mailcap");
+#endif
 pref("helpers.private_mime_types_file", "~/.mime.types");
 pref("helpers.private_mailcap_file", "~/.mailcap");
 pref("print.printer_list", ""); // list of printers, separated by spaces
@@ -5102,8 +5342,14 @@ pref("security.data_uri.block_toplevel_data_uri_navigations", true);
 // If true, all FTP subresource loads will be blocked.
 pref("security.block_ftp_subresources", true);
 
-// Disable Storage api by default. This needs specific front-end parts to be usable.
-pref("dom.storageManager.enabled", false);
+// Enable the Storage API (navigator.storage, StorageManager). The application
+// provides the persistent-storage permission prompt for persist().
+pref("dom.storageManager.enabled", true);
+
+// For tests: answer the persistent-storage permission request of
+// navigator.storage.persist() without a prompt (grant if .allow is true).
+pref("dom.storageManager.prompt.testing", false);
+pref("dom.storageManager.prompt.testing.allow", false);
 
 // DoS protection for HTTP Auth prompt spawning.
 // -1 = completely disable HTTP Auth prompting. (careful!)
@@ -5136,3 +5382,23 @@ pref("dom.events.asyncClipboard", true);
 pref("dom.events.asyncClipboard.dataTransfer", true);
 // Whether to use ClipboardItem spec or not.
 pref("dom.events.asyncClipboard.clipboardItem", false);
+
+// The per-platform font blocks above are emitted later in this file and would
+// otherwise override the MorphOS choices with the generic "serif"/"sans-serif"
+// names (which gfxMorphOSFontList cannot resolve).  Keep this block last.
+#ifdef XP_MORPHOS
+// MorphOS has no fontconfig, so the generic families must name fonts that
+// really exist in the system's TTF directories (gfxMorphOSFontList scans
+// MOSSYS:Fonts/_ttf and SYS:Fonts/_ttf -- see NOTES-FONTS.md).  The DejaVu
+// family is part of the base system and has good coverage; Arimo (metric
+// compatible with Arial) and Liberation are the fallbacks.
+pref("font.name.serif.x-western", "DejaVu Serif");
+pref("font.name.sans-serif.x-western", "DejaVu Sans");
+pref("font.name.monospace.x-western", "DejaVu Sans Mono");
+pref("font.name.serif.x-unicode", "DejaVu Serif");
+pref("font.name.sans-serif.x-unicode", "DejaVu Sans");
+pref("font.name.monospace.x-unicode", "DejaVu Sans Mono");
+pref("font.name-list.serif.x-western", "DejaVu Serif, Liberation Serif");
+pref("font.name-list.sans-serif.x-western", "DejaVu Sans, Arimo, Lato");
+pref("font.name-list.monospace.x-western", "DejaVu Sans Mono, Liberation Mono");
+#endif

@@ -626,6 +626,52 @@ Preferences::Observe(nsISupports *aSubject, const char *aTopic,
 }
 
 
+// One-release bridge for the 57.3 PowerFox -> BlueFox pref rename;
+// remove in 58.x. Runs after prefs.js and user.js are read, so C++ and JS
+// readers only ever see bluefox.*: a user value of powerfox.X is copied to
+// bluefox.X when bluefox.X has none, once per profile (marker pref
+// bluefox.prefs.migrated57_3). The copy is saved to prefs.js, so a later
+// user.js change to the old name no longer wins; the old value is left alone
+// (a downgrade to 57.2 still finds it).
+static void
+MigratePowerFoxPrefs()
+{
+  // One shot: a migrated pref the user later resets must stay reset.
+  static const char kMigrated[] = "bluefox.prefs.migrated57_3";
+  if (PREF_HasUserPref(kMigrated)) {
+    return;
+  }
+  nsTArray<nsCString> names;
+  for (auto iter = gHashTable->Iter(); !iter.Done(); iter.Next()) {
+    auto entry = static_cast<PrefHashEntry*>(iter.Get());
+    if (entry->prefFlags.HasUserValue() && !strncmp(entry->key, "powerfox.", 9)) {
+      names.AppendElement(nsDependentCString(entry->key));
+    }
+  }
+  for (const nsCString& name : names) {
+    nsAutoCString newName(NS_LITERAL_CSTRING("bluefox.") + Substring(name, 9));
+    if (PREF_HasUserPref(newName.get())) {
+      continue;
+    }
+    // Looked up again: a set below may grow the table and move entries.
+    PrefHashEntry* entry = pref_HashTableLookup(name.get());
+    switch (entry->prefFlags.GetPrefType()) {
+      case PrefType::String:
+        PREF_SetCharPref(newName.get(), entry->userPref.stringVal);
+        break;
+      case PrefType::Int:
+        PREF_SetIntPref(newName.get(), entry->userPref.intVal);
+        break;
+      case PrefType::Bool:
+        PREF_SetBoolPref(newName.get(), entry->userPref.boolVal);
+        break;
+      default:
+        break;
+    }
+  }
+  PREF_SetBoolPref(kMigrated, true);
+}
+
 NS_IMETHODIMP
 Preferences::ReadUserPrefs(nsIFile *aFile)
 {
@@ -641,6 +687,7 @@ Preferences::ReadUserPrefs(nsIFile *aFile)
     // A user pref file is optional.
     // Ignore all errors related to it, so we retain 'rv' value :-|
     (void) UseUserPrefFile();
+    MigratePowerFoxPrefs();
 
     NotifyServiceObservers(NS_PREFSERVICE_READ_TOPIC_ID);
   } else {
@@ -926,6 +973,11 @@ Preferences::ReadAndOwnUserPrefFile(nsIFile *aFile)
 nsresult
 Preferences::SavePrefFileInternal(nsIFile *aFile)
 {
+  // We allow different behavior here when aFile argument is not null,
+  // but it happens to be the same as the current file.  It is not
+  // clear that we should, but it does give us a "force" save on the
+  // unmodified pref file (see the original bug 160377 when we added this.)
+
   if (nullptr == aFile) {
     // the mDirty flag tells us if we should write to mCurrentFile
     // we only check this flag when the caller wants to write to the default
@@ -935,9 +987,14 @@ Preferences::SavePrefFileInternal(nsIFile *aFile)
 
     // It's possible that we never got a prefs file.
     nsresult rv = NS_OK;
-    if (mCurrentFile)
+    if (mCurrentFile) {
       rv = WritePrefFile(mCurrentFile);
+    }
 
+    // If we succeeded writing to mCurrentFile, reset the dirty flag
+    if (NS_SUCCEEDED(rv)) {
+      mDirty = false;
+    }
     return rv;
   } else {
     return WritePrefFile(aFile);
@@ -997,8 +1054,6 @@ Preferences::WritePrefFile(nsIFile* aFile)
       return rv;
     }
   }
-
-  mDirty = false;
   return NS_OK;
 }
 
