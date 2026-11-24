@@ -80,6 +80,16 @@ class ExpandArgsMore(ExpandArgs):
                     return os.path.join(root, f)
 
         for arg in args:
+            # MorphOS: a shared-library argument must pass through unchanged.
+            # The toolchain's "-shared" links produce ET_REL files, which the
+            # extraction step below would try (and, on some toolchains, manage)
+            # to unpack, leaving both the file and its unpacked objects on the
+            # link line -- every symbol defined twice.  (The .a branch below
+            # also never matches here: LIB_SUFFIX lacks the leading dot that
+            # splitext() returns, a long-standing upstream quirk.)
+            if conf.DLL_SUFFIX and arg.endswith(conf.DLL_SUFFIX):
+                newlist += [arg]
+                continue
             if os.path.splitext(arg)[1] == conf.LIB_SUFFIX:
                 if os.path.exists(arg + conf.LIBS_DESC_SUFFIX):
                     newlist += self._extract(self._expand_desc(arg))

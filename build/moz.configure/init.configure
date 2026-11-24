@@ -336,6 +336,8 @@ def split_triplet(triplet):
         canonical_os = canonical_kernel = 'OpenBSD'
     elif os.startswith('solaris'):
         canonical_os = canonical_kernel = 'SunOS'
+    elif os.startswith('morphos'):
+        canonical_os = canonical_kernel = 'MorphOS'
     else:
         die('Unknown OS: %s' % os)
 
@@ -557,6 +559,13 @@ def target_is_darwin(target):
         return True
 
 set_define('XP_DARWIN', target_is_darwin)
+
+@depends(target)
+def target_is_morphos(target):
+    if target.kernel == 'MorphOS':
+        return True
+
+set_define('XP_MORPHOS', target_is_morphos)
 
 @depends(target)
 def target_is_osx(target):

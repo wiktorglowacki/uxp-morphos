@@ -64,6 +64,14 @@ elif CONFIG['OS_TARGET'] == 'SunOS':
         DEFINES['USE_64'] = True
     elif CONFIG['CPU_ARCH'] == 'x86':
         SOURCES += ['/nsprpub/pr/src/md/unix/os_SunOS_x86.s']
+elif CONFIG['OS_TARGET'] == 'MorphOS':
+    # MorphOS bring-up: NSPR's per-OS glue lives in md/unix/morphos.c.
+    # libnix provides flock() (no fcntl record locking) and pthreads.
+    DEFINES.update(
+        HAVE_BSD_FLOCK=True,
+        MORPHOS=True,
+    )
+    SOURCES += ['/nsprpub/pr/src/md/unix/morphos.c']
 elif CONFIG['OS_TARGET'] == 'WINNT':
     OS_LIBS += [
         'advapi32',
@@ -235,6 +243,7 @@ EXPORTS.nspr.md += [
     '/nsprpub/pr/include/md/_darwin.cfg',
     '/nsprpub/pr/include/md/_freebsd.cfg',
     '/nsprpub/pr/include/md/_linux.cfg',
+    '/nsprpub/pr/include/md/_morphos.cfg',
     '/nsprpub/pr/include/md/_netbsd.cfg',
     '/nsprpub/pr/include/md/_openbsd.cfg',
     '/nsprpub/pr/include/md/_solaris.cfg',

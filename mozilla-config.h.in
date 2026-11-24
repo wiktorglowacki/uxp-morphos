@@ -69,4 +69,21 @@
 #include "base/win/sdkdecls.h"
 #endif
 
+/* ------------------------------------------------------------------
+ * MorphOS port compat (see dev/toolchain/patches/ and PORTING-NOTES)
+ * ------------------------------------------------------------------ */
+#if defined(XP_MORPHOS)
+/* libnix lacks MAP_FAILED and prototypes mmap()/munmap()/madvise() with
+ * caddr_t arguments (void* call sites are handled with -fpermissive). */
+# ifndef MAP_FAILED
+#  define MAP_FAILED ((void *)-1)
+# endif
+/* libnix compat layer: sysconf()+_SC_*, mmap family, pread/pwrite,
+ * readv/writev, flock, ioctl, getrlimit/setrlimit, signal and process
+ * stubs, poll.  Declarations and behaviour: mfbt/MorphOSCompat.h/.c. */
+# if !defined(__ASSEMBLER__)
+#  include "mozilla/MorphOSCompat.h"
+# endif
+#endif
+
 #endif /* MOZILLA_CONFIG_H */

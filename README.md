@@ -1,5 +1,19 @@
 # Unified XUL Platform (UXP)
 
+## MorphOS port
+
+This fork contains the MorphOS platform layer, AHI audio backend,
+native clipboard support, bundled H.264/AAC decoding and PowerPC JavaScript
+correctness fixes. Build it through the parent PowerFox application repository;
+that repository's `MORPHOS.md` records the current procedure and validation limits.
+Native regression sources are in [js/src/jit-test/tests/morphos](js/src/jit-test/tests/morphos).
+
+YouTube playback remains incomplete. WebAssembly and browser WebGL are not
+available on this target. A separate emulator TinyGL repair does not provide a
+browser OpenGL backend. Earlier porting notes describe historical checkpoints.
+
+## Upstream platform
+
 This repository holds the code for a unified application platform for XUL-based
 applications. It is a hard fork from the Mozilla code repository (mozilla-central)
 with an ESR-52 fork point.

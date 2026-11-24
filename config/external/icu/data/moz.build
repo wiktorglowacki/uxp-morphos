@@ -24,6 +24,11 @@ ASFLAGS += [
 ]
 LOCAL_INCLUDES += ['.']
 
+if CONFIG['OS_ARCH'] == 'MorphOS':
+    # The gcc driver keeps -I for the preprocessor; gas needs its own include
+    # path for .incbin, which only -Wa,-I provides.
+    ASFLAGS += ['-Wa,-I%s/config/external/icu/data' % TOPSRCDIR]
+
 if CONFIG['HAVE_YASM']:
     USE_YASM = True
     SOURCES += ['icudata.s']

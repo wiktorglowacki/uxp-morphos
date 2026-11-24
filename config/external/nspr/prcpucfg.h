@@ -24,6 +24,8 @@
 #include "md/_linux.cfg"
 #elif defined(__sun__)
 #include "md/_solaris.cfg"
+#elif defined(__MORPHOS__) || defined(MORPHOS)
+#include "md/_morphos.cfg"
 #else
 #error "Unsupported platform!"
 #endif

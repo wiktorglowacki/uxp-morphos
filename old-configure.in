@@ -506,6 +506,47 @@ if test "$GNU_CC"; then
     WARNINGS_AS_ERRORS='-Werror'
     DSO_CFLAGS=''
     DSO_PIC_CFLAGS='-fPIC'
+    dnl MorphOS bring-up notes:
+    dnl  - the exec ppcinline macro suite collides with method names all
+    dnl    over the C++ tree (Insert, Remove, Debug, Enable, shutdown...);
+    dnl    the SDK's _NO_PPCINLINE switch selects plain clib prototypes.
+    dnl  - exec/types.h's legacy aliases (GLOBAL/IMPORT/STATIC/REGISTER)
+    dnl    collide too (sqlite defines its own GLOBAL); the SDK copy is
+    dnl    patched (dev/toolchain/patches/) and this define keeps the
+    dnl    aliases out of the port build.
+    dnl  - several third-party sources pass void* to the caddr_t arguments
+    dnl    of libnix's mmap()/munmap()/madvise().
+    dnl  - libnix's <sys/select.h> select() wrapper macro is disabled for
+    dnl    the port (some C++ code has its own select() methods); a real
+    dnl    select() is linked from mfbt/MorphOSCompat.c.
+    dnl  - libnix has no posix_fadvise/posix_fallocate; the cross-compile
+    dnl    checks cannot link test programs and wrongly report success.
+    case "$target" in
+    *-morphos*)
+      CFLAGS="$CFLAGS -D_NO_PPCINLINE -DMORPHOS_PORT_NO_LEGACY_MACROS -DMORPHOS_PORT_NO_SELECT_MACRO"
+      CXXFLAGS="$CXXFLAGS -D_NO_PPCINLINE -DMORPHOS_PORT_NO_LEGACY_MACROS -DMORPHOS_PORT_NO_SELECT_MACRO -fpermissive"
+      dnl libnix's fcntl() has no record locking and lives in the same archive
+      dnl member as open()/close()/dup(), so fcntl() cannot be redefined here
+      dnl without a duplicate symbol at link time.  Route every call through
+      dnl the compat wrapper (mfbt/MorphOSCompat.c) instead, which implements
+      dnl F_GETLK/F_SETLK/F_SETLKW over dos.library and forwards the rest to
+      dnl libnix's fcntl().
+      CFLAGS="$CFLAGS -Dfcntl=MorphOS_fcntl"
+      CXXFLAGS="$CXXFLAGS -Dfcntl=MorphOS_fcntl"
+      ac_cv_func_posix_fadvise=no
+      ac_cv_func_posix_fallocate=no
+      dnl The DSO links on MorphOS are intermediate ET_REL blobs (the program
+      dnl links them); they are built with -nostartfiles, so libnix's exit()
+      dnl and friends are deliberately absent.  The final program link
+      dnl resolves everything, so -Wl,-z,defs must stay off.
+      MOZ_NO_WLZDEFS=1
+      dnl NOTE: --allow-multiple-definition was tried here and is WRONG: it
+      dnl takes the first definition, which makes the compat layer's weak
+      dnl crt0 stand-ins (SysBase, exit, ...) win over crt0's real ones and
+      dnl breaks the SDK's library-opening stubs at startup.  The real
+      dnl duplicates have to be fixed at the source instead.
+      ;;
+    esac
     ASFLAGS="$ASFLAGS -fPIC"
     AC_MSG_CHECKING([for --noexecstack option to as])
     _SAVE_CFLAGS=$CFLAGS
@@ -579,14 +620,33 @@ if test "$GNU_CC"; then
       ;;
 
     ppc*)
-      AC_MSG_CHECKING([whether we can enable AltiVec support])
+      AC_MSG_CHECKING([whether AltiVec support is enabled for the target])
       HAVE_ALTIVEC=
-      _SAVE_CFLAGS=$CFLAGS
-      CFLAGS="$CFLAGS -maltivec"
-      AC_TRY_COMPILE(,,AC_MSG_RESULT([yes])
-                       [HAVE_ALTIVEC=1],
-                       AC_MSG_RESULT([no]))
-      CFLAGS=$_SAVE_CFLAGS
+      dnl MorphOS: the default CFLAGS carry neither -mcpu nor -maltivec,
+      dnl because every AltiVec source sets its own -maltivec in moz.build
+      dnl (gfx/ycbcr, gfx/qcms, intl/uconv, dom/base,
+      dnl gfx/cairo/libpixman).  The __ALTIVEC__ probe below would therefore
+      dnl answer "no" and silently drop those objects on a target that always
+      dnl has AltiVec (G4/e5500), so probe the compiler with -maltivec here.
+      case "$target" in
+      *-morphos*)
+        _SAVE_CFLAGS=$CFLAGS
+        CFLAGS="$CFLAGS -maltivec"
+        AC_TRY_COMPILE(,,AC_MSG_RESULT([yes])
+                         [HAVE_ALTIVEC=1],
+                         AC_MSG_RESULT([no]))
+        CFLAGS=$_SAVE_CFLAGS
+        ;;
+      *)
+        AC_TRY_COMPILE([
+#if !defined(__ALTIVEC__) && !defined(__VEC__)
+#error AltiVec is not enabled for this target
+#endif
+                       ],,AC_MSG_RESULT([yes])
+                         [HAVE_ALTIVEC=1],
+                         AC_MSG_RESULT([no]))
+        ;;
+      esac
       ;;
     esac
 
@@ -611,6 +671,14 @@ if test "$GNU_CC"; then
             esac
         fi
     fi
+
+    dnl MorphOS: gcc's -shared still pulls libnix crt0 (undefined main);
+    dnl drop startup files for shared-object links.
+    case "$target" in
+    *-morphos*)
+      DSO_LDOPTS="$DSO_LDOPTS -nostartfiles"
+      ;;
+    esac
 
     _DEFINES_CFLAGS='-include $(topobjdir)/mozilla-config.h -DMOZILLA_CLIENT'
     _USE_CPP_INCLUDE_FLAG=1
@@ -1497,6 +1565,22 @@ dnl Checks for library functions.
 dnl ========================================================
 AC_PROG_GCC_TRADITIONAL
 AC_FUNC_MEMCMP
+
+dnl MorphOS: the SDK ships ixemul-flavoured prototypes for the stat family,
+dnl so these probes succeed although libnix (the -noixemul link) has none
+dnl of them.  Poison the cache so the tree takes its portable fallbacks.
+if test "$OS_TARGET" = "MorphOS"; then
+    ac_cv_func_stat64=no
+    ac_cv_func_lstat64=no
+    ac_cv_func_truncate64=no
+    ac_cv_func_statvfs64=no
+    ac_cv_func_statvfs=no
+    ac_cv_func_statfs64=no
+    ac_cv_func_statfs=no
+    ac_cv_func_lchown=no
+    ac_cv_func_setpriority=no
+fi
+
 AC_CHECK_FUNCS(stat64 lstat64 truncate64 statvfs64 statvfs statfs64 statfs getpagesize gmtime_r localtime_r arc4random arc4random_buf mallinfo gettid lchown setpriority strerror syscall)
 
 dnl check for clock_gettime(), the CLOCK_MONOTONIC clock
@@ -1900,7 +1984,7 @@ dnl ========================================================
 MOZ_ARG_HEADER(External Packages)
 
 case "$OS_TARGET" in
-WINNT|Darwin)
+WINNT|Darwin|MorphOS)
   MOZ_FOLD_LIBS=1
   ;;
 *)
@@ -2927,7 +3011,7 @@ dnl ========================================================
 
 dnl If using Desktop Linux, ensure that the PA library is available
 case "$OS_TARGET" in
-WINNT|Darwin)
+WINNT|Darwin|MorphOS)
     ;;
 *)
     MOZ_PULSEAUDIO=1
@@ -4334,6 +4418,22 @@ fi
 
 AC_SUBST_LIST(GLIB_GMODULE_LIBS)
 
+dnl MorphOS: FreeType is not in the SDK; static cross-built tree under
+dnl dev/vendor/freetype (no cross pkg-config).  Must stay above the cairo
+dnl block below that derives FT_FONT_FEATURE/MOZ_ENABLE_CAIRO_FT/CAIRO_FT_CFLAGS.
+case "$target" in
+*-morphos*)
+    FT2_CFLAGS="-I$_topsrcdir/../../../vendor/freetype/include"
+    FT2_LIBS="-L$_topsrcdir/../../../vendor/freetype/lib -lfreetype"
+    _HAVE_FREETYPE2=1
+    AC_SUBST_LIST(FT2_CFLAGS)
+    AC_SUBST_LIST(FT2_LIBS)
+    dnl cross build cannot link tests; 2.13.3 has both
+    AC_DEFINE(HAVE_FT_GLYPHSLOT_EMBOLDEN)
+    AC_DEFINE(HAVE_FT_LOAD_SFNT_TABLE)
+    ;;
+esac
+
 if test "$USE_FC_FREETYPE"; then
     if test "$COMPILE_ENVIRONMENT"; then
         dnl ========================================================
@@ -4895,6 +4995,15 @@ OS_COMPILE_CFLAGS="$COMPILE_CFLAGS"
 OS_COMPILE_CXXFLAGS="$COMPILE_CXXFLAGS"
 OS_LDFLAGS="$LDFLAGS"
 OS_LIBS="$LIBS"
+
+dnl MorphOS: NSPR's prlink.o references dlopen/dlsym/dlclose; libnix
+dnl exposes them only via -ldl (libnix/libdl.a).
+case "$target" in
+*-morphos*)
+  OS_LIBS="$OS_LIBS -ldl -L$_topsrcdir/../../../vendor/freetype/lib -lfreetype"
+  ;;
+esac
+
 AC_SUBST(OS_CFLAGS)
 AC_SUBST(OS_CXXFLAGS)
 AC_SUBST(OS_CPPFLAGS)

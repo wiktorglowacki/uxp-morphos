@@ -39,11 +39,20 @@ def GeckoBinary(linkage='dependent', msvcrt='dynamic', mozglue=None):
         error('msvcrt must be "dynamic" or "static"')
 
     if linkage == 'dependent':
-        USE_LIBS += [
-            'nspr',
-            '%s_s' % xpcomglue,
-            'xul',
-        ]
+        if CONFIG['OS_TARGET'] == 'MorphOS':
+            # Everything-static: libxul carries NSPR, NSS, the standalone
+            # glue and the program-side mozglue/mfbt/compat libraries, and
+            # it is a single relocatable object blob.  Linking any of them
+            # again duplicates every symbol they define.
+            USE_LIBS += [
+                'xul',
+            ]
+        else:
+            USE_LIBS += [
+                'nspr',
+                '%s_s' % xpcomglue,
+                'xul',
+            ]
     elif linkage == 'standalone':
         DEFINES['XPCOM_GLUE'] = True
 
@@ -56,10 +65,13 @@ def GeckoBinary(linkage='dependent', msvcrt='dynamic', mozglue=None):
     if mozglue:
         LDFLAGS += CONFIG['MOZ_GLUE_WRAP_LDFLAGS']
         if mozglue == 'program':
-            USE_LIBS += ['mozglue']
+            if CONFIG['OS_TARGET'] != 'MorphOS':
+                USE_LIBS += ['mozglue']
             DEFINES['MOZ_HAS_MOZGLUE'] = True
             if CONFIG['MOZ_GLUE_IN_PROGRAM']:
-                if CONFIG['GNU_CC']:
+                # MorphOS gcc has no -rdynamic, and nothing is resolved
+                # against the executable at runtime there.
+                if CONFIG['GNU_CC'] and CONFIG['OS_TARGET'] != 'MorphOS':
                     LDFLAGS += ['-rdynamic']
                 if CONFIG['MOZ_MEMORY']:
                     USE_LIBS += ['memory']
@@ -75,7 +87,7 @@ def GeckoBinary(linkage='dependent', msvcrt='dynamic', mozglue=None):
         else:
             error('`mozglue` must be "program" or "library"')
 
-    if not CONFIG['JS_STANDALONE']:
+    if not CONFIG['JS_STANDALONE'] and CONFIG['OS_TARGET'] != 'MorphOS':
         USE_LIBS += [
             'fallible',
         ]

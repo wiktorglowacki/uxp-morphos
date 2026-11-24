@@ -187,6 +187,16 @@ def get_config_files(data):
 
     return config_files, command_files
 
+def precious_env(data):
+    '''The environment values configure treats as precious.
+
+    configure refuses to reuse a cache when one of these changed, so a change
+    has to reach it as a re-run, not just as a cache clear.
+    '''
+    env = data['env']
+    return {var: env.get(var) for var in PRECIOUS_VARS}
+
+
 def prepare(srcdir, objdir, shell, args):
     parser = argparse.ArgumentParser()
     parser.add_argument('--target', type=str)
@@ -201,10 +211,12 @@ def prepare(srcdir, objdir, shell, args):
 
     data_file = os.path.join(objdir, CONFIGURE_DATA)
     previous_args = None
+    previous_precious = None
     if os.path.exists(data_file):
         with open(data_file, 'rb') as f:
             data = pickle.load(f)
             previous_args = data['args']
+            previous_precious = data.get('precious')
 
     # Msys likes to break environment variables and command line arguments,
     # so read those from stdin, as they are passed from the configure script
@@ -246,6 +258,8 @@ def prepare(srcdir, objdir, shell, args):
 
     if previous_args is not None:
         data['previous-args'] = previous_args
+    if previous_precious is not None:
+        data['precious'] = previous_precious
 
     try:
         os.makedirs(objdir)
@@ -294,6 +308,14 @@ def run(objdir):
     # - the environment changed in a way that requires a cache clear.
     configure = mozpath.join(data['srcdir'], 'configure')
     config_status_path = mozpath.join(objdir, 'config.status')
+
+    # configure only invalidates its cache for a precious value when the cache
+    # has an ac_cv_env_<var> entry for it.  A cache copied in from another
+    # build, or pruned, has none, so a changed CFLAGS would leave the
+    # subconfigure skipped and its autoconf-<name>.mk on the old flags.
+    # Compare the environment with the one that produced config.status.
+    precious = precious_env(data)
+    precious_changed = data.get('precious') != precious
     skip_configure = True
     if not os.path.exists(config_status_path):
         skip_configure = False
@@ -302,6 +324,7 @@ def run(objdir):
         config_status = File(config_status_path)
         if config_status.mtime < os.path.getmtime(configure) or \
                 data.get('previous-args', data['args']) != data['args'] or \
+                precious_changed or \
                 cleared_cache:
             skip_configure = False
 
@@ -335,6 +358,9 @@ def run(objdir):
         # We're going to run it ourselves.
         command += ['--no-create']
 
+        if precious_changed and config_status:
+            print(prefix_lines('reconfiguring: configure flags changed',
+                               relobjdir))
         print(prefix_lines('configuring', relobjdir))
         print(prefix_lines('running %s' % ' '.join(command[:-1]), relobjdir))
         sys.stdout.flush()
@@ -345,6 +371,13 @@ def run(objdir):
         except subprocess.CalledProcessError as e:
             err = e.output.decode(encoding, errors='replace')
             return relobjdir, e.returncode, err
+
+        # Remember the flags this configure ran with.  prepare() preserves
+        # this across the re-prepares of later build configurations.
+        data['precious'] = precious
+        data.pop('objdir', None)
+        with open(os.path.join(objdir, CONFIGURE_DATA), 'wb') as f:
+            pickle.dump(data, f)
 
         # Leave config.status with a new timestamp if configure is newer than
         # its original mtime.

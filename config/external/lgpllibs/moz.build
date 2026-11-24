@@ -9,5 +9,11 @@
 #
 # Any library added here should also be reflected in the about:license page.
 
-GeckoSharedLibrary('lgpllibs', linkage=None)
-SHARED_LIBRARY_NAME = 'lgpllibs'
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # MorphOS cannot link -shared output as a POSIX DSO; fold the LGPL code
+    # into the static libxul (see DSO-AUDIT.md section 4.3).  This is a
+    # deliberate licensing-policy deviation for the unofficial port.
+    Library('lgpllibs')
+else:
+    GeckoSharedLibrary('lgpllibs', linkage=None)
+    SHARED_LIBRARY_NAME = 'lgpllibs'

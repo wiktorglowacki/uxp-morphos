@@ -124,3 +124,6 @@ lextab.py
 
 # tup database
 /.tup
+
+# Generated Mimosa review state
+.mimosa/
