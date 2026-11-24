@@ -5538,7 +5538,7 @@ ParseFunction(ModuleValidator& m, FunctionNode** funNodeOut, unsigned* line)
     ParseContext* outerpc = m.parser().pc;
     Directives directives(outerpc);
     FunctionBox* funbox = m.parser().newFunctionBox(funNode, fun, toStringStart, directives, NotGenerator,
-                                                    SyncFunction, /* tryAnnexB = */ false);
+                                                    SyncFunction);
     if (!funbox)
         return false;
     funbox->initWithEnclosingParseContext(outerpc, syntaxKind);
@@ -6851,7 +6851,7 @@ EstablishPreconditions(ExclusiveContext* cx, AsmJSParser& parser)
         return Warn(parser, JSMSG_USE_ASM_TYPE_FAIL, "Disabled by arrow function context");
 
     // Class constructors are also methods
-    if (parser.pc->isMethod())
+    if (parser.pc->isMethod() || parser.pc->isGetterOrSetter())
         return Warn(parser, JSMSG_USE_ASM_TYPE_FAIL, "Disabled by class constructor or method context");
 
     return true;

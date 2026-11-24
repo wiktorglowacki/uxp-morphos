@@ -35,6 +35,11 @@
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
+
+#ifdef XP_MORPHOS
+extern "C" unsigned long __stack = 16 * 1024 * 1024;
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -5042,6 +5047,23 @@ NukeCCW(JSContext* cx, unsigned argc, Value* vp)
 }
 
 static bool
+NukeAllCCWs(JSContext* cx, unsigned argc, Value* vp)
+{
+    CallArgs args = CallArgsFromVp(argc, vp);
+
+    if (args.length() != 0) {
+        JS_ReportErrorNumberASCII(cx, my_GetErrorMessage, nullptr, JSSMSG_INVALID_ARGS,
+                                  "nukeAllCCWs");
+        return false;
+    }
+
+    NukeCrossCompartmentWrappers(cx, AllCompartments(), SingleCompartment(cx->compartment()),
+                                 NukeWindowReferences);
+    args.rval().setUndefined();
+    return true;
+}
+
+static bool
 GetMaxArgs(JSContext* cx, unsigned argc, Value* vp)
 {
     CallArgs args = CallArgsFromVp(argc, vp);
@@ -6397,6 +6419,10 @@ static const JSFunctionSpecWithHelp shell_functions[] = {
 "nukeCCW(wrapper)",
 "  Nuke a CrossCompartmentWrapper, which turns it into a DeadProxyObject."),
 
+    JS_FN_HELP("nukeAllCCWs", NukeAllCCWs, 0, 0,
+"nukeAllCCWs()",
+"  Like nukeCCW, but for all CrossCompartmentWrappers targeting the current compartment."),
+
     JS_FN_HELP("createMappedArrayBuffer", CreateMappedArrayBuffer, 1, 0,
 "createMappedArrayBuffer(filename, [offset, [size]])",
 "  Create an array buffer that mmaps the given file."),
@@ -7371,6 +7397,10 @@ ShellCloseAsmJSCacheEntryForWrite(size_t serializedSize, uint8_t* memory, intptr
 #ifdef XP_WIN
     FlushViewOfFile(memory, serializedSize);
     FlushFileBuffers(HANDLE(_get_osfhandle(handle)));
+#elif defined(XP_MORPHOS)
+    // libnix's msync() has no flags argument (and MorphOS has no dirty page
+    // writeback for anonymous mappings: the port's shim is a no-op).
+    msync(memory, serializedSize);
 #else
     msync(memory, serializedSize, MS_SYNC);
 #endif
@@ -7651,6 +7681,9 @@ SetContextOptions(JSContext* cx, const OptionParser& op)
                              .setUnboxedArrays(enableUnboxedArrays)
                              .setArrayProtoValues(enableArrayProtoValues)
                              .setStreams(enableStreams);
+#ifdef XP_MORPHOS
+    JS::ApplyMorphOSJitOptions(JS::ContextOptionsRef(cx));
+#endif
 
     if (op.getBoolOption("wasm-check-bce"))
         jit::JitOptions.wasmAlwaysCheckBounds = true;
@@ -7915,6 +7948,9 @@ SetWorkerContextOptions(JSContext* cx)
                              .setUnboxedArrays(enableUnboxedArrays)
                              .setArrayProtoValues(enableArrayProtoValues)
                              .setStreams(enableStreams);
+#ifdef XP_MORPHOS
+    JS::ApplyMorphOSJitOptions(JS::ContextOptionsRef(cx));
+#endif
     cx->setOffthreadIonCompilationEnabled(offthreadCompilation);
     cx->profilingScripts = enableCodeCoverage || enableDisassemblyDumps;
 
@@ -8014,10 +8050,19 @@ PreInit()
 #endif
 }
 
+#ifdef XP_MORPHOS
+extern "C" void MorphOSSuppressDosRequesters(void);
+#endif
+
 int
 main(int argc, char** argv, char** envp)
 {
+#ifdef XP_MORPHOS
+    MorphOSSuppressDosRequesters(); /* a DOS requester blocks the task */
+#endif
+    fprintf(stderr, "shell main enter\n"); fflush(stderr);
     PreInit();
+    fprintf(stderr, "shell preinit done\n"); fflush(stderr);
 
     sArgc = argc;
     sArgv = argv;

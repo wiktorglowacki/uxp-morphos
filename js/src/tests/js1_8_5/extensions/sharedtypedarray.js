@@ -207,12 +207,21 @@ function testNoClone() {
     assertEq(typeof serialize(b, [], {SharedArrayBuffer: 'allow'}), "object");
 }
 
-// Eventually, this will be prohibited, but for now, allow the SAB to
-// appear in the transfer list.  See bug 1302036 and bug 1302037.
+// SharedArrayBuffers can be cloned, but cannot appear in the transfer list.
+// See bug 1302037.
 
 function testRedundantTransfer() {
     var sab1 = b;
-    var blob = serialize(sab1, [sab1]);
+    assertThrowsInstanceOf(() => serialize(sab1, [sab1]), TypeError);
+    assertThrowsInstanceOf(() => serialize(null, [sab1]), TypeError);
+
+    // Reject the entire transfer list before detaching any ArrayBuffers.
+    var ab = new ArrayBuffer(16);
+    assertThrowsInstanceOf(() => serialize([ab, sab1], [ab, sab1]), TypeError);
+    assertEq(ab.byteLength, 16);
+    assertEq(sab1.byteLength, 4096);
+
+    var blob = serialize(sab1, []);
     var sab2 = deserialize(blob);
     if (typeof sharedAddress != "undefined")
 	assertEq(sharedAddress(sab1), sharedAddress(sab2));

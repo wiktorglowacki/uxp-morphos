@@ -23,7 +23,7 @@ using mozilla::TimeStamp;
 static const long NanoSecPerSec = 1000000000;
 
 // MacOS 10.12 has the clock functions, but not pthread_condattr_setclock.
-#if defined(HAVE_CLOCK_MONOTONIC) && !defined(__APPLE__)
+#if defined(HAVE_CLOCK_MONOTONIC) && !defined(__APPLE__) && !defined(XP_MORPHOS)
 # define USE_CLOCK_API
 #endif
 

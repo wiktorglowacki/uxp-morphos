@@ -14,7 +14,7 @@ using mozilla::tl::BitSize;
 
 namespace js {
 
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
 static const size_t PPCChunkCacheChunkSize = 32 * 1024;
 static const size_t PPCChunkCacheCapacity = 64;
 static void* ppcChunkCache[PPCChunkCacheCapacity];
@@ -82,7 +82,7 @@ BumpChunk*
 BumpChunk::new_(size_t chunkSize)
 {
     MOZ_ASSERT(RoundUpPow2(chunkSize) == chunkSize);
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
     void* mem = TakeCachedPPCChunk(chunkSize);
     if (!mem)
         mem = js_malloc(chunkSize);
@@ -103,7 +103,7 @@ BumpChunk::new_(size_t chunkSize)
 void
 BumpChunk::delete_(BumpChunk* chunk)
 {
-#if defined(DEBUG) || defined(JS_CODEGEN_PPC_OSX)
+#if defined(DEBUG) || (defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS))
     size_t size = sizeof(*chunk) + chunk->bumpSpaceSize;
 #endif
 #ifdef DEBUG
@@ -112,7 +112,7 @@ BumpChunk::delete_(BumpChunk* chunk)
     MOZ_MAKE_MEM_UNDEFINED(chunk, size);
     memset(chunk, 0xcd, size);
 #endif
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
     if (CachePPCChunk(chunk, size))
         return;
 #endif

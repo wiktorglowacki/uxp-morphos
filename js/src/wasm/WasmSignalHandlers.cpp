@@ -89,8 +89,11 @@ class AutoSetHandlingSegFault
     }
 };
 
-// Follow TenFourFox and just disable ASM JS
-#if !(defined(XP_DARWIN) && defined(__ppc__))
+// Follow TenFourFox and just disable ASM JS.  MorphOS has no usable signal
+// context either (libnix ships no POSIX signal delivery and the compat
+// sigaction() is a documented no-op) and runs with JS_CODEGEN_NONE, so the
+// signal-handling region is compiled out the same way as for Darwin/PPC.
+#if !((defined(XP_DARWIN) && defined(__ppc__)) || defined(XP_MORPHOS))
 
 #if defined(XP_WIN)
 # define XMM_sig(p,i) ((p)->Xmm##i)
@@ -1292,7 +1295,7 @@ JitInterruptHandler(int signum, siginfo_t* info, void* context)
 #endif
 #endif // XP_DARWIN && __ppc__
 
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
 static void
 RedirectIonBackedgesToInterruptCheck(JSRuntime* rt)
 {
@@ -1330,6 +1333,12 @@ ProcessHasSignalHandlers()
     if (getenv("JS_DISABLE_SLOW_SCRIPT_SIGNALS") || getenv("JS_NO_SIGNALS"))
         return false;
 
+#if defined(XP_MORPHOS)
+    // MorphOS/libnix has no POSIX signal delivery (the compat sigaction() is a
+    // documented no-op) and this build has no JIT (JS_CODEGEN_NONE), so no
+    // signal handlers can be installed.
+    return false;
+#else
     // The interrupt handler allows the main thread to be paused from another
     // thread (see InterruptRunningJitCode).
 #if defined(XP_WIN)
@@ -1387,6 +1396,7 @@ ProcessHasSignalHandlers()
 
     sHaveSignalHandlers = true;
     return true;
+#endif // XP_MORPHOS
 }
 
 bool
@@ -1434,6 +1444,12 @@ js::InterruptRunningJitCode(JSRuntime* rt)
     if (!rt->startHandlingJitInterrupt())
         return;
 
+#if defined(XP_MORPHOS)
+    // Unreachable in practice (ProcessHasSignalHandlers always says no), and
+    // the Ion/wasm interrupt helpers do not exist without a JIT; keep the
+    // function compiling as a no-op.
+    return;
+#else
     // If we are on runtime's main thread, then: pc is not in wasm code (so
     // nothing to do for wasm) and we can patch Ion backedges without any
     // special synchronization.
@@ -1468,6 +1484,7 @@ js::InterruptRunningJitCode(JSRuntime* rt)
     pthread_t thread = (pthread_t)rt->ownerThreadNative();
     pthread_kill(thread, sInterruptSignal);
 #endif
+#endif // XP_MORPHOS
 }
 
 MOZ_COLD bool

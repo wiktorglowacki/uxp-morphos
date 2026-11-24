@@ -104,7 +104,7 @@ STATIC int		OldPoint;
 STATIC int		Point;
 STATIC int		PushBack;
 STATIC int		Pushed;
-STATIC int		Signal;
+STATIC int		editlineSignal;
 FORWARD CONST KEYMAP	Map[32];
 FORWARD CONST KEYMAP	MetaMap[16];
 STATIC SIZE_T		Length;
@@ -631,8 +631,8 @@ h_search()
     Prompt = old_prompt;
     Searching = 0;
     TTYputs((CONST CHAR *)Prompt);
-    if (p == NULL && Signal > 0) {
-	Signal = 0;
+    if (p == NULL && editlineSignal > 0) {
+	editlineSignal = 0;
 	clear_line();
 	return redisplay();
     }
@@ -884,11 +884,11 @@ TTYspecial(c)
     if (c == rl_eof && Point == 0 && End == 0)
 	return CSeof;
     if (c == rl_intr) {
-	Signal = SIGINT;
+	editlineSignal = SIGINT;
 	return CSsignal;
     }
     if (c == rl_quit) {
-	Signal = SIGQUIT;
+	editlineSignal = SIGQUIT;
 	return CSeof;
     }
 
@@ -904,7 +904,7 @@ editinput()
     OldPoint = Point = Mark = End = 0;
     Line[0] = '\0';
 
-    Signal = -1;
+    editlineSignal = -1;
     while ((int)(c = TTYget()) != EOF)
 	switch (TTYspecial(c)) {
 	case CSdone:
@@ -1004,9 +1004,9 @@ readline(prompt)
     rl_ttyset(1);
     DISPOSE(Screen);
     DISPOSE(H.Lines[--H.Size]);
-    if (Signal > 0) {
-	s = Signal;
-	Signal = 0;
+    if (editlineSignal > 0) {
+	s = editlineSignal;
+	editlineSignal = 0;
 	(void)kill(getpid(), s);
     }
     return (char *)line;

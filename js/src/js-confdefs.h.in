@@ -11,4 +11,12 @@
 
 #include "js/RequiredDefines.h"
 
+/* MorphOS: this file is force-included (-include) in every js translation
+ * unit, and js never includes mozilla-config.h, where the main tree hooks in
+ * the libnix compatibility layer.  Pull it in here so declarations like
+ * pthread_cond_timedwait_relative_np() are visible. */
+#if defined(XP_MORPHOS) && !defined(__ASSEMBLER__)
+#  include "mozilla/MorphOSCompat.h"
+#endif
+
 #endif /* js_confdefs_h */

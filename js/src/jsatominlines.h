@@ -55,8 +55,8 @@ ValueToIdPure(const Value& v, jsid* id)
         return true;
     }
 
-    if (js::IsSymbolOrSymbolWrapper(v)) {
-        *id = SYMBOL_TO_JSID(js::ToSymbolPrimitive(v));
+    if (v.isSymbol()) {
+        *id = SYMBOL_TO_JSID(v.toSymbol());
         return true;
     }
 
@@ -78,8 +78,8 @@ ValueToId(ExclusiveContext* cx, typename MaybeRooted<Value, allowGC>::HandleType
         return true;
     }
 
-    if (js::IsSymbolOrSymbolWrapper(v)) {
-        idp.set(SYMBOL_TO_JSID(js::ToSymbolPrimitive(v)));
+    if (v.isSymbol()) {
+        idp.set(SYMBOL_TO_JSID(v.toSymbol()));
         return true;
     }
 
@@ -184,7 +184,7 @@ AtomHasher::match(const AtomStateEntry& entry, const Lookup& lookup)
     const char16_t* keyChars = key->twoByteChars(lookup.nogc);
     if (lookup.isLatin1)
         return EqualChars(lookup.latin1Chars, keyChars, lookup.length);
-    return mozilla::PodEqual(keyChars, lookup.twoByteChars, lookup.length);
+    return mozilla::PodEqualChars16(keyChars, lookup.twoByteChars, lookup.length);
 }
 
 inline Handle<PropertyName*>

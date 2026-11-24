@@ -4,6 +4,7 @@
 
 #include "builtin/TestingFunctions.h"
 #include "js/StructuredClone.h"
+#include "mozilla/EndianUtils.h"
 
 #include "jsapi-tests/tests.h"
 
@@ -81,6 +82,134 @@ BEGIN_TEST(testStructuredClone_string)
     return true;
 }
 END_TEST(testStructuredClone_string)
+
+namespace {
+
+struct TransferCleanupState {
+    static const uint32_t Tag = JS_SCTAG_USER_MIN + 1;
+    uint8_t markers[3] = {};
+    unsigned written = 0;
+    unsigned read = 0;
+    unsigned freed[3] = {};
+    bool valid = true;
+    bool failSecondRead = false;
+
+    static bool writeTransfer(JSContext*, JS::HandleObject, void* closure,
+                              uint32_t* tag, JS::TransferableOwnership* ownership,
+                              void** content, uint64_t* extraData) {
+        auto state = static_cast<TransferCleanupState*>(closure);
+        if (state->written >= 3)
+            return false;
+        unsigned index = state->written++;
+        *tag = Tag;
+        *ownership = JS::SCTAG_TMO_CUSTOM;
+        *content = &state->markers[index];
+        *extraData = index;
+        return true;
+    }
+
+    static bool readTransfer(JSContext* cx, JSStructuredCloneReader*, uint32_t tag,
+                             void* content, uint64_t extraData, void* closure,
+                             JS::MutableHandleObject result) {
+        auto state = static_cast<TransferCleanupState*>(closure);
+        state->valid &= tag == Tag && extraData < 3 &&
+                        content == &state->markers[extraData];
+        ++state->read;
+        if (state->failSecondRead && state->read == 2) {
+            JS_ReportErrorASCII(cx, "intentional transfer read failure");
+            return false;
+        }
+        result.set(JS_NewPlainObject(cx));
+        return result.get() != nullptr;
+    }
+
+    static void freeTransfer(uint32_t tag, JS::TransferableOwnership ownership,
+                              void* content, uint64_t extraData, void* closure) {
+        auto state = static_cast<TransferCleanupState*>(closure);
+        // Compare identities only: a bad decoded pointer must never be freed or
+        // dereferenced by this regression.
+        state->valid &= tag == Tag && ownership == JS::SCTAG_TMO_CUSTOM &&
+                        extraData < 3 && content == &state->markers[extraData];
+        if (extraData < 3)
+            ++state->freed[extraData];
+    }
+};
+
+const uint32_t TransferCleanupState::Tag;
+
+const JSStructuredCloneCallbacks TransferCleanupCallbacks = {
+    nullptr, nullptr, nullptr,
+    TransferCleanupState::readTransfer,
+    TransferCleanupState::writeTransfer,
+    TransferCleanupState::freeTransfer
+};
+
+} // namespace
+
+BEGIN_TEST(testStructuredClone_transferCleanup)
+{
+    // Unread, partially read, and completely read transfer maps must all retain
+    // the little-endian representation used by the serializer.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        TransferCleanupState state;
+        state.failSecondRead = mode == 1;
+        JSAutoStructuredCloneBuffer buffer(JS::StructuredCloneScope::SameProcessSameThread,
+                                           &TransferCleanupCallbacks, &state);
+        JS::RootedObject transfers(cx, JS_NewArrayObject(cx, 3));
+        CHECK(transfers);
+        for (unsigned i = 0; i < 3; ++i) {
+            JS::RootedObject obj(cx, JS_NewPlainObject(cx));
+            CHECK(obj);
+            JS::RootedValue value(cx, JS::ObjectValue(*obj));
+            CHECK(JS_SetElement(cx, transfers, i, value));
+        }
+        JS::RootedValue value(cx, JS::ObjectValue(*transfers));
+        CHECK(buffer.write(cx, value, value, JS::CloneDataPolicy(),
+                           &TransferCleanupCallbacks, &state));
+        CHECK_EQUAL(state.written, 3u);
+
+        if (mode != 0) {
+            JS::RootedValue result(cx);
+            bool ok = buffer.read(cx, &result, &TransferCleanupCallbacks, &state);
+            CHECK_EQUAL(ok, mode == 2);
+            if (!ok) {
+                CHECK(JS_IsExceptionPending(cx));
+                JS_ClearPendingException(cx);
+            }
+            CHECK_EQUAL(state.read, mode == 1 ? 2u : 3u);
+        }
+
+        // Clone header, transfer header, count, then three tag/pointer/index
+        // entries. Inspect bytes, not native words, even on a big-endian host.
+        uint8_t bytes[12 * sizeof(uint64_t)];
+        auto iter = buffer.data().Start();
+        CHECK(buffer.data().ReadBytes(iter, reinterpret_cast<char*>(bytes), sizeof(bytes)));
+        uint64_t header = mozilla::LittleEndian::readUint64(bytes + 8);
+        CHECK_EQUAL(uint32_t(header >> 32), 0xFFFF0200u); // Transfer-map header.
+        CHECK_EQUAL(uint32_t(header), mode); // UNREAD, TRANSFERRING, TRANSFERRED.
+        for (unsigned i = 0; i < 3; ++i) {
+            uint64_t entry = mozilla::LittleEndian::readUint64(bytes + (3 + 3 * i) * 8);
+            CHECK_EQUAL(uint32_t(entry >> 32), TransferCleanupState::Tag);
+            bool consumed = mode == 2 || (mode == 1 && i == 0);
+            CHECK_EQUAL(uint32_t(entry), uint32_t(consumed ? JS::SCTAG_TMO_UNOWNED
+                                                         : JS::SCTAG_TMO_CUSTOM));
+        }
+
+        buffer.clear();
+        CHECK(state.valid);
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned expected = mode == 0 || (mode == 1 && i != 0) ? 1 : 0;
+            CHECK_EQUAL(state.freed[i], expected);
+        }
+        buffer.clear();
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned expected = mode == 0 || (mode == 1 && i != 0) ? 1 : 0;
+            CHECK_EQUAL(state.freed[i], expected);
+        }
+    }
+    return true;
+}
+END_TEST(testStructuredClone_transferCleanup)
 
 struct StructuredCloneTestPrincipals final : public JSPrincipals {
     uint32_t rank;

@@ -10,6 +10,9 @@ if CONFIG['JS_SHELL_NAME']:
     if CONFIG['JS_BUNDLED_EDITLINE']:
         USE_LIBS += ['editline']
     USE_LIBS += ['static:js']
+    if CONFIG['OS_TARGET'] == 'MorphOS':
+        USE_LIBS += ['morphoscompat', 'mozglue']
+        LDFLAGS += ['-Wl,--build-id=none']
 
 UNIFIED_SOURCES += [
     'js.cpp',

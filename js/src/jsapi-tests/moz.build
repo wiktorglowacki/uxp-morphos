@@ -45,6 +45,7 @@ UNIFIED_SOURCES += [
     'testGCChunkPool.cpp',
     'testGCExactRooting.cpp',
     'testGCFinalizeCallback.cpp',
+    'testGCGrayBits.cpp',
     'testGCHeapPostBarriers.cpp',
     'testGCHooks.cpp',
     'testGCMarking.cpp',
@@ -146,6 +147,11 @@ if CONFIG['MOZ_ICU_DATA_ARCHIVE']:
 USE_LIBS += [
     'static:js',
 ]
+
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # The char16 equality leaf lives in morphoscompat; link it here too, not
+    # only in the js shell.
+    USE_LIBS += ['morphoscompat']
 
 OS_LIBS += CONFIG['MOZ_ZLIB_LIBS']
 

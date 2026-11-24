@@ -856,6 +856,8 @@ GCRuntime::GCRuntime(JSRuntime* rt) :
     verifyPreData(nullptr),
     chunkAllocationSinceLastGC(false),
     lastGCTime(PRMJ_Now()),
+    lastDitchGCTime(0),
+    lastDitchGCWasFutile(false),
     mode(JSGC_MODE_INCREMENTAL),
     numActiveZoneIters(0),
     cleanUpEverything(false),
@@ -2217,6 +2219,11 @@ CellUpdateBackgroundTaskCount()
     if (!CanUseExtraThreads())
         return 0;
 
+    // On a single CPU the forced minimum (2) would contend with the main
+    // thread; run the update on the main thread instead.
+    if (HelperThreadState().cpuCount <= 1)
+        return 0;
+
     size_t targetTaskCount = HelperThreadState().cpuCount / 2;
     return Min(Max(targetTaskCount, MinCellUpdateBackgroundTasks), MaxCellUpdateBackgroundTasks);
 }
@@ -3430,6 +3437,7 @@ GCRuntime::purgeRuntime(AutoLockForExclusiveAccess& lock)
     JSContext* cx = rt->contextFromMainThread();
     cx->caches.gsnCache.purge();
     cx->caches.envCoordinateNameCache.purge();
+    cx->caches.enclosingFunctionScopeCache.purge();
     cx->caches.newObjectCache.purge();
     cx->caches.nativeIterCache.purge();
     cx->caches.uncompressedSourceCache.purge();
@@ -5067,6 +5075,24 @@ GCRuntime::performSweepActions(SliceBudget& budget, AutoLockForExclusiveAccess& 
     }
 }
 
+bool
+GCRuntime::allCCVisibleZonesWereCollected() const
+{
+    if (isFull)
+        return true;
+
+    // Atoms, helper-thread zones and empty zones cannot hold CC-visible gray objects.
+    for (ZonesIter zone(rt, SkipAtoms); !zone.done(); zone.next()) {
+        if (!zone->isCollecting() &&
+            !zone->usedByExclusiveThread &&
+            !zone->arenas.arenaListsAreEmpty())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 void
 GCRuntime::endSweepPhase(bool destroyingRuntime, AutoLockForExclusiveAccess& lock)
 {
@@ -5112,8 +5138,7 @@ GCRuntime::endSweepPhase(bool destroyingRuntime, AutoLockForExclusiveAccess& loc
         gcstats::AutoPhase ap(stats, gcstats::PHASE_FINALIZE_END);
         callFinalizeCallbacks(&fop, JSFINALIZE_COLLECTION_END);
 
-        /* If we finished a full GC, then the gray bits are correct. */
-        if (isFull)
+        if (allCCVisibleZonesWereCollected())
             rt->setGCGrayBitsValid(true);
     }
 
@@ -5949,6 +5974,24 @@ GCRuntime::collect(bool nonincrementalByAPI, SliceBudget budget, JS::gcreason::R
          */
         repeat = (poked && cleanUpEverything) || wasReset || repeatForDeadZone;
     } while (repeat);
+
+    /*
+     * Nursery::collect() switches the nursery off when a minor GC leaves the
+     * heap at its limit, and nothing switched it on again: with a limit that
+     * can be reached, one heavy page left every later one allocating tenured
+     * only until the browser was restarted.  Once a major GC has brought the
+     * heap below the limit the nursery (empty since it was disabled) comes
+     * back.  A nursery without a store buffer would be unsafe, so it stays
+     * off if the buffer cannot be set up.
+     */
+    if (!rt->isBeingDestroyed() && !isIncrementalGCInProgress() &&
+        isGenerationalGCEnabled() && !nursery.isEnabled() &&
+        usage.gcBytes() < tunables.gcMaxBytes())
+    {
+        nursery.enable();
+        if (nursery.isEnabled() && !storeBuffer.isEnabled())
+            nursery.disable();
+    }
 
     if (rt->isBeingDestroyed()) {
         rt->clearFinalizationRegistryCleanupJobs();
@@ -6863,11 +6906,11 @@ JS::IncrementalReferenceBarrier(GCCellPtr thing)
 JS_PUBLIC_API(void)
 JS::IncrementalValueBarrier(const Value& v)
 {
-    js::GCPtrValue::writeBarrierPre(v);
+    IncrementalReferenceBarrier(GCCellPtr(v));
 }
 
 JS_PUBLIC_API(void)
-JS::IncrementalObjectBarrier(JSObject* obj)
+JS::IncrementalPreWriteBarrier(JSObject* obj)
 {
     if (!obj)
         return;
@@ -6875,6 +6918,26 @@ JS::IncrementalObjectBarrier(JSObject* obj)
     MOZ_ASSERT(!obj->zone()->runtimeFromMainThread()->isHeapMajorCollecting());
 
     JSObject::writeBarrierPre(obj);
+}
+
+JS_PUBLIC_API(void)
+JS::IncrementalObjectBarrier(JSObject* obj)
+{
+    IncrementalPreWriteBarrier(obj);
+}
+
+struct IncrementalReadBarrierFunctor {
+    template <typename T> void operator()(T* t) { T::readBarrier(t); }
+};
+
+JS_PUBLIC_API(void)
+JS::IncrementalReadBarrier(GCCellPtr thing)
+{
+    if (!thing)
+        return;
+
+    MOZ_ASSERT(!thing.asCell()->runtimeFromMainThread()->isHeapMajorCollecting());
+    DispatchTyped(IncrementalReadBarrierFunctor(), thing);
 }
 
 JS_PUBLIC_API(bool)

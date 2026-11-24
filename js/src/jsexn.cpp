@@ -172,6 +172,8 @@ CopyErrorHelper(JSContext* cx, T* report)
     copy->lineno = report->lineno;
     copy->column = report->column;
     copy->errorNumber = report->errorNumber;
+    // Callback names have static lifetime, unlike the copied message text.
+    copy->errorMessageName = report->errorMessageName;
 
     return copy;
 }

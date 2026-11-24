@@ -1152,7 +1152,8 @@ js::Disassemble1(JSContext* cx, HandleScript script, jsbytecode* pc,
         return 0;
       }
     }
-    sp->put("\n");
+    if (!sp->put("\n"))
+        return 0;
     return len;
 }
 

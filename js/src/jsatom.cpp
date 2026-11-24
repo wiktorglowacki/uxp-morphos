@@ -314,6 +314,11 @@ AtomizeAndCopyChars(ExclusiveContext* cx, const CharT* tbchars, size_t length, P
         }
     }
 
+    // Validate the length before taking the exclusive access lock, as throwing
+    // an exception here may reenter this code.
+    if (MOZ_UNLIKELY(!JSString::validateLength(cx, length)))
+        return nullptr;
+
     AutoLockForExclusiveAccess lock(cx);
 
     AtomSet& atoms = cx->atoms(lock);
@@ -325,9 +330,6 @@ AtomizeAndCopyChars(ExclusiveContext* cx, const CharT* tbchars, size_t length, P
             mozilla::Unused << zone->atomCache().add(zonePtr.ref(), AtomStateEntry(atom, false));
         return atom;
     }
-
-    if (!JSString::validateLength(cx, length))
-        return nullptr;
 
     AutoCompartment ac(cx, cx->atomsCompartment(lock), &lock);
 
@@ -569,15 +571,23 @@ js::XDRAtom(XDRState<mode>* xdr, MutableHandleAtom atomp)
     JSAtom* atom;
     if (latin1) {
         const Latin1Char* chars = nullptr;
-        if (length)
+        if (length) {
             chars = reinterpret_cast<const Latin1Char*>(xdr->buf.read(length));
+            if (!chars)
+                return xdr->fail(JS::TranscodeResult_Failure_BadDecode);
+        }
         atom = AtomizeChars(cx, chars, length);
     } else {
 #if MOZ_LITTLE_ENDIAN
         /* Directly access the little endian chars in the XDR buffer. */
         const char16_t* chars = nullptr;
-        if (length)
+        if (length) {
+            if (length > SIZE_MAX / sizeof(char16_t))
+                return xdr->fail(JS::TranscodeResult_Failure_BadDecode);
             chars = reinterpret_cast<const char16_t*>(xdr->buf.read(length * sizeof(char16_t)));
+            if (!chars)
+                return xdr->fail(JS::TranscodeResult_Failure_BadDecode);
+        }
         atom = AtomizeChars(cx, chars, length);
 #else
         /*
@@ -599,7 +609,11 @@ js::XDRAtom(XDRState<mode>* xdr, MutableHandleAtom atomp)
                 return false;
         }
 
-        JS_ALWAYS_TRUE(xdr->codeChars(chars, length));
+        if (!xdr->codeChars(chars, length)) {
+            if (chars != stackChars)
+                js_free(chars);
+            return false;
+        }
         atom = AtomizeChars(cx, chars, length);
         if (chars != stackChars)
             js_free(chars);

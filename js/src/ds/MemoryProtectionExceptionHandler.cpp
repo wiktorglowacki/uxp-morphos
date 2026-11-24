@@ -204,6 +204,22 @@ MemoryProtectionExceptionHandler::uninstall()
     }
 }
 
+#elif defined(XP_MORPHOS)
+
+// MorphOS/libnix has no POSIX signal delivery (the compat sigaction() is a
+// documented no-op) and its siginfo_t has no si_addr, so the memory
+// protection handler cannot be installed; report success and stay idle.
+bool
+MemoryProtectionExceptionHandler::install()
+{
+    return true;
+}
+
+void
+MemoryProtectionExceptionHandler::uninstall()
+{
+}
+
 #elif defined(XP_UNIX) && !defined(XP_DARWIN)
 
 static struct sigaction sPrevSEGVHandler = {};

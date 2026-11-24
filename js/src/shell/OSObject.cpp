@@ -63,6 +63,13 @@ IsAbsolutePath(const JSAutoByteString& filename)
     if (pathname[0] == PathSeparator)
         return true;
 
+#ifdef XP_MORPHOS
+    const char* colon = strchr(pathname, ':');
+    const char* slash = strchr(pathname, '/');
+    if (colon && colon != pathname && (!slash || colon < slash))
+        return true;
+#endif
+
 #ifdef XP_WIN
     // On Windows there are various forms of absolute paths (see
     // http://msdn.microsoft.com/en-us/library/windows/desktop/aa365247%28v=vs.85%29.aspx
@@ -132,9 +139,18 @@ ResolvePath(JSContext* cx, HandleString filenameStr, PathResolutionMode resolveM
         if (buffer[PATH_MAX] != '\0')
             return nullptr;
 
-        // dirname(buffer) might return buffer, or it might return a
-        // statically-allocated string
-        memmove(buffer, dirname(buffer), strlen(buffer) + 1);
+#ifdef XP_MORPHOS
+        char* colon = strchr(buffer, ':');
+        if (colon && !strchr(buffer, '/')) {
+            // A root-level native script still has its volume as directory.
+            colon[1] = '\0';
+        } else
+#endif
+        {
+            // dirname(buffer) might return buffer, or it might return a
+            // statically-allocated string
+            memmove(buffer, dirname(buffer), strlen(buffer) + 1);
+        }
 #endif
     } else {
         const char* cwd = getcwd(buffer, PATH_MAX);
@@ -143,8 +159,12 @@ ResolvePath(JSContext* cx, HandleString filenameStr, PathResolutionMode resolveM
     }
 
     size_t len = strlen(buffer);
-    buffer[len] = '/';
-    strncpy(buffer + len + 1, filename.ptr(), sizeof(buffer) - (len+1));
+#ifdef XP_MORPHOS
+    // A slash after a volume colon means a parent directory in native paths.
+    if (len == 0 || buffer[len - 1] != ':')
+#endif
+        buffer[len++] = '/';
+    strncpy(buffer + len, filename.ptr(), sizeof(buffer) - len);
     if (buffer[PATH_MAX] != '\0')
         return nullptr;
 
@@ -657,7 +677,11 @@ ospath_join(JSContext* cx, unsigned argc, Value* vp)
 
         if (IsAbsolutePath(path)) {
             MOZ_ALWAYS_TRUE(buffer.resize(0));
-        } else if (i != 0) {
+        } else if (i != 0
+#ifdef XP_MORPHOS
+                   && (buffer.empty() || buffer.getChar(buffer.length() - 1) != ':')
+#endif
+                  ) {
             if (!buffer.append(PathSeparator))
                 return false;
         }

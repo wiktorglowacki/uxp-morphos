@@ -148,7 +148,7 @@ class BumpChunk
 
 } // namespace detail
 
-#if defined(JS_CODEGEN_PPC_OSX)
+#if defined(JS_CODEGEN_PPC_OSX) && !defined(XP_MORPHOS)
 void PurgePPC32KChunkCache();
 #endif
 

@@ -56,6 +56,54 @@ static bool Execute(JSContext* cx, MacroAssembler& masm)
     return true;
 }
 
+BEGIN_TEST(testJitMacroAssembler_storeRegsInMask)
+{
+    CHECK(cx->runtime()->getJitRuntime(cx));
+    for (unsigned kind = 0; kind < 4; kind++) {
+        MacroAssembler masm(cx);
+        CHECK(Prepare(masm));
+        AllocatableGeneralRegisterSet regs(GeneralRegisterSet::Volatile());
+        Register value = regs.takeAny();
+        Register scratch = regs.takeAny();
+        Register compare = regs.takeAny();
+        AllocatableFloatRegisterSet floats(FloatRegisterSet::All());
+        FloatRegister floating = floats.takeAny().asDouble();
+        LiveRegisterSet selected;
+        if (kind & 1)
+            selected.add(value);
+        if (kind & 2)
+            selected.add(floating);
+
+        masm.move32(Imm32(0x12345678), value);
+        masm.loadConstantDouble(13.25, floating);
+        uint32_t before = masm.framePushed();
+        masm.PushRegsInMask(selected);
+        uint32_t bytes = masm.framePushed() - before;
+        const uint32_t padding = 16;
+        masm.reserveStack(bytes + padding);
+        before = masm.framePushed();
+        masm.storeRegsInMask(selected, Address(StackPointer, bytes + padding), scratch);
+        CHECK(masm.framePushed() == before);
+
+        uint32_t result = 0;
+        Label done;
+        for (uint32_t i = 0; i < bytes; i++) {
+            masm.load8ZeroExtend(Address(StackPointer, padding + i), scratch);
+            masm.load8ZeroExtend(Address(StackPointer, bytes + padding + i), compare);
+            masm.branch32(Assembler::NotEqual, scratch, compare, &done);
+        }
+        masm.movePtr(ImmPtr(&result), compare);
+        masm.store32(Imm32(1), Address(compare, 0));
+        masm.bind(&done);
+        masm.freeStack(bytes + padding);
+        masm.PopRegsInMask(selected);
+        CHECK(Execute(cx, masm));
+        CHECK(result == 1);
+    }
+    return true;
+}
+END_TEST(testJitMacroAssembler_storeRegsInMask)
+
 BEGIN_TEST(testJitMacroAssembler_truncateDoubleToInt64)
 {
     MacroAssembler masm(cx);

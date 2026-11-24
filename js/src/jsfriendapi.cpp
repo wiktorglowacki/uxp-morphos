@@ -1188,7 +1188,7 @@ void
 JS::ObjectPtr::finalize(JSRuntime* rt)
 {
     if (IsIncrementalBarrierNeeded(rt->contextFromMainThread()))
-        IncrementalObjectBarrier(value);
+        IncrementalPreWriteBarrier(value.unbarrieredGet());
     value = nullptr;
 }
 

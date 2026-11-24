@@ -241,6 +241,18 @@ XDRLazyClosedOverBindings(XDRState<mode>* xdr, MutableHandle<LazyScript*> lazy)
     return true;
 }
 
+// The two flags do not fit in packedFields and must be stored explicitly.
+template<XDRMode mode>
+static bool
+XDRLazyExtraFlags(XDRState<mode>* xdr, Handle<LazyScript*> lazy, uint8_t* flags)
+{
+    if (mode == XDR_ENCODE)
+        *flags = uint8_t((lazy->hasRest() ? 1 : 0) | (lazy->hasModuleGoal() ? 2 : 0));
+    if (!xdr->codeUint8(flags))
+        return false;
+    return !(*flags & ~uint8_t(3)) || xdr->fail(JS::TranscodeResult_Failure_BadDecode);
+}
+
 // Code the missing part needed to re-create a LazyScript from a JSScript.
 template<XDRMode mode>
 static bool
@@ -253,6 +265,7 @@ XDRRelazificationInfo(XDRState<mode>* xdr, HandleFunction fun, HandleScript scri
     ExclusiveContext* cx = xdr->cx();
 
     uint64_t packedFields;
+    uint8_t extraFlags = 0;
     {
         uint32_t begin = script->sourceStart();
         uint32_t end = script->sourceEnd();
@@ -281,7 +294,7 @@ XDRRelazificationInfo(XDRState<mode>* xdr, HandleFunction fun, HandleScript scri
             }
         }
 
-        if (!xdr->codeUint64(&packedFields))
+        if (!xdr->codeUint64(&packedFields) || !XDRLazyExtraFlags(xdr, lazy, &extraFlags))
             return false;
         if (!xdr->codeUint32(&numFieldInitializers))
             return false;
@@ -295,6 +308,8 @@ XDRRelazificationInfo(XDRState<mode>* xdr, HandleFunction fun, HandleScript scri
                 return false;
 
             lazy->setToStringEnd(toStringEnd);
+            if (extraFlags & 1) lazy->setHasRest();
+            if (extraFlags & 2) lazy->setHasModuleGoal();
             if (numFieldInitializers != UINT32_MAX) {
                 lazy->setFieldInitializers(FieldInitializers((size_t)numFieldInitializers));
             }
@@ -544,16 +559,29 @@ js::XDRScript(XDRState<mode>* xdr, HandleScope scriptEnclosingScope,
         // the document, which specify the version to use. If the version does
         // not match, then we should fail.
         mozilla::Maybe<CompileOptions> options;
-        if (xdr->hasOptions()) {
+        // The caller's compile options describe the top-level script. Nested
+        // scripts deliberately use their serialized flags (for example,
+        // noScriptRval is false for functions even when it is true for the
+        // containing script).
+        if (xdr->hasOptions() && (scriptBits & (1 << OwnSource))) {
             options.emplace(xdr->cx(), xdr->options());
             if (options->version != version_ ||
                 options->noScriptRval != !!(scriptBits & (1 << NoScriptRval)) ||
+                options->isRunOnce != !!(scriptBits & (1 << TreatAsRunOnce)) ||
                 options->selfHostingMode != !!(scriptBits & (1 << SelfHosted)))
             {
                 return xdr->fail(JS::TranscodeResult_Failure_WrongCompileOption);
             }
         } else {
-            options.emplace(xdr->cx()->asJSContext());
+            if (xdr->cx()->isJSContext()) {
+                options.emplace(xdr->cx()->asJSContext());
+            } else {
+                // Off-thread decoders have an ExclusiveContext, not a
+                // JSContext, and always carry the caller's options.
+                MOZ_ASSERT(xdr->hasOptions());
+                options.emplace(xdr->cx(), xdr->options());
+                options->setIsRunOnce(false);
+            }
             (*options).setVersion(version_)
                       .setNoScriptRval(!!(scriptBits & (1 << NoScriptRval)))
                       .setSelfHostingMode(!!(scriptBits & (1 << SelfHosted)));
@@ -702,15 +730,16 @@ js::XDRScript(XDRState<mode>* xdr, HandleScope scriptEnclosingScope,
         script->bodyScopeIndex_ = bodyScopeIndex;
     }
 
+    if (mode == XDR_DECODE) {
+        if (!script->createScriptData(cx, length, nsrcnotes, natoms)) {
+            return false;
+        }
+    }
+
     auto scriptDataGuard = mozilla::MakeScopeExit([&] {
         if (mode == XDR_DECODE)
             script->freeScriptData();
     });
-
-    if (mode == XDR_DECODE) {
-        if (!script->createScriptData(cx, length, nsrcnotes, natoms))
-            return false;
-    }
 
     jsbytecode* code = script->code();
     if (!xdr->codeBytes(code, length) || !xdr->codeBytes(code + length, nsrcnotes)) {
@@ -1018,6 +1047,7 @@ js::XDRLazyScript(XDRState<mode>* xdr, HandleScope enclosingScope,
         uint32_t lineno;
         uint32_t column;
         uint64_t packedFields;
+        uint8_t extraFlags = 0;
         uint32_t numFieldInitializers;
 
         if (mode == XDR_ENCODE) {
@@ -1046,6 +1076,7 @@ js::XDRLazyScript(XDRState<mode>* xdr, HandleScope enclosingScope,
             !xdr->codeUint32(&toStringEnd) ||
             !xdr->codeUint32(&lineno) || !xdr->codeUint32(&column) ||
             !xdr->codeUint64(&packedFields) ||
+            !XDRLazyExtraFlags(xdr, lazy, &extraFlags) ||
             !xdr->codeUint32(&numFieldInitializers))
         {
             return false;
@@ -1057,6 +1088,8 @@ js::XDRLazyScript(XDRState<mode>* xdr, HandleScope enclosingScope,
             if (!lazy)
                 return false;
             lazy->setToStringEnd(toStringEnd);
+            if (extraFlags & 1) lazy->setHasRest();
+            if (extraFlags & 2) lazy->setHasModuleGoal();
             if (numFieldInitializers != UINT32_MAX) {
                 lazy->setFieldInitializers(FieldInitializers((size_t)numFieldInitializers));
             }
@@ -2099,7 +2132,9 @@ ScriptSource::xdrEncodeFunction(ExclusiveContext* cx, HandleFunction fun, Handle
 bool
 ScriptSource::xdrFinalizeEncoder(JS::TranscodeBuffer& buffer)
 {
-    MOZ_ASSERT(hasEncoder());
+    if (!hasEncoder())
+        return false;
+
     auto cleanup = mozilla::MakeScopeExit([&] {
         xdrEncoder_.reset(nullptr);
     });
@@ -4225,6 +4260,9 @@ LazyScript::LazyScript(JSFunction* fun, void* table, uint64_t packedFields,
     lineno_(lineno),
     column_(column)
 {
+    // PackedView extends beyond packedFields_; initialize every flag.
+    memset(&p_, 0, sizeof(p_));
+    packedFields_ = packedFields;
     MOZ_ASSERT(begin <= end);
     MOZ_ASSERT(toStringStart <= begin);
 }
@@ -4317,6 +4355,7 @@ LazyScript::Create(ExclusiveContext* cx, HandleFunction fun,
         uint64_t packedFields;
     };
 
+    memset(&p, 0, sizeof(p));
     p.version = version;
     p.shouldDeclareArguments = false;
     p.hasThisBinding = false;

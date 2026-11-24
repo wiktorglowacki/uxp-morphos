@@ -7,6 +7,7 @@
 #define jsstr_h
 
 #include "mozilla/HashFunctions.h"
+#include "mozilla/MorphOSChar16.h"
 #include "mozilla/PodOperations.h"
 #include "mozilla/TextUtils.h"
 
@@ -255,6 +256,18 @@ EqualChars(const Char1* s1, const Char1* s2, size_t len)
     return mozilla::PodEqual(s1, s2, len);
 }
 
+/*
+ * char16_t/char16_t is the word-at-a-time leaf on MorphOS/PPC: one branch
+ * per eight units instead of one per unit.  This overload wins overload
+ * resolution over both templates above for that pair, and the header picks the
+ * element loop or memcmp for everything outside its measured size class.
+ */
+inline bool
+EqualChars(const char16_t* s1, const char16_t* s2, size_t len)
+{
+    return mozilla::PodEqualChars16(s1, s2, len);
+}
+
 template <typename Char1, typename Char2>
 inline bool
 EqualChars(const Char1* s1, const Char2* s2, size_t len)
@@ -494,10 +507,10 @@ str_replaceAll_string_raw(JSContext* cx, HandleString string, HandleString patte
                        HandleString replacement);
 
 extern JSString*
-StringToLowerCase(JSContext* cx, HandleLinearString string);
+StringToLowerCase(JSContext* cx, HandleString string);
 
 extern JSString*
-StringToUpperCase(JSContext* cx, HandleLinearString string);
+StringToUpperCase(JSContext* cx, HandleString string);
 
 extern bool
 StringConstructor(JSContext* cx, unsigned argc, Value* vp);

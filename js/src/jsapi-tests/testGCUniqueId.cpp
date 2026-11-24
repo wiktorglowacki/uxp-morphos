@@ -116,3 +116,38 @@ BEGIN_TEST(testGCUID)
     return true;
 }
 END_TEST(testGCUID)
+
+BEGIN_TEST(testGCUIDNurseryBatch)
+{
+    using ObjectVector = JS::GCVector<JSObject*>;
+    JS::Rooted<ObjectVector> live(cx, ObjectVector(cx));
+    js::Vector<js::gc::Cell*, 64, js::SystemAllocPolicy> oldCells;
+    js::Vector<uint64_t, 32, js::SystemAllocPolicy> ids;
+    JS::RootedObject obj(cx);
+    for (size_t i = 0; i < 64; i++) {
+        obj = JS_NewPlainObject(cx);
+        CHECK(obj);
+        CHECK(js::gc::IsInsideNursery(obj));
+        CHECK(oldCells.append(obj));
+        uint64_t id, repeated;
+        CHECK(obj->zone()->getUniqueId(obj, &id));
+        CHECK(obj->zone()->getUniqueId(obj, &repeated));
+        CHECK(id == repeated);
+        if (i % 2 == 0) {
+            CHECK(live.append(obj));
+            CHECK(ids.append(id));
+        }
+    }
+    obj = nullptr;
+    cx->gc.evictNursery();
+    for (auto cell : oldCells)
+        CHECK(!global->zone()->hasUniqueId(cell));
+    for (size_t i = 0; i < live.length(); i++) {
+        CHECK(!js::gc::IsInsideNursery(live[i]));
+        uint64_t id;
+        CHECK(live[i]->zone()->getUniqueId(live[i], &id));
+        CHECK(id == ids[i]);
+    }
+    return true;
+}
+END_TEST(testGCUIDNurseryBatch)
