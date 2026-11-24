@@ -1314,7 +1314,15 @@ bool GrGLGpu::uploadTexData(const GrSurfaceDesc& desc,
         // For use with mips, we must set GR_GL_UNPACK_ROW_LENGTH once per
         // mip level, before calling glTexImage2D.
         const bool usesMips = texelsShallowCopy.count() > 1;
-        if (caps.unpackRowLengthSupport() && !swFlipY && !usesMips) {
+        bool rowLength = caps.unpackRowLengthSupport();
+#ifdef __MORPHOS__
+        // TinyGL ignores GL_UNPACK_ROW_LENGTH in glTexImage2D with data (the
+        // first upload of a texture size: diagonal stripes), not in
+        // glTexSubImage2D (a recycled scratch texture: each video frame).
+        // Trim on the CPU only for the former. See GrGLCaps.cpp.
+        rowLength = rowLength && kNewTexture_UploadType != uploadType;
+#endif
+        if (rowLength && !swFlipY && !usesMips) {
             // can't use this for flipping, only non-neg values allowed. :(
             if (rowBytes != trimRowBytes) {
                 GrGLint rowLength = static_cast<GrGLint>(rowBytes / bpp);
@@ -1975,8 +1983,15 @@ InstancedRendering* GrGLGpu::onCreateInstancedRendering() {
 
 void GrGLGpu::flushScissor(const GrScissorState& scissorState,
                            const GrGLIRect& rtViewport,
-                           GrSurfaceOrigin rtOrigin) {
+                           const GrGLRenderTarget* rt) {
     if (scissorState.enabled()) {
+        GrSurfaceOrigin rtOrigin = rt->origin();
+        // Mozilla: see GrContextOptions::fFBOScissorTopLeft.
+        if (this->caps()->fboScissorTopLeft() && rt->asTexture() &&
+            !rt->isStencilBufferMultisampled()) {
+            rtOrigin = kTopLeft_GrSurfaceOrigin == rtOrigin ? kBottomLeft_GrSurfaceOrigin
+                                                            : kTopLeft_GrSurfaceOrigin;
+        }
         GrGLIRect scissor;
         scissor.setRelativeTo(rtViewport,
                               scissorState.rect().fLeft,
@@ -2089,7 +2104,7 @@ bool GrGLGpu::flushGLState(const GrPipeline& pipeline, const GrPrimitiveProcesso
 
     GrGLRenderTarget* glRT = static_cast<GrGLRenderTarget*>(pipeline.getRenderTarget());
     this->flushStencil(pipeline.getStencil());
-    this->flushScissor(pipeline.getScissorState(), glRT->getViewport(), glRT->origin());
+    this->flushScissor(pipeline.getScissorState(), glRT->getViewport(), glRT);
     this->flushWindowRectangles(pipeline.getWindowRectsState(), glRT);
     this->flushHWAAState(glRT, pipeline.isHWAntialiasState(), !pipeline.getStencil().isDisabled());
 
@@ -2217,7 +2232,7 @@ void GrGLGpu::clear(const GrFixedClip& clip, GrColor color, GrRenderTarget* targ
     GrGLRenderTarget* glRT = static_cast<GrGLRenderTarget*>(target);
 
     this->flushRenderTarget(glRT, clip.scissorEnabled() ? &clip.scissorRect() : nullptr);
-    this->flushScissor(clip.scissorState(), glRT->getViewport(), glRT->origin());
+    this->flushScissor(clip.scissorState(), glRT->getViewport(), glRT);
     this->flushWindowRectangles(clip.windowRectsState(), glRT);
 
     GrGLfloat r, g, b, a;
@@ -2281,7 +2296,7 @@ void GrGLGpu::clearStencilClip(const GrFixedClip& clip,
     GrGLRenderTarget* glRT = static_cast<GrGLRenderTarget*>(target);
     this->flushRenderTarget(glRT, &SkIRect::EmptyIRect());
 
-    this->flushScissor(clip.scissorState(), glRT->getViewport(), glRT->origin());
+    this->flushScissor(clip.scissorState(), glRT->getViewport(), glRT);
     this->flushWindowRectangles(clip.windowRectsState(), glRT);
 
     GL_CALL(StencilMask((uint32_t) clipStencilMask));
@@ -2918,7 +2933,7 @@ void GrGLGpu::onResolveRenderTarget(GrRenderTarget* target) {
                 // Apple's extension uses the scissor as the blit bounds.
                 GrScissorState scissorState;
                 scissorState.set(dirtyRect);
-                this->flushScissor(scissorState, vp, rt->origin());
+                this->flushScissor(scissorState, vp, rt);
                 this->disableWindowRectangles();
                 GL_CALL(ResolveMultisampleFramebuffer());
             } else {
@@ -3822,7 +3837,14 @@ bool GrGLGpu::createCopyProgram(int progIdx) {
                                                   GR_GL_FRAGMENT_SHADER, &str, &length, 1,
                                                   &fStats);
 
+    // Mozilla (MorphOS): an attribute binding only takes effect at link time,
+    // and a program that did not link must not be used for copies.
+    GL_CALL(BindAttribLocation(fCopyPrograms[progIdx].fProgram, 0, "a_vertex"));
+
     GL_CALL(LinkProgram(fCopyPrograms[progIdx].fProgram));
+
+    GrGLint linked = GR_GL_INIT_ZERO;
+    GL_CALL(GetProgramiv(fCopyPrograms[progIdx].fProgram, GR_GL_LINK_STATUS, &linked));
 
     GL_CALL_RET(fCopyPrograms[progIdx].fTextureUniform,
                 GetUniformLocation(fCopyPrograms[progIdx].fProgram, "u_texture"));
@@ -3831,10 +3853,14 @@ bool GrGLGpu::createCopyProgram(int progIdx) {
     GL_CALL_RET(fCopyPrograms[progIdx].fTexCoordXformUniform,
                 GetUniformLocation(fCopyPrograms[progIdx].fProgram, "u_texCoordXform"));
 
-    GL_CALL(BindAttribLocation(fCopyPrograms[progIdx].fProgram, 0, "a_vertex"));
-
     GL_CALL(DeleteShader(vshader));
     GL_CALL(DeleteShader(fshader));
+
+    if (!linked) {
+        GL_CALL(DeleteProgram(fCopyPrograms[progIdx].fProgram));
+        fCopyPrograms[progIdx].fProgram = 0;
+        return false;
+    }
 
     return true;
 }

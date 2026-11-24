@@ -795,7 +795,8 @@ bool SkGpuDevice::shouldTileImage(const SkImage* image, const SkRect* srcRectPtr
     GrTextureParams params;
     bool doBicubic;
     GrTextureParams::FilterMode textureFilterMode =
-                    GrSkFilterQualityToGrFilterMode(quality, viewMatrix, srcToDstRect, &doBicubic);
+                    GrSkFilterQualityToGrFilterMode(quality, viewMatrix, srcToDstRect, &doBicubic,
+                                                    fContext->caps()->nearestForIntegerTranslate());
 
     int tileFilterPad;
     if (doBicubic) {
@@ -847,7 +848,8 @@ void SkGpuDevice::drawBitmap(const SkDraw& origDraw,
         bool doBicubic;
         GrTextureParams::FilterMode textureFilterMode =
             GrSkFilterQualityToGrFilterMode(paint.getFilterQuality(), viewMatrix, SkMatrix::I(),
-                                            &doBicubic);
+                                            &doBicubic,
+                                            fContext->caps()->nearestForIntegerTranslate());
 
         int tileFilterPad;
 
@@ -1233,7 +1235,8 @@ void SkGpuDevice::drawBitmapRect(const SkDraw& draw, const SkBitmap& bitmap,
         bool doBicubic;
         GrTextureParams::FilterMode textureFilterMode =
             GrSkFilterQualityToGrFilterMode(paint.getFilterQuality(), *draw.fMatrix, srcToDstMatrix,
-                                            &doBicubic);
+                                            &doBicubic,
+                                            fContext->caps()->nearestForIntegerTranslate());
 
         int tileFilterPad;
 
@@ -1420,6 +1423,7 @@ void SkGpuDevice::drawProducerNine(const SkDraw& draw, GrTextureProducer* produc
     bool useFallback = paint.getMaskFilter() || paint.isAntiAlias() ||
                        fDrawContext->isUnifiedMultisampled();
     bool doBicubic;
+    // The view omits per-piece stretching; the fallback checks each full mapping.
     GrTextureParams::FilterMode textureFilterMode =
         GrSkFilterQualityToGrFilterMode(paint.getFilterQuality(), *draw.fMatrix, SkMatrix::I(),
                                         &doBicubic);

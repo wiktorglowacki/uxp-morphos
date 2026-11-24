@@ -328,6 +328,31 @@ bool GrClipStackClip::apply(GrContext* context, GrDrawContext* drawContext, bool
         }
     }
 
+    // Mozilla: with software path masks, clips that the scissor and analytic
+    // coverage cannot express are cached software masks too, aliased ones
+    // included, so no draw needs a stencil buffer. A mask that cannot be made
+    // drops the draw; it never falls through to an unclipped or stencil draw.
+    if (context->caps()->forceSWPathMasks()) {
+        // If the mask covers the whole draw, clipping cannot change it; skip
+        // the mask. This also avoids the broken mask-sampling path on FBOs.
+        SkIRect drawMask = GrClip::GetPixelIBounds(devBounds);
+        drawMask.offset(fOrigin.x() - reducedClip.left(),
+                        fOrigin.y() - reducedClip.top());
+        bool maskOpaque = false;
+        sk_sp<GrTexture> result = CreateSoftwareClipMask(
+            context->textureProvider(), reducedClip, &drawMask, &maskOpaque);
+        if (maskOpaque) {
+            return true;
+        }
+        if (!result) {
+            return false;
+        }
+        SkIRect rtSpaceMaskBounds = reducedClip.ibounds();
+        rtSpaceMaskBounds.offset(-fOrigin);
+        out->addCoverageFP(create_fp_for_mask(result.get(), rtSpaceMaskBounds));
+        return true;
+    }
+
     // If the stencil buffer is multisampled we can use it to do everything.
     if (!drawContext->isStencilBufferMultisampled() && reducedClip.requiresAA()) {
         sk_sp<GrTexture> result;
@@ -414,11 +439,20 @@ sk_sp<GrTexture> GrClipStackClip::CreateAlphaClipMask(GrContext* context,
 }
 
 sk_sp<GrTexture> GrClipStackClip::CreateSoftwareClipMask(GrTextureProvider* texProvider,
-                                                         const GrReducedClip& reducedClip) {
+                                                         const GrReducedClip& reducedClip,
+                                                         const SkIRect* aOpaqueBounds,
+                                                         bool* aOpaque) {
+    if (aOpaque) {
+        *aOpaque = false;
+    }
     GrUniqueKey key;
     GetClipMaskKey(reducedClip.elementsGenID(), reducedClip.ibounds(), &key);
-    if (GrTexture* texture = texProvider->findAndRefTextureByUniqueKey(key)) {
-        return sk_sp<GrTexture>(texture);
+    if (!aOpaqueBounds) {
+        // No opacity test requested, so an already-cached mask is exactly what
+        // this call wants.
+        if (GrTexture* texture = texProvider->findAndRefTextureByUniqueKey(key)) {
+            return sk_sp<GrTexture>(texture);
+        }
     }
 
     // The mask texture may be larger than necessary. We round out the clip space bounds and pin
@@ -432,7 +466,9 @@ sk_sp<GrTexture> GrClipStackClip::CreateSoftwareClipMask(GrTextureProvider* texP
     SkMatrix translate;
     translate.setTranslate(SkIntToScalar(-reducedClip.left()), SkIntToScalar(-reducedClip.top()));
 
-    helper.init(maskSpaceIBounds, &translate);
+    if (!helper.init(maskSpaceIBounds, &translate)) {
+        return nullptr;
+    }
     helper.clear(InitialState::kAllIn == reducedClip.initialState() ? 0xFF : 0x00);
 
     for (ElementList::Iter iter(reducedClip.elements()); iter.get(); iter.next()) {
@@ -469,6 +505,17 @@ sk_sp<GrTexture> GrClipStackClip::CreateSoftwareClipMask(GrTextureProvider* texP
         }
     }
 
+    if (aOpaqueBounds && aOpaque && helper.isOpaque(*aOpaqueBounds)) {
+        *aOpaque = true;
+        return nullptr;
+    }
+
+    // A cached non-opaque mask is still valid here: the opacity test above has
+    // already run, so a cached mask can no longer defeat the opaque bypass.
+    if (GrTexture* texture = texProvider->findAndRefTextureByUniqueKey(key)) {
+        return sk_sp<GrTexture>(texture);
+    }
+
     // Allocate clip mask texture
     GrSurfaceDesc desc;
     desc.fWidth = reducedClip.width();
@@ -479,9 +526,14 @@ sk_sp<GrTexture> GrClipStackClip::CreateSoftwareClipMask(GrTextureProvider* texP
     if (!result) {
         return nullptr;
     }
-    result->resourcePriv().setUniqueKey(key);
 
-    helper.toTexture(result.get());
+    // Mozilla: only a mask whose pixels actually landed may take the unique
+    // key. Assigning it first put a failed upload in the cache, and every later
+    // draw of the same clip found and reused the empty texture.
+    if (!helper.toTexture(result.get())) {
+        return nullptr;
+    }
+    result->resourcePriv().setUniqueKey(key);
 
     return result;
 }

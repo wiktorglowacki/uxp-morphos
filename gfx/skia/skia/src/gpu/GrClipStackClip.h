@@ -54,7 +54,9 @@ private:
     static sk_sp<GrTexture> CreateAlphaClipMask(GrContext*, const GrReducedClip&);
 
     // Similar to createAlphaClipMask but it rasterizes in SW and uploads to the result texture.
-    static sk_sp<GrTexture> CreateSoftwareClipMask(GrTextureProvider*, const GrReducedClip&);
+    static sk_sp<GrTexture> CreateSoftwareClipMask(GrTextureProvider*, const GrReducedClip&,
+                                                   const SkIRect* aOpaqueBounds = nullptr,
+                                                   bool* aOpaque = nullptr);
 
    static bool UseSWOnlyPath(GrContext*,
                              bool hasUserStencilSettings,

@@ -773,7 +773,8 @@ bool SkPaintToGrPaintWithTexture(GrContext* context,
 GrTextureParams::FilterMode GrSkFilterQualityToGrFilterMode(SkFilterQuality paintFilterQuality,
                                                             const SkMatrix& viewM,
                                                             const SkMatrix& localM,
-                                                            bool* doBicubic) {
+                                                            bool* doBicubic,
+                                                            bool nearestForIntegerTranslate) {
     *doBicubic = false;
     GrTextureParams::FilterMode textureFilterMode;
     switch (paintFilterQuality) {
@@ -808,6 +809,16 @@ GrTextureParams::FilterMode GrSkFilterQualityToGrFilterMode(SkFilterQuality pain
             textureFilterMode = GrTextureParams::kMipMap_FilterMode;
             break;
 
+    }
+    // Mozilla: see GrContextOptions::fNearestForIntegerTranslate.
+    if (nearestForIntegerTranslate && !*doBicubic &&
+        GrTextureParams::kBilerp_FilterMode == textureFilterMode) {
+        SkMatrix matrix;
+        matrix.setConcat(viewM, localM);
+        if ((matrix.getType() & ~SkMatrix::kTranslate_Mask) == 0 &&
+            SkScalarIsInt(matrix.getTranslateX()) && SkScalarIsInt(matrix.getTranslateY())) {
+            textureFilterMode = GrTextureParams::kNone_FilterMode;
+        }
     }
     return textureFilterMode;
 }

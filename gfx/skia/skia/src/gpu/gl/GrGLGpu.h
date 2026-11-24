@@ -316,7 +316,7 @@ private:
     // flushing the scissor after that function is called.
     void flushScissor(const GrScissorState&,
                       const GrGLIRect& rtViewport,
-                      GrSurfaceOrigin rtOrigin);
+                      const GrGLRenderTarget* rt);
 
     // disables the scissor
     void disableScissor();

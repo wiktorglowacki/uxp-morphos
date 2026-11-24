@@ -175,6 +175,8 @@ void SkImageShader::toString(SkString* str) const {
 
 #if SK_SUPPORT_GPU
 
+#include "GrCaps.h"
+#include "GrContext.h"
 #include "GrTextureAccess.h"
 #include "SkGr.h"
 #include "SkGrPriv.h"
@@ -208,7 +210,8 @@ sk_sp<GrFragmentProcessor> SkImageShader::asFragmentProcessor(const AsFPArgs& ar
     bool doBicubic;
     GrTextureParams::FilterMode textureFilterMode =
     GrSkFilterQualityToGrFilterMode(args.fFilterQuality, *args.fViewMatrix, this->getLocalMatrix(),
-                                    &doBicubic);
+                                    &doBicubic,
+                                    args.fContext->caps()->nearestForIntegerTranslate() && !args.fLocalMatrix);
     GrTextureParams params(tm, textureFilterMode);
     SkAutoTUnref<GrTexture> texture(as_IB(fImage)->asTextureRef(args.fContext, params,
                                                                 args.fGammaTreatment));
@@ -263,4 +266,3 @@ SK_DEFINE_FLATTENABLE_REGISTRAR_GROUP_START(SkShader)
 SK_DEFINE_FLATTENABLE_REGISTRAR_ENTRY(SkImageShader)
 SkFlattenable::Register("SkBitmapProcShader", SkBitmapProcShader_CreateProc, kSkShader_Type);
 SK_DEFINE_FLATTENABLE_REGISTRAR_GROUP_END
-

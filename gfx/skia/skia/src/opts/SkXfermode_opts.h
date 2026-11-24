@@ -214,6 +214,24 @@ template <> void mark_dst_initialized_if_safe<Clear>(void* dst, void* end) {
     sk_msan_mark_initialized(dst, end, "Clear doesn't read dst.");
 }
 
+#if !defined(SKNX_IS_FAST)
+// No SIMD (e.g. 32-bit PowerPC): the generic SkNx code behind the Sk4px formulas above is
+// several times slower than SkProcCoeffXfermode's scalar modeprocs.  Use those for spans
+// without coverage, only in the modes where they are bit-identical to the formulas above
+// (checked over every premultiplied src/dst channel pair).  Spans with coverage stay on xfer_aa:
+// SkProcCoeffXfermode lerps coverage less exactly (off by 2-3) and clamps Plus before AA.
+template <typename Xfermode> static bool use_modeproc() { return true; }
+template <> bool use_modeproc<Clear>()     { return false; }  // fills and copies:
+template <> bool use_modeproc<Src>()       { return false; }  //   nothing to gain
+template <> bool use_modeproc<Dst>()       { return false; }
+template <> bool use_modeproc<Exclusion>() { return false; }  // modeproc is off by 2
+template <> bool use_modeproc<SrcATop>()   { return false; }  // modeproc differs by 1
+template <> bool use_modeproc<DstATop>()   { return false; }  //   (premultiplied), which
+template <> bool use_modeproc<Xor>()       { return false; }  //   getImageData shows as up
+template <> bool use_modeproc<Screen>()    { return false; }  //   to 24 at low alpha
+template <> bool use_modeproc<Modulate>()  { return false; }
+#endif
+
 template <typename Xfermode>
 class Sk4pxXfermode : public SkProcCoeffXfermode {
 public:
@@ -222,6 +240,11 @@ public:
 
     void xfer32(SkPMColor dst[], const SkPMColor src[], int n, const SkAlpha aa[]) const override {
         mark_dst_initialized_if_safe<Xfermode>(dst, dst+n);
+#if !defined(SKNX_IS_FAST)
+        if (nullptr == aa && use_modeproc<Xfermode>()) {
+            return this->INHERITED::xfer32(dst, src, n, nullptr);
+        }
+#endif
         if (nullptr == aa) {
             Sk4px::MapDstSrc(n, dst, src, Xfermode());
         } else {

@@ -17,6 +17,8 @@ GrShaderCaps::GrShaderCaps() {
     fDualSourceBlendingSupport = false;
     fIntegerSupport = false;
     fTexelBufferSupport = false;
+    fKeyProgramsByRenderTargetSize = false;
+    fFBOFragCoordTopLeft = false;
     fShaderPrecisionVaries = false;
 }
 
@@ -77,6 +79,8 @@ SkString GrShaderCaps::dump() const {
 
 void GrShaderCaps::applyOptionsOverrides(const GrContextOptions& options) {
     fDualSourceBlendingSupport = fDualSourceBlendingSupport && !options.fSuppressDualSourceBlending;
+    fKeyProgramsByRenderTargetSize = options.fKeyProgramsByRenderTargetSize;
+    fFBOFragCoordTopLeft = options.fFBOFragCoordTopLeft;
     this->onApplyOptionsOverrides(options);
 }
 
@@ -106,6 +110,10 @@ GrCaps::GrCaps(const GrContextOptions& options) {
     fFenceSyncSupport = false;
 
     fUseDrawInsteadOfClear = false;
+    fForceSWPathMasks = options.fForceSWPathMasks;
+    fFloatGlyphTexCoords = options.fFloatGlyphTexCoords;
+    fFBOScissorTopLeft = options.fFBOScissorTopLeft;
+    fNearestForIntegerTranslate = options.fNearestForIntegerTranslate;
 
     fInstancedSupport = InstancedSupport::kNone;
 
@@ -135,6 +143,10 @@ GrCaps::GrCaps(const GrContextOptions& options) {
 void GrCaps::applyOptionsOverrides(const GrContextOptions& options) {
     this->onApplyOptionsOverrides(options);
     fMaxTextureSize = SkTMin(fMaxTextureSize, options.fMaxTextureSizeOverride);
+    fUseDrawInsteadOfClear = fUseDrawInsteadOfClear || options.fUseDrawInsteadOfClear;
+    if (fMaxRenderTargetSize <= 0 && options.fMaxRenderTargetSizeFallback > 0) {
+        fMaxRenderTargetSize = SkTMin(fMaxTextureSize, options.fMaxRenderTargetSizeFallback);
+    }
     // If the max tile override is zero, it means we should use the max texture size.
     if (!options.fMaxTileSizeOverride || options.fMaxTileSizeOverride > fMaxTextureSize) {
         fMaxTileSize = fMaxTextureSize;

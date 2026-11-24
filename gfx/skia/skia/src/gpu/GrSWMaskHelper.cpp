@@ -115,13 +115,30 @@ GrTexture* GrSWMaskHelper::createTexture(TextureType textureType) {
 /**
  * Move the result of the software mask generation back to the gpu
  */
-void GrSWMaskHelper::toTexture(GrTexture *texture) {
+bool GrSWMaskHelper::isOpaque(const SkIRect& rect) const {
+    if (rect.isEmpty() || rect.fLeft < 0 || rect.fTop < 0 ||
+        rect.fRight > fPixels.width() || rect.fBottom > fPixels.height()) {
+        return false;
+    }
+    const uint8_t* pixels = static_cast<const uint8_t*>(fPixels.addr());
+    const size_t rowBytes = fPixels.rowBytes();
+    for (int y = rect.fTop; y < rect.fBottom; ++y) {
+        for (int x = rect.fLeft; x < rect.fRight; ++x) {
+            if (pixels[y * rowBytes + x] != 255) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool GrSWMaskHelper::toTexture(GrTexture *texture) {
     // Since we're uploading to it, and it's compressed, 'texture' shouldn't
     // have a render target.
     SkASSERT(!texture->asRenderTarget());
 
-    texture->writePixels(0, 0, fPixels.width(), fPixels.height(), texture->config(),
-                         fPixels.addr(), fPixels.rowBytes());
+    return texture->writePixels(0, 0, fPixels.width(), fPixels.height(), texture->config(),
+                                fPixels.addr(), fPixels.rowBytes());
 
 }
 
@@ -157,7 +174,10 @@ GrTexture* GrSWMaskHelper::DrawShapeMaskToTexture(GrTextureProvider* texProvider
         return nullptr;
     }
 
-    helper.toTexture(texture);
+    if (!helper.toTexture(texture)) {
+        texture->unref();
+        return nullptr;
+    }
 
     return texture;
 }

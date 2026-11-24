@@ -23,9 +23,10 @@ class GrBitmapTextGeoProc : public GrGeometryProcessor {
 public:
     static sk_sp<GrGeometryProcessor> Make(GrColor color, GrTexture* tex, const GrTextureParams& p,
                                        GrMaskFormat format, const SkMatrix& localMatrix,
-                                       bool usesLocalCoords) {
+                                       bool usesLocalCoords, bool floatTexCoords = false) {
         return sk_sp<GrGeometryProcessor>(
-            new GrBitmapTextGeoProc(color, tex, p, format, localMatrix, usesLocalCoords));
+            new GrBitmapTextGeoProc(color, tex, p, format, localMatrix, usesLocalCoords,
+                                    floatTexCoords));
     }
 
     virtual ~GrBitmapTextGeoProc() {}
@@ -48,7 +49,8 @@ public:
 
 private:
     GrBitmapTextGeoProc(GrColor, GrTexture* texture, const GrTextureParams& params,
-                        GrMaskFormat format, const SkMatrix& localMatrix, bool usesLocalCoords);
+                        GrMaskFormat format, const SkMatrix& localMatrix, bool usesLocalCoords,
+                        bool floatTexCoords);
 
     GrColor          fColor;
     SkMatrix         fLocalMatrix;

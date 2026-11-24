@@ -130,6 +130,58 @@ namespace SK_OPTS_NS {
         } while (--height != 0);
     }
 
+#elif !defined(SKNX_IS_FAST)
+    // No SIMD (e.g. 32-bit PowerPC): the generic SkNx code behind the Sk4px versions in the
+    // #else below does not compile down to scalar loops.  These produce the same bits:
+    // x.approxMulDiv255(y) is (x*y + x) >> 8 per channel, which is SkAlphaMulQ(x, y+1).
+    static void blit_mask_d32_a8_general(SkPMColor* dst, size_t dstRB,
+                                         const SkAlpha* mask, size_t maskRB,
+                                         SkColor color, int w, int h) {
+        const SkPMColor s = SkPreMultiplyColor(color);
+        while (h --> 0) {
+            for (int i = 0; i < w; i++) {
+                //  = s*aa + d(1-sa*aa)
+                SkPMColor left = SkAlphaMulQ(s, mask[i] + 1);
+                // Channels never carry into each other: left <= left alpha, right <= 255 - it.
+                dst[i] = left + SkAlphaMulQ(dst[i], 256 - SkGetPackedA32(left));
+            }
+            dst  = (SkPMColor*)((char*)dst + dstRB);
+            mask += maskRB;
+        }
+    }
+
+    // As above, but made slightly simpler by requiring that color is opaque.
+    static void blit_mask_d32_a8_opaque(SkPMColor* dst, size_t dstRB,
+                                        const SkAlpha* mask, size_t maskRB,
+                                        SkColor color, int w, int h) {
+        SkASSERT(SkColorGetA(color) == 0xFF);
+        const SkPMColor s = SkPreMultiplyColor(color);
+        while (h --> 0) {
+            for (int i = 0; i < w; i++) {
+                //  = s*aa + d(1-aa)
+                unsigned aa = mask[i];
+                dst[i] = SkAlphaMulQ(s, aa + 1) + SkAlphaMulQ(dst[i], 256 - aa);
+            }
+            dst  = (SkPMColor*)((char*)dst + dstRB);
+            mask += maskRB;
+        }
+    }
+
+    // Same as _opaque, but assumes color == SK_ColorBLACK, a very common and even simpler case.
+    static void blit_mask_d32_a8_black(SkPMColor* dst, size_t dstRB,
+                                       const SkAlpha* mask, size_t maskRB,
+                                       int w, int h) {
+        while (h --> 0) {
+            for (int i = 0; i < w; i++) {
+                // a = aa + d(1-aa),  c = d(1-aa)
+                unsigned aa = mask[i];
+                dst[i] = (aa << SK_A32_SHIFT) + SkAlphaMulQ(dst[i], 256 - aa);
+            }
+            dst  = (SkPMColor*)((char*)dst + dstRB);
+            mask += maskRB;
+        }
+    }
+
 #else
     static void blit_mask_d32_a8_general(SkPMColor* dst, size_t dstRB,
                                          const SkAlpha* mask, size_t maskRB,

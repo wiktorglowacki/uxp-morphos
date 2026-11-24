@@ -51,18 +51,20 @@ public:
 #ifdef SK_GAMMA_APPLY_TO_A8
     static sk_sp<GrGeometryProcessor> Make(GrColor color, const SkMatrix& viewMatrix,
                                            GrTexture* tex, const GrTextureParams& params,
-                                           float lum, uint32_t flags, bool usesLocalCoords) {
+                                           float lum, uint32_t flags, bool usesLocalCoords,
+                                           bool floatTexCoords = false) {
         return sk_sp<GrGeometryProcessor>(
             new GrDistanceFieldA8TextGeoProc(color, viewMatrix, tex, params, lum, flags,
-                                             usesLocalCoords));
+                                             usesLocalCoords, floatTexCoords));
     }
 #else
     static sk_sp<GrGeometryProcessor> Make(GrColor color, const SkMatrix& viewMatrix,
                                            GrTexture* tex, const GrTextureParams& params,
-                                           uint32_t flags, bool usesLocalCoords) {
+                                           uint32_t flags, bool usesLocalCoords,
+                                           bool floatTexCoords = false) {
         return sk_sp<GrGeometryProcessor>(
             new GrDistanceFieldA8TextGeoProc(color, viewMatrix, tex, params, flags,
-                                             usesLocalCoords));
+                                             usesLocalCoords, floatTexCoords));
     }
 #endif
 
@@ -92,7 +94,7 @@ private:
 #ifdef SK_GAMMA_APPLY_TO_A8
                                  float distanceAdjust,
 #endif
-                                 uint32_t flags, bool usesLocalCoords);
+                                 uint32_t flags, bool usesLocalCoords, bool floatTexCoords);
 
     GrColor          fColor;
     SkMatrix         fViewMatrix;
@@ -189,10 +191,10 @@ public:
     static sk_sp<GrGeometryProcessor> Make(GrColor color, const SkMatrix& viewMatrix,
                                            GrTexture* tex, const GrTextureParams& params,
                                            DistanceAdjust distanceAdjust, uint32_t flags,
-                                           bool usesLocalCoords) {
+                                           bool usesLocalCoords, bool floatTexCoords = false) {
         return sk_sp<GrGeometryProcessor>(
             new GrDistanceFieldLCDTextGeoProc(color, viewMatrix, tex, params, distanceAdjust,
-                                              flags, usesLocalCoords));
+                                              flags, usesLocalCoords, floatTexCoords));
     }
 
     virtual ~GrDistanceFieldLCDTextGeoProc() {}
@@ -217,7 +219,7 @@ private:
     GrDistanceFieldLCDTextGeoProc(GrColor, const SkMatrix& viewMatrix,
                                   GrTexture* texture, const GrTextureParams& params,
                                   DistanceAdjust wa, uint32_t flags,
-                                  bool usesLocalCoords);
+                                  bool usesLocalCoords, bool floatTexCoords);
 
     GrColor          fColor;
     SkMatrix         fViewMatrix;

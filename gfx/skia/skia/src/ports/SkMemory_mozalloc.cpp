@@ -25,7 +25,12 @@ void sk_abort_no_print() {
 
 void sk_out_of_memory(void) {
     SkDEBUGFAIL("sk_out_of_memory");
+#ifdef __MORPHOS__
+    // Skia's contract forbids returning; the retryable handler would.
+    mozalloc_handle_oom_abort(0);
+#else
     mozalloc_handle_oom(0);
+#endif
 }
 
 void* sk_malloc_throw(size_t size) {

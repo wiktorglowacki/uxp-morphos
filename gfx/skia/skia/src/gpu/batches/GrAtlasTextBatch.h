@@ -157,7 +157,8 @@ private:
     // TODO just use class params
     // TODO trying to figure out why lcd is so whack
     sk_sp<GrGeometryProcessor> setupDfProcessor(const SkMatrix& viewMatrix, SkColor filteredColor,
-                                                GrColor color, GrTexture* texture) const;
+                                                GrColor color, GrTexture* texture,
+                                                bool floatTexCoords) const;
 
     struct BatchTracker {
         GrColor fColor;

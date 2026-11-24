@@ -81,6 +81,22 @@ void GrAtlasTextBatch::initBatchTracker(const GrXPOverridesForBatch& overrides) 
     fBatch.fCoverageIgnored = !overrides.readsCoverage();
 }
 
+// Blob vertices end in two normalized unsigned shorts; the copy ends in two
+// floats of the same value, as GL would normalize them.
+static unsigned char* CopyWithFloatTexCoords(unsigned char* dst, const void* src,
+                                             size_t byteCount, size_t stride) {
+    const size_t head = stride - sizeof(SkIPoint16);
+    for (const char* v = (const char*)src; v < (const char*)src + byteCount; v += stride) {
+        uint16_t uv[2];
+        memcpy(dst, v, head);
+        memcpy(uv, v + head, sizeof(uv));
+        const float f[2] = { uv[0] / 65535.0f, uv[1] / 65535.0f };
+        memcpy(dst + head, f, sizeof(f));
+        dst += head + sizeof(f);
+    }
+    return dst;
+}
+
 void GrAtlasTextBatch::onPrepareDraws(Target* target) const {
     // if we have RGB, then we won't have any SkShaders so no need to use a localmatrix.
     // TODO actually only invert if we don't have RGBA
@@ -97,11 +113,13 @@ void GrAtlasTextBatch::onPrepareDraws(Target* target) const {
     }
 
     GrMaskFormat maskFormat = this->maskFormat();
+    const bool floatTexCoords = target->caps().floatGlyphTexCoords();
 
     FlushInfo flushInfo;
     if (this->usesDistanceFields()) {
         flushInfo.fGeometryProcessor =
-            this->setupDfProcessor(this->viewMatrix(), fFilteredColor, this->color(), texture);
+            this->setupDfProcessor(this->viewMatrix(), fFilteredColor, this->color(), texture,
+                                   floatTexCoords);
     } else {
         GrTextureParams params(SkShader::kClamp_TileMode, GrTextureParams::kNone_FilterMode);
         flushInfo.fGeometryProcessor = GrBitmapTextGeoProc::Make(this->color(),
@@ -109,17 +127,20 @@ void GrAtlasTextBatch::onPrepareDraws(Target* target) const {
                                                                  params,
                                                                  maskFormat,
                                                                  localMatrix,
-                                                                 this->usesLocalCoords());
+                                                                 this->usesLocalCoords(),
+                                                                 floatTexCoords);
     }
 
     flushInfo.fGlyphsToFlush = 0;
-    size_t vertexStride = flushInfo.fGeometryProcessor->getVertexStride();
-    SkASSERT(vertexStride == GrAtlasTextBlob::GetVertexStride(maskFormat));
+    // The blob keeps unsigned-short coordinates; float ones widen each vertex.
+    size_t vertexStride = GrAtlasTextBlob::GetVertexStride(maskFormat);
+    size_t gpuStride = flushInfo.fGeometryProcessor->getVertexStride();
+    SkASSERT(gpuStride == vertexStride + (floatTexCoords ? 2 * sizeof(float) - sizeof(SkIPoint16) : 0));
 
     int glyphCount = this->numGlyphs();
     const GrBuffer* vertexBuffer;
 
-    void* vertices = target->makeVertexSpace(vertexStride,
+    void* vertices = target->makeVertexSpace(gpuStride,
                                              glyphCount * kVerticesPerGlyph,
                                              &vertexBuffer,
                                              &flushInfo.fVertexOffset);
@@ -145,7 +166,12 @@ void GrAtlasTextBatch::onPrepareDraws(Target* target) const {
                            &blobVertices, &byteCount, &subRunGlyphCount);
 
         // now copy all vertices
-        memcpy(currVertex, blobVertices, byteCount);
+        if (floatTexCoords) {
+            currVertex = CopyWithFloatTexCoords(currVertex, blobVertices, byteCount, vertexStride);
+        } else {
+            memcpy(currVertex, blobVertices, byteCount);
+            currVertex += byteCount;
+        }
 
 #ifdef SK_DEBUG
         // bounds sanity check
@@ -162,8 +188,6 @@ void GrAtlasTextBatch::onPrepareDraws(Target* target) const {
         bounds.outset(0.001f, 0.001f);
         SkASSERT(bounds.contains(rect));
 #endif
-
-        currVertex += byteCount;
     }
 
     this->flush(target, &flushInfo);
@@ -248,7 +272,8 @@ bool GrAtlasTextBatch::onCombineIfPossible(GrBatch* t, const GrCaps& caps) {
 sk_sp<GrGeometryProcessor> GrAtlasTextBatch::setupDfProcessor(const SkMatrix& viewMatrix,
                                                               SkColor filteredColor,
                                                               GrColor color,
-                                                              GrTexture* texture) const {
+                                                              GrTexture* texture,
+                                                              bool floatTexCoords) const {
     GrTextureParams params(SkShader::kClamp_TileMode, GrTextureParams::kBilerp_FilterMode);
     bool isLCD = this->isLCD();
     // set up any flags
@@ -283,7 +308,8 @@ sk_sp<GrGeometryProcessor> GrAtlasTextBatch::setupDfProcessor(const SkMatrix& vi
                                                    params,
                                                    widthAdjust,
                                                    flags,
-                                                   this->usesLocalCoords());
+                                                   this->usesLocalCoords(),
+                                                   floatTexCoords);
     } else {
 #ifdef SK_GAMMA_APPLY_TO_A8
         U8CPU lum = SkColorSpaceLuminance::computeLuminance(SK_GAMMA_EXPONENT, filteredColor);
@@ -295,14 +321,16 @@ sk_sp<GrGeometryProcessor> GrAtlasTextBatch::setupDfProcessor(const SkMatrix& vi
                                                   params,
                                                   correction,
                                                   flags,
-                                                  this->usesLocalCoords());
+                                                  this->usesLocalCoords(),
+                                                  floatTexCoords);
 #else
         return GrDistanceFieldA8TextGeoProc::Make(color,
                                                   viewMatrix,
                                                   texture,
                                                   params,
                                                   flags,
-                                                  this->usesLocalCoords());
+                                                  this->usesLocalCoords(),
+                                                  floatTexCoords);
 #endif
     }
 

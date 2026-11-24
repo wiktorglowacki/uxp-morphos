@@ -80,8 +80,69 @@ struct GrContextOptions {
      * Force all path draws to go through through the sw-rasterize-to-texture code path (assuming
      * the path is not recognized as a simpler shape (e.g. a rrect). This is intended for testing
      * purposes.
+     * Mozilla: also makes non-analytic clips cached software masks, so neither
+     * paths nor clips use a stencil buffer.
      */
     bool fForceSWPathMasks = false;
+
+    /**
+     * Mozilla: turns on the existing draw-instead-of-clear workaround for a
+     * native context whose glClear does not reach framebuffer objects.
+     */
+    bool fUseDrawInsteadOfClear = false;
+
+    /**
+     * Mozilla: render target bound for a context whose GL_MAX_RENDERBUFFER_SIZE
+     * query is unsupported. The caller must validate allocation and drawing
+     * before exposing this context to painting; 0 keeps the queried value.
+     */
+    int fMaxRenderTargetSizeFallback = 0;
+
+    /**
+     * Mozilla: give programs that read the fragment position one program per
+     * render target size. On TinyGL 53.11 a replay of the captured shaders
+     * draws wrongly once a program is reused after the viewport size changes;
+     * a separate program per size draws correctly.
+     */
+    bool fKeyProgramsByRenderTargetSize = false;
+
+    /**
+     * Mozilla: in texture-backed single-sample render targets, gl_FragCoord.y
+     * counts from the opposite edge to the default framebuffer, so programs
+     * reading the fragment position key the opposite origin there. Measured on
+     * TinyGL 53.11 in QEMU and on X5000/X1950 (retained-image-mask-replay 84/84).
+     */
+    bool fFBOFragCoordTopLeft = false;
+
+    /**
+     * Mozilla: the same targets take glScissor from the opposite edge too, so
+     * their scissor is encoded with the opposite origin. Measured on TinyGL
+     * 53.11 in QEMU and on X5000/X1950 (scissor-origin-probe).
+     */
+    bool fFBOScissorTopLeft = false;
+
+    /**
+     * Mozilla: textures drawn 1:1 at an integer offset sample nearest instead of
+     * bilinear. TinyGL 53.11 on X5000/X1950 shifts edges of such bilinear copies
+     * (retained-composite-edge-probe run-x5000); nearest is exact.
+     */
+    bool fNearestForIntegerTranslate = false;
+
+    /**
+     * Mozilla: big-endian ports whose BGRA pixels are native 0xAARRGGBB words
+     * transfer them as GL_UNSIGNED_INT_8_8_8_8_REV instead of bytes. Measured
+     * on TinyGL 53.11: byte transfers swap the channels, the packed REV type
+     * uploads and reads back the words exactly.
+     */
+    bool fUseBGRA8888NativeWords = false;
+
+    /**
+     * Mozilla: glyph atlas coordinates reach the GPU as normalized floats
+     * instead of normalized unsigned shorts. Measured on TinyGL 53.11:
+     * GL_UNSIGNED_SHORT vertex attributes read back wrong, normalized or not;
+     * GL_FLOAT reads back exactly.
+     */
+    bool fFloatGlyphTexCoords = false;
 };
 
 #endif

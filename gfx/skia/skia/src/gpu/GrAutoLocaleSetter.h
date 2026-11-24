@@ -22,7 +22,8 @@
 #include <xlocale.h>
 #endif
 
-#if defined(SK_BUILD_FOR_ANDROID) || defined(__UCLIBC__) || defined(_NEWLIB_VERSION)
+#if defined(SK_BUILD_FOR_ANDROID) || defined(__UCLIBC__) || defined(_NEWLIB_VERSION) || \
+    defined(__MORPHOS__)
 #define HAVE_LOCALE_T 0
 #else
 #define HAVE_LOCALE_T 1

@@ -165,7 +165,8 @@ void SkGpuDevice::drawTextureProducerImpl(GrTextureProducer* producer,
     bool doBicubic;
     GrTextureParams::FilterMode fm =
         GrSkFilterQualityToGrFilterMode(paint.getFilterQuality(), viewMatrix, srcToDstMatrix,
-                                        &doBicubic);
+                                        &doBicubic,
+                                        fContext->caps()->nearestForIntegerTranslate());
     const GrTextureParams::FilterMode* filterMode = doBicubic ? nullptr : &fm;
 
     GrTextureAdjuster::FilterConstraint constraintMode;

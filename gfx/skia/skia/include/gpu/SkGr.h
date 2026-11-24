@@ -89,6 +89,7 @@ static inline GrPixelConfig SkImageInfo2GrPixelConfig(const SkImageInfo& info, c
 GrTextureParams::FilterMode GrSkFilterQualityToGrFilterMode(SkFilterQuality paintFilterQuality,
                                                             const SkMatrix& viewM,
                                                             const SkMatrix& localM,
-                                                            bool* doBicubic);
+                                                            bool* doBicubic,
+                                                            bool nearestForIntegerTranslate = false);
 
 #endif

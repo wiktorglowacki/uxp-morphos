@@ -57,7 +57,11 @@ public:
     void drawShape(const GrShape&, SkRegion::Op op, bool antiAlias, uint8_t alpha);
 
     // Move the mask generation results from the internal bitmap to the gpu.
-    void toTexture(GrTexture* texture);
+    // Returns false if the upload failed; the texture then holds no usable mask.
+    bool toTexture(GrTexture* texture);
+
+    // True when every pixel in rect is fully covered in the accumulated mask.
+    bool isOpaque(const SkIRect& rect) const;
 
     // Convert mask generation results to a signed distance field
     void toSDF(unsigned char* sdf);

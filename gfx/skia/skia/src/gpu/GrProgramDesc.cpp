@@ -145,6 +145,13 @@ bool GrProgramDesc::Build(GrProgramDesc* desc,
     }
     requiredFeatures |= xp.requiredFeatures();
 
+    // Mozilla: see GrContextOptions::fKeyProgramsByRenderTargetSize.
+    if (glslCaps.keyProgramsByRenderTargetSize() &&
+        (requiredFeatures & GrProcessor::kFragmentPosition_RequiredFeature)) {
+        b.add32(pipeline.getRenderTarget()->width());
+        b.add32(pipeline.getRenderTarget()->height());
+    }
+
     // --------DO NOT MOVE HEADER ABOVE THIS LINE--------------------------------------------------
     // Because header is a pointer into the dynamic array, we can't push any new data into the key
     // below here.
@@ -157,7 +164,16 @@ bool GrProgramDesc::Build(GrProgramDesc* desc,
 
     if (requiredFeatures & (GrProcessor::kFragmentPosition_RequiredFeature |
                             GrProcessor::kSampleLocations_RequiredFeature)) {
-        header->fSurfaceOriginKey = GrGLSLFragmentShaderBuilder::KeyForSurfaceOrigin(rt->origin());
+        GrSurfaceOrigin origin = rt->origin();
+        // Mozilla: see GrContextOptions::fFBOFragCoordTopLeft. Only the
+        // shader's fragment-position convention changes, not the target.
+        if (glslCaps.fboFragCoordTopLeft() && rt->asTexture() &&
+            !rt->isStencilBufferMultisampled() &&
+            !(requiredFeatures & GrProcessor::kSampleLocations_RequiredFeature)) {
+            origin = kTopLeft_GrSurfaceOrigin == origin ? kBottomLeft_GrSurfaceOrigin
+                                                        : kTopLeft_GrSurfaceOrigin;
+        }
+        header->fSurfaceOriginKey = GrGLSLFragmentShaderBuilder::KeyForSurfaceOrigin(origin);
     } else {
         header->fSurfaceOriginKey = 0;
     }

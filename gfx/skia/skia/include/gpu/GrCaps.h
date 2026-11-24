@@ -64,6 +64,9 @@ public:
     bool dualSourceBlendingSupport() const { return fDualSourceBlendingSupport; }
     bool integerSupport() const { return fIntegerSupport; }
     bool texelBufferSupport() const { return fTexelBufferSupport; }
+    bool keyProgramsByRenderTargetSize() const { return fKeyProgramsByRenderTargetSize; }
+    // Mozilla: GrContextOptions::fFBOFragCoordTopLeft.
+    bool fboFragCoordTopLeft() const { return fFBOFragCoordTopLeft; }
 
     /**
     * Get the precision info for a variable of type kFloat_GrSLType, kVec2f_GrSLType, etc in a
@@ -113,6 +116,8 @@ protected:
     bool fDualSourceBlendingSupport : 1;
     bool fIntegerSupport : 1;
     bool fTexelBufferSupport : 1;
+    bool fKeyProgramsByRenderTargetSize : 1;
+    bool fFBOFragCoordTopLeft : 1;
 
     bool fShaderPrecisionVaries;
     PrecisionInfo fFloatPrecisions[kGrShaderTypeCount][kGrSLPrecisionCount];
@@ -163,6 +168,13 @@ public:
     bool preferClientSideDynamicBuffers() const { return fPreferClientSideDynamicBuffers; }
 
     bool useDrawInsteadOfClear() const { return fUseDrawInsteadOfClear; }
+    // Mozilla: GrContextOptions::fForceSWPathMasks, which then covers clips too.
+    bool forceSWPathMasks() const { return fForceSWPathMasks; }
+    // Mozilla: GrContextOptions::fFloatGlyphTexCoords.
+    bool floatGlyphTexCoords() const { return fFloatGlyphTexCoords; }
+    // Mozilla: GrContextOptions::fFBOScissorTopLeft and fNearestForIntegerTranslate.
+    bool fboScissorTopLeft() const { return fFBOScissorTopLeft; }
+    bool nearestForIntegerTranslate() const { return fNearestForIntegerTranslate; }
     bool useDrawInsteadOfPartialRenderTargetWrite() const {
         return fUseDrawInsteadOfPartialRenderTargetWrite;
     }
@@ -318,6 +330,10 @@ protected:
 
     // Driver workaround
     bool fUseDrawInsteadOfClear                      : 1;
+    bool fForceSWPathMasks                           : 1;
+    bool fFloatGlyphTexCoords                        : 1;
+    bool fFBOScissorTopLeft                          : 1;
+    bool fNearestForIntegerTranslate                 : 1;
     bool fUseDrawInsteadOfPartialRenderTargetWrite   : 1;
     bool fUseDrawInsteadOfAllRenderTargetWrites      : 1;
     bool fAvoidInstancedDrawsToFPTargets             : 1;

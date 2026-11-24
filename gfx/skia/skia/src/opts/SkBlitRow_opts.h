@@ -55,6 +55,19 @@ void blit_row_color32(SkPMColor* dst, const SkPMColor* src, int count, SkPMColor
         *dst = _mm_cvtsi128_si32(
             _mm_packus_epi16(BLIT_ROW_COLOR32_FN(px, lo), _mm_setzero_si128()));
     }
+#elif !defined(SKNX_IS_FAST)
+    // No SIMD (e.g. 32-bit PowerPC): the generic SkNx code in the #else below does not compile
+    // down to a scalar loop, so do its math two channels at a time in one native word.
+    // Each channel is exactly (src*invA + color*256 + 128) >> 8, whatever the channel order.
+    // The 16-bit lanes cannot overflow as long as color is premultiplied.
+    const uint32_t mask = 0x00FF00FF;
+    const uint32_t colorRB = (( color       & mask) << 8) + 0x00800080,
+                   colorAG = (((color >> 8) & mask) << 8) + 0x00800080;
+    for (int i = 0; i < count; i++) {
+        uint32_t s = src[i];
+        dst[i] = (((( s       & mask) * invA + colorRB) >> 8) &  mask)
+               |  ((((s >> 8) & mask) * invA + colorAG)       & ~mask);
+    }
 #else
     Sk16h colorHighAndRound = Sk4px::DupPMColor(color).widenHi() + Sk16h(128);
     Sk16b invA_16x(invA);

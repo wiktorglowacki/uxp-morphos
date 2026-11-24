@@ -99,6 +99,16 @@ void GrGLCaps::init(const GrContextOptions& contextOptions,
         fPackFlipYSupport =
             ctxInfo.hasExtension("GL_ANGLE_pack_reverse_row_order");
     }
+#ifdef __MORPHOS__
+    // TinyGL reports desktop GL but does not apply GL_UNPACK_ROW_LENGTH when a
+    // texture is created with data (glTexImage2D): a source with padded rows
+    // (90 px wide, stride 96) lands sheared by the padding on every row.
+    // GrGLGpu::uploadTexData trims rows on the CPU for that call only;
+    // glTexSubImage2D into an existing texture (every later upload of the
+    // same size, e.g. each video frame) honours the row length and skips the
+    // copy. Readbacks go through a tight buffer.
+    fPackRowLengthSupport = false;
+#endif
 
     fTextureUsageSupport = (kGLES_GrGLStandard == standard) &&
                             ctxInfo.hasExtension("GL_ANGLE_texture_usage");
@@ -574,6 +584,12 @@ void GrGLCaps::init(const GrContextOptions& contextOptions,
     // Requires fTextureRedSupport, fTextureSwizzleSupport, msaa support, ES compatibility have
     // already been detected.
     this->initConfigTable(ctxInfo, gli, glslCaps);
+    if (contextOptions.fUseBGRA8888NativeWords) {  // Mozilla: see GrContextOptions
+        fConfigTable[kBGRA_8888_GrPixelConfig].fFormats.fExternalType =
+            GR_GL_UNSIGNED_INT_8_8_8_8_REV;
+        fConfigTable[kSBGRA_8888_GrPixelConfig].fFormats.fExternalType =
+            GR_GL_UNSIGNED_INT_8_8_8_8_REV;
+    }
 
     this->applyOptionsOverrides(contextOptions);
     glslCaps->applyOptionsOverrides(contextOptions);
