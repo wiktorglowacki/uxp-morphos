@@ -38,7 +38,10 @@ class SVGContextPaint
 protected:
   typedef mozilla::gfx::DrawTarget DrawTarget;
 
-  SVGContextPaint() {}
+  SVGContextPaint()
+    : mDashOffset(0.0f)
+    , mStrokeWidth(0.0f)
+  {}
 
 public:
   virtual ~SVGContextPaint() {}

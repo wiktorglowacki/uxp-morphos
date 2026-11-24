@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<?xml-stylesheet href="chrome://global/skin" type="text/css"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        title="Large menu callback lifecycle" onload="runTest()">
+  <script src="chrome://mochikit/content/tests/SimpleTest/SimpleTest.js"/>
+  <vbox id="menus" style="height:100px; overflow:hidden"/>
+  <script><![CDATA[
+    SimpleTest.waitForExplicitFinish();
+    function runTest() {
+      const ns = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
+      const menus = document.getElementById("menus");
+      for (let round = 0; round < 3; ++round) {
+        const list = document.createElementNS(ns, "menulist");
+        list.setAttribute("sizetopopup", "always");
+        const popup = document.createElementNS(ns, "menupopup");
+        list.appendChild(popup);
+        for (let i = 0; i < 1024; ++i) {
+          const item = document.createElementNS(ns, "menuitem");
+          item.setAttribute("label", "Option " + i);
+          item.setAttribute("type", "checkbox");
+          item.setAttribute("checked", "true");
+          popup.appendChild(item);
+        }
+        menus.appendChild(list);
+        ok(list.getBoundingClientRect().width > 0, "large menulist was laid out");
+        for (let i = 0; i < 512; ++i) {
+          popup.removeChild(popup.lastChild);
+        }
+        list.getBoundingClientRect();
+        is(popup.childNodes.length, 512, "half the initialized options survive");
+        menus.removeChild(list);
+        menus.getBoundingClientRect();
+      }
+      SimpleTest.executeSoon(function() {
+        is(menus.childNodes.length, 0, "all menu frames removed after callback flush");
+        SimpleTest.finish();
+      });
+    }
+  ]]></script>
+</window>

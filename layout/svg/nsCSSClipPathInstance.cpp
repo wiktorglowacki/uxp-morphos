@@ -15,6 +15,8 @@
 #include "nsMathUtils.h"
 #include "nsRenderingContext.h"
 #include "nsRuleNode.h"
+#include "nsSVGIntegrationUtils.h"
+#include "nsLayoutUtils.h"
 
 using namespace mozilla;
 using namespace mozilla::gfx;
@@ -63,12 +65,67 @@ nsCSSClipPathInstance::HitTestBasicShapeClip(nsIFrame* aFrame,
   return path ? path->ContainsPoint(ToPoint(aPoint) * pixelRatio, Matrix()) : false;
 }
 
+namespace {
+
+/**
+ * Unites the reference boxes of the frames it is given, in the space whose
+ * origin is aFirstFrameToUserSpace away from aFirstFrame's origin.
+ */
+struct ReferenceBoxCollector final : public nsLayoutUtils::BoxCallback
+{
+  ReferenceBoxCollector(nsIFrame* aFirstFrame,
+                        const nsPoint& aFirstFrameToUserSpace,
+                        StyleGeometryBox aGeometryBox)
+    : mFirstFrame(aFirstFrame)
+    , mFirstFrameToUserSpace(aFirstFrameToUserSpace)
+    , mGeometryBox(aGeometryBox)
+  {}
+
+  virtual void AddBox(nsIFrame* aFrame) override
+  {
+    mResult = mResult.Union(
+      nsLayoutUtils::ComputeGeometryBox(aFrame, mGeometryBox) +
+      aFrame->GetOffsetTo(mFirstFrame) + mFirstFrameToUserSpace);
+  }
+
+  nsIFrame* mFirstFrame;
+  nsPoint mFirstFrameToUserSpace;
+  StyleGeometryBox mGeometryBox;
+  nsRect mResult;
+};
+
+} // namespace
+
 already_AddRefed<Path>
 nsCSSClipPathInstance::CreateClipPath(DrawTarget* aDrawTarget)
 {
-  nsRect r =
-    nsLayoutUtils::ComputeGeometryBox(mTargetFrame,
-                                      mClipPathStyle.GetReferenceBox());
+  // The caller's origin is the top-left of the union of all continuations
+  // of mTargetFrame (see nsSVGIntegrationUtils::GetOffsetToBoundingBox), and
+  // ComputeGeometryBox is relative to the frame it is given.  The reference
+  // box is the fragment's own box for box-decoration-break:clone and the
+  // union of the boxes of all fragments otherwise.  The boxes are collected
+  // like the bounding box that a clip-path:url() with objectBoundingBox
+  // units gets (nsSVGIntegrationUtils::GetSVGBBoxForNonSVGFrame): the
+  // anonymous block of a block-in-inline split counts with its children,
+  // not with its own (containing-block wide) rect.
+  nsRect r;
+  if (mTargetFrame->GetStateBits() & NS_FRAME_SVG_LAYOUT) {
+    r = nsLayoutUtils::ComputeGeometryBox(mTargetFrame,
+                                          mClipPathStyle.GetReferenceBox());
+  } else {
+    nsIFrame* firstFrame =
+      nsLayoutUtils::FirstContinuationOrIBSplitSibling(mTargetFrame);
+    ReferenceBoxCollector collector(
+      firstFrame, nsSVGIntegrationUtils::GetOffsetToBoundingBox(firstFrame),
+      mClipPathStyle.GetReferenceBox());
+    if (mTargetFrame->StyleBorder()->mBoxDecorationBreak ==
+          StyleBoxDecorationBreak::Clone) {
+      nsLayoutUtils::AddBoxesForFrame(mTargetFrame, &collector);
+    } else {
+      nsLayoutUtils::GetAllInFlowBoxes(firstFrame, &collector);
+    }
+    r = collector.mResult;
+  }
 
   if (mClipPathStyle.GetType() != StyleShapeSourceType::Shape) {
     // TODO Clip to border-radius/reference box if no shape

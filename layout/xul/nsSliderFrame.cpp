@@ -80,6 +80,8 @@ NS_QUERYFRAME_TAIL_INHERITING(nsBoxFrame)
 
 nsSliderFrame::nsSliderFrame(nsStyleContext* aContext):
   nsBoxFrame(aContext),
+  mDragStart(0),
+  mThumbStart(0),
   mCurPos(0),
   mChange(0),
   mDragFinished(true),
@@ -921,8 +923,12 @@ nsSliderMediator::HandleEvent(nsIDOMEvent* aEvent)
 }
 
 bool
-nsSliderFrame::StartAPZDrag()
+nsSliderFrame::StartAPZDrag(WidgetGUIEvent* aEvent)
 {
+  if (!aEvent->mFlags.mHandledByAPZ) {
+    return false;
+  }
+
   if (!gfxPlatform::GetPlatform()->SupportsApzDragInput()) {
     return false;
   }
@@ -1038,7 +1044,7 @@ nsSliderFrame::StartDrag(nsIDOMEvent* aEvent)
 
   mDragStart = pos - mThumbStart;
 
-  mScrollingWithAPZ = StartAPZDrag();
+  mScrollingWithAPZ = StartAPZDrag(event);
 
 #ifdef DEBUG_SLIDER
   printf("Pressed mDragStart=%d\n",mDragStart);
@@ -1431,6 +1437,15 @@ nsSliderFrame::GetThumbRatio() const
   // is in the scrollframe's parent's space whereas the scrolled CSS pixels
   // are in the scrollframe's space).
   return mRatio / mozilla::AppUnitsPerCSSPixel();
+}
+
+bool
+nsSliderFrame::OnlySystemGroupDispatch(EventMessage aMessage) const
+{
+  // If we are in a native anonymous subtree, do not dispatch mouse-move events
+  // targeted at this slider frame to web content. This matches the behaviour
+  // of other browsers.
+  return aMessage == eMouseMove && GetContent()->IsInNativeAnonymousSubtree();
 }
 
 NS_IMPL_ISUPPORTS(nsSliderMediator,

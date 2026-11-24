@@ -7,6 +7,7 @@
 #include "nsSVGMarkerFrame.h"
 
 // Keep others in (case-insensitive) order:
+#include "AutoReferenceChainGuard.h"
 #include "gfxContext.h"
 #include "nsSVGEffects.h"
 #include "mozilla/dom/SVGMarkerElement.h"
@@ -111,8 +112,15 @@ nsSVGMarkerFrame::PaintMark(gfxContext& aContext,
   // If the flag is set when we get here, it means this marker frame
   // has already been used painting the current mark, and the document
   // has a marker reference loop.
-  if (mInUse)
-    return NS_OK;
+  // Not upstream: marker content can use another marker, so this method is
+  // re-entered once per nesting level.  mInUse only catches a marker that
+  // ends up marking itself; limit the nesting depth as well.
+  static int16_t sRefChainLengthCounter = mozilla::AutoReferenceChainGuard::noChain;
+  mozilla::AutoReferenceChainGuard refChainGuard(this, &mInUse,
+                                        &sRefChainLengthCounter);
+  if (MOZ_UNLIKELY(!refChainGuard.Reference())) {
+    return NS_OK; // Break reference chain
+  }
 
   AutoMarkerReferencer markerRef(this, aMarkedFrame);
 
@@ -175,8 +183,15 @@ nsSVGMarkerFrame::GetMarkBBoxContribution(const Matrix &aToBBoxUserspace,
   // If the flag is set when we get here, it means this marker frame
   // has already been used in calculating the current mark bbox, and
   // the document has a marker reference loop.
-  if (mInUse)
-    return bbox;
+  // Not upstream: marker content can use another marker, so this method is
+  // re-entered once per nesting level.  mInUse only catches a marker that
+  // ends up marking itself; limit the nesting depth as well.
+  static int16_t sRefChainLengthCounter = mozilla::AutoReferenceChainGuard::noChain;
+  mozilla::AutoReferenceChainGuard refChainGuard(this, &mInUse,
+                                        &sRefChainLengthCounter);
+  if (MOZ_UNLIKELY(!refChainGuard.Reference())) {
+    return bbox; // Break reference chain
+  }
 
   AutoMarkerReferencer markerRef(this, aMarkedFrame);
 

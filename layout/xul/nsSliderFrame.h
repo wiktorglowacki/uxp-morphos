@@ -98,7 +98,7 @@ public:
   nsresult StartDrag(nsIDOMEvent* aEvent);
   nsresult StopDrag();
 
-  bool StartAPZDrag();
+  bool StartAPZDrag(mozilla::WidgetGUIEvent* aEvent);
 
   static int32_t GetCurrentPosition(nsIContent* content);
   static int32_t GetMinPosition(nsIContent* content);
@@ -134,6 +134,8 @@ public:
   // Return the ratio the scrollbar thumb should move in proportion to the
   // scrolled frame.
   float GetThumbRatio() const;
+
+  bool OnlySystemGroupDispatch(mozilla::EventMessage aMessage) const override;
 
 private:
 

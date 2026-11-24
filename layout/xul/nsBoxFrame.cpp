@@ -117,7 +117,9 @@ NS_QUERYFRAME_TAIL_INHERITING(nsContainerFrame)
 nsBoxFrame::nsBoxFrame(nsStyleContext* aContext,
                        bool aIsRoot,
                        nsBoxLayout* aLayoutManager) :
-  nsContainerFrame(aContext)
+  nsContainerFrame(aContext),
+  mFlex(0),
+  mAscent(0)
 {
   mState |= NS_STATE_IS_HORIZONTAL;
   mState |= NS_STATE_AUTO_STRETCH;

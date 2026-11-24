@@ -7,6 +7,7 @@
 #include "nsSVGMaskFrame.h"
 
 // Keep others in (case-insensitive) order:
+#include "AutoReferenceChainGuard.h"
 #include "gfx2DGlue.h"
 #include "gfxContext.h"
 #include "mozilla/gfx/2D.h"
@@ -208,14 +209,14 @@ nsSVGMaskFrame::GetMaskForMaskedFrame(gfxContext* aContext,
                                       Matrix* aMaskTransform,
                                       uint8_t aMaskOp)
 {
-  // If the flag is set when we get here, it means this mask frame
-  // has already been used painting the current mask, and the document
-  // has a mask reference loop.
-  if (mInUse) {
-    NS_WARNING("Mask loop detected!");
+  // Make sure we break reference loops and over long reference chains:
+  static int16_t sRefChainLengthCounter = AutoReferenceChainGuard::noChain;
+  AutoReferenceChainGuard refChainGuard(this, &mInUse,
+                                        &sRefChainLengthCounter);
+  if (MOZ_UNLIKELY(!refChainGuard.Reference())) {
+    // Break reference chain
     return nullptr;
   }
-  AutoMaskReferencer maskRef(this);
 
   gfxRect maskArea = GetMaskArea(aMaskedFrame);
 
@@ -336,7 +337,14 @@ nsSVGMaskFrame::GetMaskArea(nsIFrame* aMaskedFrame)
     maskElem->mEnumAttributes[SVGMaskElement::MASKUNITS].GetAnimValue();
   gfxRect bbox;
   if (units == SVG_UNIT_TYPE_OBJECTBOUNDINGBOX) {
-    bbox = nsSVGUtils::GetBBox(aMaskedFrame);
+    // Same box as GetMaskTransform(): the fragment's own for clone.
+    bbox =
+      nsSVGUtils::GetBBox(aMaskedFrame,
+                          nsSVGUtils::eUseFrameBoundsForOuterSVG |
+                          nsSVGUtils::eBBoxIncludeFillGeometry |
+                          (aMaskedFrame->StyleBorder()->mBoxDecorationBreak == StyleBoxDecorationBreak::Clone
+                            ? nsSVGUtils::eIncludeOnlyCurrentFrameForNonSVGElement
+                            : 0));
   }
 
   // Bounds in the user space of aMaskedFrame
@@ -399,6 +407,12 @@ nsSVGMaskFrame::GetMaskTransform(nsIFrame* aMaskedFrame)
   nsSVGEnum* maskContentUnits =
     &content->mEnumAttributes[SVGMaskElement::MASKCONTENTUNITS];
 
+  uint32_t flags =
+    nsSVGUtils::eBBoxIncludeFillGeometry |
+    (aMaskedFrame->StyleBorder()->mBoxDecorationBreak == StyleBoxDecorationBreak::Clone
+      ? nsSVGUtils::eIncludeOnlyCurrentFrameForNonSVGElement
+      : 0);
+
   return nsSVGUtils::AdjustMatrixForUnits(gfxMatrix(), maskContentUnits,
-                                          aMaskedFrame);
+                                          aMaskedFrame, flags);
 }

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<!-- Bug 1349388 / bug 1349477: reference chains of 5000 links, one per kind
+     (clipPath, mask, linearGradient, radialGradient, pattern, filter).
+     Must not overflow the stack.  Local test; upstream landed none. -->
+<html>
+<body>
+<script>
+var N = 5000, X = 'xmlns:xlink="http://www.w3.org/1999/xlink"';
+function chain(make, last) {
+  var s = "";
+  for (var i = 0; i < N; i++) s += make(i, i + 1);
+  return s + last(N);
+}
+function href(tag, id) {
+  return chain(function(i, n) { return '<' + tag + ' id="' + id + i + '" xlink:href="#' + id + n + '"/>'; },
+               function(i) { return '<' + tag + ' id="' + id + i + '"/>'; });
+}
+var defs =
+  href("linearGradient", "l") + href("radialGradient", "r") +
+  href("pattern", "p") + href("filter", "f") +
+  chain(function(i, n) { return '<mask id="m' + i + '"><rect width="9" height="9" fill="white" mask="url(#m' + n + ')"/></mask>'; },
+        function(i) { return '<mask id="m' + i + '"><rect width="9" height="9" fill="white"/></mask>'; }) +
+  chain(function(i, n) { return '<clipPath id="c' + i + '" clip-path="url(#c' + n + ')"><rect width="9" height="9"/></clipPath>'; },
+        function(i) { return '<clipPath id="c' + i + '"><rect width="9" height="9"/></clipPath>'; });
+document.body.innerHTML =
+  '<svg xmlns="http://www.w3.org/2000/svg" ' + X + ' width="100" height="10"><defs>' + defs + '</defs>' +
+  '<rect width="9" height="9" fill="url(#l0)"/>' +
+  '<rect x="10" width="9" height="9" fill="url(#r0)"/>' +
+  '<rect x="20" width="9" height="9" stroke="url(#p0)"/>' +
+  '<rect x="30" width="9" height="9" filter="url(#f0)"/>' +
+  '<rect width="9" height="9" mask="url(#m0)"/>' +
+  '<rect width="9" height="9" clip-path="url(#c0)"/></svg>';
+document.body.offsetWidth;
+document.elementFromPoint(4, 4);
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <!-- Bug 1349388 / bug 1349477 / bug 1392235: reference loops, one per kind.
+       Must be broken by AutoReferenceChainGuard.  Local test; upstream landed none. -->
+  <defs>
+    <linearGradient id="l0" xlink:href="#l1"/><linearGradient id="l1" xlink:href="#l0"/>
+    <radialGradient id="r0" xlink:href="#r0"/>
+    <pattern id="p0" xlink:href="#p1"/><pattern id="p1" xlink:href="#p0"/>
+    <filter id="f0" xlink:href="#f1"/><filter id="f1" xlink:href="#f0"/>
+    <mask id="m0"><rect width="9" height="9" fill="white" mask="url(#m1)"/></mask>
+    <mask id="m1"><rect width="9" height="9" fill="white" mask="url(#m0)"/></mask>
+    <clipPath id="c0" clip-path="url(#c1)"><rect width="9" height="9"/></clipPath>
+    <clipPath id="c1" clip-path="url(#c0)"><rect width="9" height="9"/></clipPath>
+  </defs>
+  <rect width="9" height="9" fill="url(#l0)" stroke="url(#r0)"/>
+  <rect x="10" width="9" height="9" fill="url(#p0)"/>
+  <rect x="20" width="9" height="9" filter="url(#f0)"/>
+  <rect x="30" width="9" height="9" mask="url(#m0)"/>
+  <rect x="40" width="9" height="9" clip-path="url(#c0)"/>
+</svg>

@@ -100,7 +100,7 @@ nsTextBoxFrame::AttributeChanged(int32_t         aNameSpaceID,
 
 nsTextBoxFrame::nsTextBoxFrame(nsStyleContext* aContext):
   nsLeafBoxFrame(aContext), mAccessKeyInfo(nullptr), mCropType(CropRight),
-  mNeedsReflowCallback(false)
+  mAscent(0), mNeedsReflowCallback(false)
 {
     MarkIntrinsicISizesDirty();
 }

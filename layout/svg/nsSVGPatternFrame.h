@@ -81,9 +81,7 @@ public:
 
 protected:
   // Internal methods for handling referenced patterns
-  class AutoPatternReferencer;
   nsSVGPatternFrame* GetReferencedPattern();
-  nsSVGPatternFrame* GetReferencedPatternIfNotInUse();
 
   // Accessors to lookup pattern attributes
   uint16_t GetEnumValue(uint32_t aIndex, nsIContent *aDefault);
@@ -148,6 +146,8 @@ private:
 protected:
   // This flag is used to detect loops in xlink:href processing
   bool                              mLoopFlag;
+  // Flag for AutoReferenceChainGuard while PaintPattern paints our children
+  bool                              mIsPaintingKids;
   bool                              mNoHRefURI;
 };
 
