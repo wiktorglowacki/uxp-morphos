@@ -22,6 +22,7 @@ extern "C" {
 #endif
 
 struct MorphOSTinyGL;
+struct BitMap;
 
 /* The smaller of the default public screen's width and height (the screen
  * browser windows open on, nsWindow.cpp), 0 without one. */
@@ -35,6 +36,9 @@ void MorphOSTinyGLDestroy(struct MorphOSTinyGL* aGL);
 /* 0 from a task other than the creating one. */
 int MorphOSTinyGLMakeCurrent(struct MorphOSTinyGL* aGL);
 int MorphOSTinyGLIsCurrent(const struct MorphOSTinyGL* aGL);
+/* The handle's backing 32-bit displayable BitMap and its side in pixels. */
+struct BitMap* MorphOSTinyGLBitMap(struct MorphOSTinyGL* aGL);
+int MorphOSTinyGLBitMapSide(struct MorphOSTinyGL* aGL);
 /* "glName" -> entry point or NULL; memoised, valid for every handle. */
 void* MorphOSTinyGLLookup(const char* aName);
 /* Releases every live handle of the calling task (contexts, then BitMaps),

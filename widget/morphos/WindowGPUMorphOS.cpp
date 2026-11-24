@@ -9,13 +9,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <utility>
 
 #include "DrawTargetSkia.h"
+#include "SourceSurfaceSkia.h"
 #include "gfxPlatform.h"
 #include "GrContext.h"
 #include "GrContextOptions.h"
 #include "gl/GrGLAssembleInterface.h"
 #include "gl/GrGLInterface.h"
+#include "gl/GrGLTypes.h"
 
 // SDK headers last: exec/types.h defines NULL/TRUE/FALSE. TinyGL is called
 // through its PPC-native table with our own base, so libGL's automatic
@@ -42,6 +45,16 @@ typedef const GLubyte* (*GetStringProc)(GLenum);
 typedef void (*GetIntegervProc)(GLenum, GLint*);
 typedef GLenum (*GetErrorProc)(void);
 typedef void (*FinishProc)(void);
+#ifdef XP_MORPHOS
+typedef void (*GenTexturesProc)(GLsizei, GLuint*);
+typedef void (*DeleteTexturesProc)(GLsizei, const GLuint*);
+typedef void (*BindTextureProc)(GLenum, GLuint);
+typedef void (*ActiveTextureProc)(GLenum);
+typedef void (*TexParameteriProc)(GLenum, GLenum, GLint);
+typedef void (*BindFramebufferProc)(GLenum, GLuint);
+typedef void (*CopyTexImage2DProc)(GLenum, GLint, GLenum, GLint, GLint,
+                                   GLsizei, GLsizei, GLint);
+#endif
 
 // Every TGLGetProcAddress entry point reads its context from this slot at
 // call time, so one resolved interface serves all contexts.
@@ -51,6 +64,16 @@ static GetStringProc sGetString;
 static GetIntegervProc sGetIntegerv;
 static GetErrorProc sGetError;
 static FinishProc sFinish;
+#ifdef XP_MORPHOS
+static GenTexturesProc sGenTextures;
+static DeleteTexturesProc sDeleteTextures;
+static BindTextureProc sBindTexture;
+static ActiveTextureProc sActiveTexture;
+static TexParameteriProc sTexParameteri;
+static BindFramebufferProc sBindFramebuffer;
+static CopyTexImage2DProc sCopyTexImage2D;
+static bool sVramCopyDisabled;
+#endif
 static const GrGLInterface* sInterface;
 static bool sNormalizeVersion;
 // Largest square render target this process has drawn into and read back.
@@ -396,6 +419,30 @@ ResolveBasics()
       TGLGetProcAddress(&sCurrent, "glFinish"));
     sGetString = reinterpret_cast<GetStringProc>(
       TGLGetProcAddress(&sCurrent, "glGetString"));
+#ifdef XP_MORPHOS
+    sGenTextures = reinterpret_cast<GenTexturesProc>(
+      TGLGetProcAddress(&sCurrent, "glGenTextures"));
+    sDeleteTextures = reinterpret_cast<DeleteTexturesProc>(
+      TGLGetProcAddress(&sCurrent, "glDeleteTextures"));
+    sBindTexture = reinterpret_cast<BindTextureProc>(
+      TGLGetProcAddress(&sCurrent, "glBindTexture"));
+    sActiveTexture = reinterpret_cast<ActiveTextureProc>(
+      TGLGetProcAddress(&sCurrent, "glActiveTexture"));
+    if (!sActiveTexture) {
+      sActiveTexture = reinterpret_cast<ActiveTextureProc>(
+        TGLGetProcAddress(&sCurrent, "glActiveTextureARB"));
+    }
+    sTexParameteri = reinterpret_cast<TexParameteriProc>(
+      TGLGetProcAddress(&sCurrent, "glTexParameteri"));
+    sBindFramebuffer = reinterpret_cast<BindFramebufferProc>(
+      TGLGetProcAddress(&sCurrent, "glBindFramebuffer"));
+    if (!sBindFramebuffer) {
+      sBindFramebuffer = reinterpret_cast<BindFramebufferProc>(
+        TGLGetProcAddress(&sCurrent, "glBindFramebufferEXT"));
+    }
+    sCopyTexImage2D = reinterpret_cast<CopyTexImage2DProc>(
+      TGLGetProcAddress(&sCurrent, "glCopyTexImage2D"));
+#endif
   }
   return sGetString && sGetIntegerv && sGetError && sFinish;
 }
@@ -404,9 +451,15 @@ WindowGPU::WindowGPU(const void* aOwner)
   : mOwner(aOwner)
   , mNext(nullptr)
   , mBitMap(nullptr)
+  , mWidth(0)
+  , mHeight(0)
   , mGL(nullptr)
   , mInitialized(false)
   , mGrContext(nullptr)
+#ifdef XP_MORPHOS
+  , mVramTex{}
+  , mVramTexTick(0)
+#endif
 {
 }
 
@@ -482,6 +535,8 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
       GetCyberMapAttr(mBitMap, CYBRMATTR_BPPIX) != 4) {
     return "off: no 32-bit displayable bitmap";
   }
+  mWidth = aWidth;
+  mHeight = aHeight;
 
   mGL = GLInit();
   if (!mGL) {
@@ -805,6 +860,16 @@ WindowGPU::~WindowGPU()
       mGrContext->releaseResourcesAndAbandonContext();
       mGrContext->unref();
     }
+#ifdef XP_MORPHOS
+    if (mInitialized && sDeleteTextures) {
+      for (int i = 0; i < kVramTexSlots; ++i) {
+        if (mVramTex[i].tex) {
+          sDeleteTextures(1, &mVramTex[i].tex);
+          mVramTex[i].tex = 0;
+        }
+      }
+    }
+#endif
     if (mInitialized) {
       if (sFinish) {
         sFinish();
@@ -832,8 +897,242 @@ WindowGPU::Finish()
   // GL ordering ends at glFinish; graphics.library's blit is a different
   // queue, so WaitBlit would not cover the 3D engine.
   sCurrent = mGL;
+#ifdef XP_MORPHOS
+  if (mGrContext && !mGrContext->abandoned()) {
+    for (int i = 0; i < kVramTexSlots; ++i) {
+      if (mVramTex[i].pendingFlush) {
+        mGrContext->flush();
+        sCurrent = mGL;
+        break;
+      }
+    }
+  }
+#endif
   sFinish();
+#ifdef XP_MORPHOS
+  for (int i = 0; i < kVramTexSlots; ++i) {
+    mVramTex[i].pendingFlush = false;
+  }
+#endif
 }
+
+#ifdef XP_MORPHOS
+static bool
+HaveVramCopyProcs()
+{
+  return sGenTextures && sDeleteTextures && sBindTexture && sActiveTexture &&
+         sTexParameteri && sBindFramebuffer && sCopyTexImage2D && sGetError;
+}
+
+WindowGPU*
+WindowGPU::FindForDrawTarget(gfx::DrawTarget* aDT)
+{
+  if (!aDT || aDT->IsRecording() || aDT->IsDualDrawTarget() ||
+      aDT->IsTiledDrawTarget() ||
+      aDT->GetBackendType() != gfx::BackendType::SKIA ||
+      aDT->GetType() != gfx::DrawTargetType::HARDWARE_RASTER) {
+    return nullptr;
+  }
+  GrContext* dtGr = static_cast<gfx::DrawTargetSkia*>(aDT)->GetGrContext();
+  if (!dtGr) {
+    return nullptr;
+  }
+  for (WindowGPU* gpu = sLive; gpu; gpu = gpu->mNext) {
+    if (gpu->mGrContext == dtGr && !gpu->mGrContext->abandoned() &&
+        gpu->mGL && gpu->mInitialized && gpu->mWidth > 0 && gpu->mHeight > 0) {
+      return gpu;
+    }
+  }
+  return nullptr;
+}
+
+bool
+MorphOSGetSkiaGPUMaxBitMapSize(gfx::DrawTarget* aDT,
+                               int32_t* aOutW, int32_t* aOutH)
+{
+  if (sVramCopyDisabled || !aOutW || !aOutH || !HaveVramCopyProcs()) {
+    return false;
+  }
+  WindowGPU* gpu = WindowGPU::FindForDrawTarget(aDT);
+  if (!gpu) {
+    return false;
+  }
+  *aOutW = gpu->mWidth;
+  *aOutH = gpu->mHeight;
+  return true;
+}
+
+already_AddRefed<gfx::SourceSurface>
+MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
+                             int32_t aWidth, int32_t aHeight, bool aHasAlpha)
+{
+  if (sVramCopyDisabled || !aBitMap || aWidth <= 0 || aHeight <= 0 ||
+      (aWidth & 3) != 0 || !HaveVramCopyProcs()) {
+    return nullptr;
+  }
+  WindowGPU* gpu = WindowGPU::FindForDrawTarget(aDT);
+  if (!gpu || aWidth > gpu->mWidth || aHeight > gpu->mHeight) {
+    return nullptr;
+  }
+
+  gpu->MakeCurrent();
+  auto flushSlots = [&]() {
+    gpu->mGrContext->flush();
+    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+      gpu->mVramTex[i].pendingFlush = false;
+    }
+    gpu->MakeCurrent();
+  };
+
+  // Reuse a same-size texture slot to avoid TinyGL's fresh-texture allocation
+  // stall in glCopyTexImage2D; flush Skia before overwriting any pending slot.
+  WindowGPU::VramTexSlot* slot = nullptr;
+  for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+    WindowGPU::VramTexSlot& s = gpu->mVramTex[i];
+    if (s.tex && s.key == aBitMap && s.width == aWidth && s.height == aHeight &&
+        !s.pendingFlush) {
+      slot = &s;
+      break;
+    }
+  }
+  if (!slot) {
+    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+      WindowGPU::VramTexSlot& s = gpu->mVramTex[i];
+      if (s.tex && s.width == aWidth && s.height == aHeight && !s.pendingFlush) {
+        slot = &s;
+        break;
+      }
+    }
+  }
+  if (!slot) {
+    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+      WindowGPU::VramTexSlot& s = gpu->mVramTex[i];
+      if (s.tex && s.width == aWidth && s.height == aHeight && s.pendingFlush) {
+        if (!slot || s.key == aBitMap) {
+          slot = &s;
+          if (s.key == aBitMap) {
+            break;
+          }
+        }
+      }
+    }
+    if (slot) {
+      flushSlots();
+    }
+  }
+  bool deletedOldTex = false;
+  if (!slot) {
+    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+      if (!gpu->mVramTex[i].tex) {
+        slot = &gpu->mVramTex[i];
+        break;
+      }
+    }
+    if (!slot) {
+      for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+        WindowGPU::VramTexSlot& s = gpu->mVramTex[i];
+        if (!s.pendingFlush && (!slot || s.lastUse < slot->lastUse)) {
+          slot = &s;
+        }
+      }
+    }
+    if (!slot) {
+      flushSlots();
+      slot = &gpu->mVramTex[0];
+      for (int i = 1; i < WindowGPU::kVramTexSlots; ++i) {
+        if (gpu->mVramTex[i].lastUse < slot->lastUse) {
+          slot = &gpu->mVramTex[i];
+        }
+      }
+    }
+    if (slot->tex) {
+      sDeleteTextures(1, &slot->tex);
+      slot->tex = 0;
+      slot->width = 0;
+      slot->height = 0;
+      slot->key = nullptr;
+      deletedOldTex = true;
+    }
+  }
+
+  for (int i = 0; i < 16 && sGetError() != GL_NO_ERROR; ++i) {
+  }
+
+  bool created = false;
+  if (!slot->tex) {
+    GLuint newTex = 0;
+    sGenTextures(1, &newTex);
+    if (!newTex) {
+      if (deletedOldTex) {
+        gpu->mGrContext->resetContext(kTextureBinding_GrGLBackendState);
+      }
+      return nullptr;
+    }
+    slot->tex = newTex;
+    created = true;
+  }
+  sBindFramebuffer(GL_FRAMEBUFFER, 0);
+  sActiveTexture(GL_TEXTURE0);
+  sBindTexture(GL_TEXTURE_2D, slot->tex);
+  if (created) {
+    sTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    sTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    sTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    sTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
+  GLASetAttr(gpu->mGL, GLA_EXTERNAL_READBUFFER_BITMAP,
+             static_cast<unsigned int>(reinterpret_cast<IPTR>(aBitMap)));
+  sCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, aWidth, aHeight, 0);
+  GLASetAttr(gpu->mGL, GLA_EXTERNAL_READBUFFER_BITMAP, 0);
+  const GLenum err = sGetError();
+  gpu->mGrContext->resetContext(kRenderTarget_GrGLBackendState |
+                                kTextureBinding_GrGLBackendState);
+  if (err != GL_NO_ERROR) {
+    sDeleteTextures(1, &slot->tex);
+    *slot = {};
+    sVramCopyDisabled = true;
+    MorphOSTraceFile(kLog, "skia-gpu: vram-present glCopyTexImage2D failed "
+                     "(%dx%d, err=%#x), disabling VRAM WebGL import",
+                     (int)aWidth, (int)aHeight, (unsigned)err);
+    return nullptr;
+  }
+
+  slot->key = aBitMap;
+  slot->width = aWidth;
+  slot->height = aHeight;
+  slot->lastUse = ++gpu->mVramTexTick;
+  slot->pendingFlush = true;
+
+  GrBackendTextureDesc desc;
+  desc.fFlags = kNone_GrBackendTextureFlag;
+  desc.fOrigin = kBottomLeft_GrSurfaceOrigin;
+  desc.fWidth = aWidth;
+  desc.fHeight = aHeight;
+  desc.fConfig = kRGBA_8888_GrPixelConfig;
+  desc.fSampleCnt = 0;
+  GrGLTextureInfo texInfo;
+  texInfo.fTarget = GL_TEXTURE_2D;
+  texInfo.fID = slot->tex;
+  desc.fTextureHandle = reinterpret_cast<GrBackendObject>(&texInfo);
+
+  sk_sp<SkImage> img = SkImage::MakeFromTexture(
+    gpu->mGrContext, desc,
+    aHasAlpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType);
+  if (!img) {
+    slot->pendingFlush = false;
+    return nullptr;
+  }
+
+  RefPtr<gfx::SourceSurfaceSkia> surf = new gfx::SourceSurfaceSkia();
+  if (!surf->InitFromImage(std::move(img),
+                           aHasAlpha ? gfx::SurfaceFormat::B8G8R8A8
+                                     : gfx::SurfaceFormat::B8G8R8X8)) {
+    slot->pendingFlush = false;
+    return nullptr;
+  }
+  return surf.forget();
+}
+#endif
 
 } // namespace widget
 } // namespace mozilla

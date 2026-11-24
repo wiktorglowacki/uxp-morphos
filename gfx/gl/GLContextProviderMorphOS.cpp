@@ -41,6 +41,7 @@
 #include <unistd.h>
 
 #include "GLContext.h"
+#include "SharedSurface.h"
 #include "TinyGLMorphOS.h"
 #include "mozilla/ArrayUtils.h"
 #include "mozilla/Preferences.h"
@@ -140,7 +141,10 @@ typedef void (GLAPIENTRY *ShaderSourceProc)(GLuint, GLsizei, const GLchar* const
 typedef void (GLAPIENTRY *ProgramProc)(GLuint);
 typedef void (GLAPIENTRY *AttachShaderProc)(GLuint, GLuint);
 typedef GLuint (GLAPIENTRY *CreateShaderProc)(GLenum);
+typedef GLuint (GLAPIENTRY *CreateProgramProc)();
+typedef void (GLAPIENTRY *BindAttribLocationProc)(GLuint, GLuint, const GLchar*);
 typedef void (GLAPIENTRY *PixelStoreiProc)(GLenum, GLint);
+typedef void (GLAPIENTRY *GetShaderivProc)(GLuint, GLenum, GLint*);
 typedef void (GLAPIENTRY *GetProgramivProc)(GLuint, GLenum, GLint*);
 typedef void (GLAPIENTRY *GetProgramInfoLogProc)(GLuint, GLsizei, GLsizei*, GLchar*);
 typedef GLint (GLAPIENTRY *GetUniformLocationProc)(GLuint, const GLchar*);
@@ -211,6 +215,9 @@ static AttachShaderProc sAttachShader;
 static AttachShaderProc sDetachShader;
 static ProgramProc sDeleteShader;
 static CreateShaderProc sCreateShader;
+static CreateProgramProc sCreateProgram;
+static BindAttribLocationProc sBindAttribLocation;
+static GetShaderivProc sGetShaderiv;
 static PixelStoreiProc sPixelStorei;
 
 // ---------------------------------------------------------------------------
@@ -1320,6 +1327,10 @@ struct TinyGLShim {
     GLuint scratchIndices = 0;
     GLuint scratchConstants = 0;
     size_t constantsBytes = 0;  // of the draw in progress
+    // Internal fullscreen quad blit for zero-readback VRAM presentation.
+    GLuint blitProg = 0;
+    GLuint blitVBO = 0;
+    bool blitFailed = false;
     uint8_t* scratch = nullptr;
     size_t scratchSize = 0;
     uint32_t* indexScratch = nullptr;
@@ -1748,6 +1759,9 @@ UNIFORM_WRAPPERS(UNIFORM_DEFINE)
     X("glDetachShader", "glDetachObjectARB", sDetachShader) \
     X("glDeleteShader", "glDeleteObjectARB", sDeleteShader) \
     X("glCreateShader", "glCreateShaderObjectARB", sCreateShader) \
+    X("glCreateProgram", "glCreateProgramObjectARB", sCreateProgram) \
+    X("glBindAttribLocation", "glBindAttribLocationARB", sBindAttribLocation) \
+    X("glGetShaderiv", nullptr, sGetShaderiv) \
     X("glPixelStorei", nullptr, sPixelStorei)
 
 struct Real { const char* name; const char* alt; PRFuncPtr* real; };
@@ -5023,8 +5037,13 @@ public:
                 mShim.ReleaseWideVBO(entry.second);
             }
             GLuint scratch[] = { mShim.scratchVertices, mShim.scratchIndices,
-                                 mShim.scratchConstants };
-            sDeleteBuffers(3, scratch);
+                                 mShim.scratchConstants, mShim.blitVBO };
+            sDeleteBuffers(4, scratch);
+            mShim.blitVBO = 0;
+            if (mShim.blitProg) {
+                sDeleteProgram(mShim.blitProg);
+                mShim.blitProg = 0;
+            }
         }
         // Frees the screen buffer's GL objects with this context current.
         MarkDestroyed();
@@ -5565,6 +5584,275 @@ GLContext*
 GLContextProviderMorphOS::GetGlobalContext()
 {
     return nullptr;
+}
+
+bool
+MorphOSWebGLBlitToBitMap(GLContext* aGL, SharedSurface* aFrontbuffer,
+                         int32_t aMaxW, int32_t aMaxH,
+                         struct BitMap** aOutBitMap,
+                         int32_t* aOutW, int32_t* aOutH)
+{
+    if (!aGL || aGL->GetContextType() != GLContextType::MorphOS ||
+        gMorphOSWebGLStalled || !aFrontbuffer ||
+        aFrontbuffer->mAttachType != AttachmentType::GLTexture ||
+        aFrontbuffer->ProdTextureTarget() != LOCAL_GL_TEXTURE_2D ||
+        aFrontbuffer->ProdTexture() == 0 ||
+        aMaxW <= 0 || aMaxH <= 0 ||
+        !aOutBitMap || !aOutW || !aOutH) {
+        return false;
+    }
+    if (!aGL->MakeCurrent()) {
+        return false;
+    }
+    TinyGLShim* s = sShim;
+    MorphOSTinyGL* tgl = sShimGL;
+    if (!s || !tgl || s->blitFailed || gMorphOSWebGLStalled) {
+        return false;
+    }
+    struct BitMap* bm = MorphOSTinyGLBitMap(tgl);
+    const int bmSide = MorphOSTinyGLBitMapSide(tgl);
+    if (!bm || bmSide <= 0) {
+        return false;
+    }
+    int32_t copyW = std::min<int32_t>(aFrontbuffer->mSize.width,
+                                      std::min<int32_t>(aMaxW, bmSide));
+    const int32_t copyH = std::min<int32_t>(aFrontbuffer->mSize.height,
+                                            std::min<int32_t>(aMaxH, bmSide));
+    // TinyGL glCopyTexImage2D from GLA_EXTERNAL_READBUFFER_BITMAP shears
+    // diagonally unless width is a multiple of 4 pixels.
+    copyW &= ~int32_t(3);
+    if (copyW <= 0 || copyH <= 0) {
+        return false;
+    }
+
+    s->DeferPending("vram present");
+
+    if (!s->blitProg || !s->blitVBO) {
+        static const char kVertSrc[] =
+            "attribute vec2 a_vertex;\n"
+            "varying vec2 v_texCoord;\n"
+            "void main() {\n"
+            "  v_texCoord = a_vertex * 0.5 + 0.5;\n"
+            "  gl_Position = vec4(a_vertex, 0.0, 1.0);\n"
+            "}\n";
+        static const char kFragSrc[] =
+            "uniform sampler2D u_texture;\n"
+            "varying vec2 v_texCoord;\n"
+            "void main() {\n"
+            "  gl_FragColor = texture2D(u_texture, v_texCoord);\n"
+            "}\n";
+        if (!s->blitProg) {
+            GLuint vs = sCreateShader(LOCAL_GL_VERTEX_SHADER);
+            GLuint fs = sCreateShader(LOCAL_GL_FRAGMENT_SHADER);
+            GLuint prog = sCreateProgram();
+            GLint vsOk = 0, fsOk = 0, linked = 0;
+            if (vs && fs && prog) {
+                const GLchar* vSrc = kVertSrc;
+                const GLchar* fSrc = kFragSrc;
+                sShaderSource(vs, 1, &vSrc, nullptr);
+                sCompileShader(vs);
+                sGetShaderiv(vs, LOCAL_GL_COMPILE_STATUS, &vsOk);
+                sShaderSource(fs, 1, &fSrc, nullptr);
+                sCompileShader(fs);
+                sGetShaderiv(fs, LOCAL_GL_COMPILE_STATUS, &fsOk);
+                if (vsOk && fsOk) {
+                    sAttachShader(prog, vs);
+                    sAttachShader(prog, fs);
+                    sBindAttribLocation(prog, 0, "a_vertex");
+                    sLinkProgram(prog);
+                    sGetProgramiv(prog, LOCAL_GL_LINK_STATUS, &linked);
+                }
+            }
+            if (vs) {
+                sDeleteShader(vs);
+            }
+            if (fs) {
+                sDeleteShader(fs);
+            }
+            if (!linked) {
+                if (prog) {
+                    sDeleteProgram(prog);
+                }
+                DrainErrors();
+                s->blitFailed = true;
+                MorphOSTraceFile(kLog, "webgl: vram-present blit program link failed "
+                                 "(vs=%d fs=%d), falling back to readback",
+                                 (int)vsOk, (int)fsOk);
+                return false;
+            }
+            const GLint loc = sGetUniformLocation(prog, "u_texture");
+            if (loc >= 0) {
+                sUseProgram(prog);
+                sUniform1i(loc, 0);
+                sUseProgram(s->program);
+            }
+            s->blitProg = prog;
+            DrainErrors();
+        }
+        if (!s->blitVBO) {
+            static const GLfloat kQuad[12] = {
+                -1.0f, -1.0f,  1.0f, -1.0f, -1.0f,  1.0f,
+                -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,  1.0f
+            };
+            GLuint vbo = 0;
+            sGenBuffers(1, &vbo);
+            if (!vbo) {
+                DrainErrors();
+                s->blitFailed = true;
+                MorphOSTraceFile(kLog, "webgl: vram-present VBO creation failed, "
+                                 "falling back to readback");
+                return false;
+            }
+            sBindBuffer(LOCAL_GL_ARRAY_BUFFER, vbo);
+            sBufferData(LOCAL_GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, LOCAL_GL_STATIC_DRAW);
+            sBindBuffer(LOCAL_GL_ARRAY_BUFFER, s->arrayBuffer);
+            if (sGetError() != LOCAL_GL_NO_ERROR) {
+                sDeleteBuffers(1, &vbo);
+                DrainErrors();
+                s->blitFailed = true;
+                MorphOSTraceFile(kLog, "webgl: vram-present VBO upload failed, "
+                                 "falling back to readback");
+                return false;
+            }
+            s->blitVBO = vbo;
+        }
+        DrainErrors();
+    }
+
+    const bool needsAcquire = !aFrontbuffer->IsProducerAcquired();
+    if (needsAcquire) {
+        aFrontbuffer->ProducerReadAcquire();
+    }
+
+    GLint prevViewport[4] = { s->viewport[0], s->viewport[1],
+                              s->viewport[2], s->viewport[3] };
+    sGetIntegerv(LOCAL_GL_VIEWPORT, prevViewport);
+    realGLboolean prevColorMask[4] = { 1, 1, 1, 1 };
+    sGetBooleanv(LOCAL_GL_COLOR_WRITEMASK, prevColorMask);
+    const realGLboolean prevBlend = sIsEnabled(LOCAL_GL_BLEND);
+    const realGLboolean prevDepth = sIsEnabled(LOCAL_GL_DEPTH_TEST);
+    const realGLboolean prevCull = sIsEnabled(LOCAL_GL_CULL_FACE);
+    sActiveTexture(LOCAL_GL_TEXTURE0);
+    GLint prevTex0 = GLint(s->tex2D[0]);
+    sGetIntegerv(LOCAL_GL_TEXTURE_BINDING_2D, &prevTex0);
+    DrainErrors();
+
+    sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
+    sViewport(0, 0, copyW, copyH);
+    sDisable(LOCAL_GL_SCISSOR_TEST);
+    sDisable(LOCAL_GL_BLEND);
+    sDisable(LOCAL_GL_DEPTH_TEST);
+    sDisable(LOCAL_GL_CULL_FACE);
+    sDisable(LOCAL_GL_STENCIL_TEST);
+    sColorMask(1, 1, 1, 1);
+    sUseProgram(s->blitProg);
+    sActiveTexture(LOCAL_GL_TEXTURE0);
+    sBindTexture(LOCAL_GL_TEXTURE_2D, aFrontbuffer->ProdTexture());
+    const GLint filter = (copyW != aFrontbuffer->mSize.width ||
+                          copyH != aFrontbuffer->mSize.height)
+                         ? LOCAL_GL_LINEAR : LOCAL_GL_NEAREST;
+    sTexParameteri(LOCAL_GL_TEXTURE_2D, LOCAL_GL_TEXTURE_MIN_FILTER, filter);
+    sTexParameteri(LOCAL_GL_TEXTURE_2D, LOCAL_GL_TEXTURE_MAG_FILTER, filter);
+    sTexParameteri(LOCAL_GL_TEXTURE_2D, LOCAL_GL_TEXTURE_WRAP_S, LOCAL_GL_CLAMP_TO_EDGE);
+    sTexParameteri(LOCAL_GL_TEXTURE_2D, LOCAL_GL_TEXTURE_WRAP_T, LOCAL_GL_CLAMP_TO_EDGE);
+
+    const uint16_t disabledAttribs = s->enabledMask & ~uint16_t(1u);
+    for (GLuint i = 1; i < kMaxAttribs; ++i) {
+        if (disabledAttribs & uint16_t(1u << i)) {
+            sDisableVertexAttribArray(i);
+        }
+    }
+    sBindBuffer(LOCAL_GL_ARRAY_BUFFER, s->blitVBO);
+    sEnableVertexAttribArray(0);
+    sVertexAttribPointer(0, 2, LOCAL_GL_FLOAT, 0, 0, nullptr);
+    sDrawArrays(LOCAL_GL_TRIANGLES, 0, 6);
+    const GLenum drawErr = sGetError();
+    Finish("vram present");
+    s->drawsSinceRead = 0;
+
+    if (!gMorphOSWebGLStalled) {
+        for (GLuint i = 1; i < kMaxAttribs; ++i) {
+            if (disabledAttribs & uint16_t(1u << i)) {
+                sEnableVertexAttribArray(i);
+            }
+        }
+        const Attrib& a0 = s->attribs[0];
+        if (a0.buffer) {
+            sBindBuffer(LOCAL_GL_ARRAY_BUFFER, a0.buffer);
+            sVertexAttribPointer(0, a0.size, a0.type, a0.normalized, a0.stride,
+                                 reinterpret_cast<const GLvoid*>(a0.offset));
+        }
+        if (!a0.enabled) {
+            sDisableVertexAttribArray(0);
+        }
+        sBindBuffer(LOCAL_GL_ARRAY_BUFFER, s->arrayBuffer);
+        sActiveTexture(LOCAL_GL_TEXTURE0);
+        sBindTexture(LOCAL_GL_TEXTURE_2D, GLuint(prevTex0));
+        if (s->activeUnit != 0) {
+            sActiveTexture(LOCAL_GL_TEXTURE0 + s->activeUnit);
+        }
+        sUseProgram(s->program);
+        sColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+        if (prevBlend) {
+            sEnable(LOCAL_GL_BLEND);
+        }
+        if (prevDepth) {
+            sEnable(LOCAL_GL_DEPTH_TEST);
+        }
+        if (prevCull) {
+            sEnable(LOCAL_GL_CULL_FACE);
+        }
+        sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, s->drawFB);
+        sViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        const bool wasClipped = s->driverScissorClipped;
+        s->driverScissorClipped = false;
+        if (s->scissorTest) {
+            sEnable(LOCAL_GL_SCISSOR_TEST);
+        } else {
+            sDisable(LOCAL_GL_SCISSOR_TEST);
+        }
+        if (s->scissorSet && (s->scissorTest || wasClipped)) {
+            SendFlippedScissor(*s, s->scissor);
+        } else if (wasClipped) {
+            const GLint side = MaxDrawingBufferSide();
+            sScissor(0, 0, side, side);
+            s->sentScissor[0] = 0;
+            s->sentScissor[1] = 0;
+            s->sentScissor[2] = side;
+            s->sentScissor[3] = side;
+        }
+        DrainErrors();
+    }
+
+    if (needsAcquire) {
+        aFrontbuffer->ProducerReadRelease();
+    }
+
+    if (drawErr != LOCAL_GL_NO_ERROR || gMorphOSWebGLStalled) {
+        DrainErrors();
+        s->blitFailed = true;
+        static bool sLoggedVramFail = false;
+        if (!sLoggedVramFail) {
+            sLoggedVramFail = true;
+            MorphOSTraceFile(kLog, "webgl: vram-present blit failed (err=%#x stalled=%d), "
+                             "falling back to readback",
+                             (unsigned)drawErr, gMorphOSWebGLStalled);
+        }
+        return false;
+    }
+
+    static bool sLoggedVramActive = false;
+    if (sTrace && !sLoggedVramActive) {
+        sLoggedVramActive = true;
+        MorphOSTraceFile(kLog, "webgl: vram-present active (%dx%d -> %dx%d via BitMap)",
+                         (int)aFrontbuffer->mSize.width,
+                         (int)aFrontbuffer->mSize.height,
+                         (int)copyW, (int)copyH);
+    }
+    *aOutBitMap = bm;
+    *aOutW = copyW;
+    *aOutH = copyH;
+    return true;
 }
 
 void

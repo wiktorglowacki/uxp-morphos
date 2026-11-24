@@ -28,6 +28,7 @@ struct MorphOSTinyGL {
     GLContext* context;
     struct BitMap* bitmap;
     struct Task* task;
+    int side;
     int initialized;
     struct MorphOSTinyGL* next;  /* on sLive while it holds driver resources */
 };
@@ -87,6 +88,18 @@ MorphOSTinyGLIsCurrent(const struct MorphOSTinyGL* aGL)
     return aGL && aGL->context && sSlot == aGL->context && aGL->task == FindTask(NULL);
 }
 
+struct BitMap*
+MorphOSTinyGLBitMap(struct MorphOSTinyGL* aGL)
+{
+    return aGL ? aGL->bitmap : NULL;
+}
+
+int
+MorphOSTinyGLBitMapSide(struct MorphOSTinyGL* aGL)
+{
+    return aGL && aGL->bitmap ? aGL->side : 0;
+}
+
 static void
 ReleaseContext(struct MorphOSTinyGL* aGL)
 {
@@ -117,6 +130,7 @@ ReleaseBitMap(struct MorphOSTinyGL* aGL)
         WaitBlit();
         FreeBitMap(aGL->bitmap);
         aGL->bitmap = NULL;
+        aGL->side = 0;
     }
 }
 
@@ -288,6 +302,7 @@ MorphOSTinyGLCreate(int aSide, const char** aFailure)
         *aFailure = "no 32-bit displayable bitmap";
         goto fail;
     }
+    gl->side = aSide;
 
     gl->context = GLInit();
     if (!gl->context) {
