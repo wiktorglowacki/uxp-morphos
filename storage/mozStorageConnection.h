@@ -22,6 +22,7 @@
 #include "mozIStorageCompletionCallback.h"
 
 #include "nsIMutableArray.h"
+#include "mozilla/Atomics.h"
 #include "mozilla/Attributes.h"
 
 #include "sqlite3.h"
@@ -233,11 +234,35 @@ public:
    */
   bool isClosed();
 
+  /**
+   * Same as isClosed(), for a caller that already holds
+   * sharedAsyncExecutionMutex.  aProofOfLock exists only to document that.
+   */
+  bool isClosed(MutexAutoLock& aProofOfLock);
+
+  /**
+   * False when the calling thread must not use the connection any more: the
+   * connection is closed, or this is the thread that opened it and Close() or
+   * AsyncClose() has already been called there (mDBConn is null), even though
+   * the async thread may not have closed the database yet.  Takes no lock, so
+   * it may be called with sharedDBMutex or SQLite's connection mutex held
+   * (bug 1371945).
+   */
+  bool isConnectionReadyOnThisThread();
+
   nsresult initializeClone(Connection *aClone, bool aReadOnly);
 
 private:
   ~Connection();
   nsresult initializeInternal();
+
+  /**
+   * Closes a connection whose opening failed: unpublishes mDBConn under
+   * sharedAsyncExecutionMutex (as setClosedState() does), then closes the
+   * handle and forgets its mutex (as internalClose() does).
+   * Returns aSrv converted.
+   */
+  nsresult closeFailedOpen(int aSrv);
 
   /**
    * Sets the database into a closed state so no further actions can be
@@ -338,7 +363,7 @@ private:
    * This variable should be accessed while holding the
    * sharedAsyncExecutionMutex.
    */
-  bool mConnectionClosed;
+  Atomic<bool> mConnectionClosed;
 
   /**
    * Tracks if we have a transaction in progress or not.  Access protected by

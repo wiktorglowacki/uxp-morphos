@@ -49,6 +49,14 @@ public:
     mMutex = aMutex;
   }
 
+  /**
+   * After a connection has been successfully closed, its mutex is a dangling
+   * pointer, and as such it should be destroyed.
+   */
+  void destroy() {
+    mMutex = NULL;
+  }
+
 #if !defined(DEBUG)
   /**
    * Acquires the mutex.

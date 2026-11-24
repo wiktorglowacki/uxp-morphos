@@ -8,9 +8,15 @@ NO_VISIBILITY_FLAGS = True
 # We allow warnings for third-party code that can be updated from upstream.
 ALLOW_COMPILER_WARNINGS = True
 
-GeckoSharedLibrary('sqlite', linkage=None, mozglue='library')
-SHARED_LIBRARY_NAME = 'mozsqlite3'
-SYMBOLS_FILE = 'sqlite.symbols'
+# MorphOS has no shared-object glibc: sqlite must be statically linked
+# into the consumers (the folded/xul model); the DSO link pulls crt0 and
+# cannot resolve the compat layer.
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    Library('sqlite')
+else:
+    GeckoSharedLibrary('sqlite', linkage=None, mozglue='library')
+    SHARED_LIBRARY_NAME = 'mozsqlite3'
+    SYMBOLS_FILE = 'sqlite.symbols'
 
 EXPORTS += ['sqlite3.h']
 SOURCES += ['sqlite3.c']
@@ -36,6 +42,14 @@ for var in ('SQLITE_SECURE_DELETE',
 
 DEFINES['SQLITE_DEFAULT_PAGE_SIZE'] = 32768
 DEFINES['SQLITE_MAX_DEFAULT_PAGE_SIZE'] = 32768
+
+# MorphOS libnix has getpagesize() but no sysconf(_SC_PAGESIZE); sqlite's
+# _BSD_SOURCE path selects getpagesize().
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    DEFINES['_BSD_SOURCE'] = 1
+    # An open file cannot be deleted on MorphOS, so the unix "unlink right
+    # after open" idiom left every etilqs_* temp file (12 MB each) behind.
+    DEFINES['SQLITE_UNLINK_AFTER_CLOSE'] = 1
 
 # -DSQLITE_WIN32_GETVERSIONEX=0 avoids using deprecated functions.
 # SQLite will just assume we are running on NT kinds of Windows. That's fine

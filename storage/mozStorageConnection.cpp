@@ -615,8 +615,8 @@ Connection::initialize()
   // in memory database requested, sqlite uses a magic file name
   int srv = ::sqlite3_open_v2(":memory:", &mDBConn, mFlags, nullptr);
   if (srv != SQLITE_OK) {
-    mDBConn = nullptr;
-    return convertResultCode(srv);
+    // sqlite3_open_v2() hands out a handle even on failure; it must be closed.
+    return closeFailedOpen(srv);
   }
 
   // Do not set mDatabaseFile or mFileURL here since this is a "memory"
@@ -652,8 +652,8 @@ Connection::initialize(nsIFile *aDatabaseFile)
   int srv = ::sqlite3_open_v2(NS_ConvertUTF16toUTF8(path).get(), &mDBConn,
                               mFlags, vfs);
   if (srv != SQLITE_OK) {
-    mDBConn = nullptr;
-    return convertResultCode(srv);
+    // sqlite3_open_v2() hands out a handle even on failure; it must be closed.
+    return closeFailedOpen(srv);
   }
 
   // Do not set mFileURL here since this is database does not have an associated
@@ -684,8 +684,8 @@ Connection::initialize(nsIFileURL *aFileURL)
 
   int srv = ::sqlite3_open_v2(spec.get(), &mDBConn, mFlags, nullptr);
   if (srv != SQLITE_OK) {
-    mDBConn = nullptr;
-    return convertResultCode(srv);
+    // sqlite3_open_v2() hands out a handle even on failure; it must be closed.
+    return closeFailedOpen(srv);
   }
 
   // Set both mDatabaseFile and mFileURL here.
@@ -696,6 +696,20 @@ Connection::initialize(nsIFileURL *aFileURL)
   NS_ENSURE_SUCCESS(rv, rv);
 
   return NS_OK;
+}
+
+nsresult
+Connection::closeFailedOpen(int aSrv)
+{
+  sqlite3 *conn = mDBConn;
+  {
+    MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+    mDBConn = nullptr;
+  }
+  // sqlite3_close(nullptr) is a no-op.
+  ::sqlite3_close(conn);
+  sharedDBMutex.destroy();
+  return convertResultCode(aSrv);
 }
 
 nsresult
@@ -730,9 +744,7 @@ Connection::initializeInternal()
   cacheSizeQuery.AppendInt(-MAX_CACHE_SIZE_KIBIBYTES);
   int srv = executeSql(mDBConn, cacheSizeQuery.get());
   if (srv != SQLITE_OK) {
-    ::sqlite3_close(mDBConn);
-    mDBConn = nullptr;
-    return convertResultCode(srv);
+    return closeFailedOpen(srv);
   }
 
 #if defined(MOZ_MEMORY_TEMP_STORE_PRAGMA)
@@ -742,17 +754,13 @@ Connection::initializeInternal()
   // Register our built-in SQL functions.
   srv = registerFunctions(mDBConn);
   if (srv != SQLITE_OK) {
-    ::sqlite3_close(mDBConn);
-    mDBConn = nullptr;
-    return convertResultCode(srv);
+    return closeFailedOpen(srv);
   }
 
   // Register our built-in SQL collating sequences.
   srv = registerCollations(mDBConn, mStorageService);
   if (srv != SQLITE_OK) {
-    ::sqlite3_close(mDBConn);
-    mDBConn = nullptr;
-    return convertResultCode(srv);
+    return closeFailedOpen(srv);
   }
 
   // Set the synchronous PRAGMA, according to the preference.
@@ -881,11 +889,12 @@ Connection::setClosedState()
     MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
     NS_ENSURE_FALSE(mAsyncExecutionThreadShuttingDown, NS_ERROR_UNEXPECTED);
     mAsyncExecutionThreadShuttingDown = true;
-  }
 
-  // Set the property to null before closing the connection, otherwise the other
-  // functions in the module may try to use the connection after it is closed.
-  mDBConn = nullptr;
+    // Set the property to null before closing the connection, otherwise the other
+    // functions in the module may try to use the connection after it is closed.
+    // Under the mutex, so Service::CollectReports() can check it safely.
+    mDBConn = nullptr;
+  }
 
   return NS_OK;
 }
@@ -911,6 +920,28 @@ bool
 Connection::isClosed()
 {
   MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+  return mConnectionClosed;
+}
+
+bool
+Connection::isConnectionReadyOnThisThread()
+{
+  if (mConnectionClosed) {
+    return false;
+  }
+  // mDBConn is written on the opener thread (setClosedState() nulls it when
+  // Close() or AsyncClose() starts), so it is only read there.  On that thread
+  // a null mDBConn means the close has begun: a cached statement must not be
+  // stepped or prepared while the async thread finalizes it in internalClose().
+  bool onOpenerThread = false;
+  (void)threadOpenedOn->IsOnCurrentThread(&onOpenerThread);
+  return !onOpenerThread || mDBConn;
+}
+
+bool
+Connection::isClosed(MutexAutoLock& aProofOfLock)
+{
+  sharedAsyncExecutionMutex.AssertCurrentThreadOwns();
   return mConnectionClosed;
 }
 
@@ -969,51 +1000,58 @@ Connection::internalClose(sqlite3 *aNativeConnection)
   int srv = sqlite3_close(aNativeConnection);
 
   if (srv == SQLITE_BUSY) {
-    // We still have non-finalized statements. Finalize them.
-
-    sqlite3_stmt *stmt = nullptr;
-    while ((stmt = ::sqlite3_next_stmt(aNativeConnection, stmt))) {
-      MOZ_LOG(gStorageLog, LogLevel::Debug,
-             ("Auto-finalizing SQL statement '%s' (%x)",
-              ::sqlite3_sql(stmt),
-              stmt));
-
-#ifdef DEBUG
-      char *msg = ::PR_smprintf("SQL statement '%s' (%x) should have been finalized before closing the connection",
-                                ::sqlite3_sql(stmt),
-                                stmt);
-      NS_WARNING(msg);
-      ::PR_smprintf_free(msg);
-      msg = nullptr;
-#endif // DEBUG
-
-      srv = ::sqlite3_finalize(stmt);
+    {
+      // Nothing else should change the connection or statements status until we
+      // are done here.
+      SQLiteMutexAutoLock lockedScope(sharedDBMutex);
+      // We still have non-finalized statements. Finalize them.
+      sqlite3_stmt *stmt = nullptr;
+      while ((stmt = ::sqlite3_next_stmt(aNativeConnection, stmt))) {
+        MOZ_LOG(gStorageLog, LogLevel::Debug,
+               ("Auto-finalizing SQL statement '%s' (%x)",
+                ::sqlite3_sql(stmt),
+                stmt));
 
 #ifdef DEBUG
-      if (srv != SQLITE_OK) {
-        msg = ::PR_smprintf("Could not finalize SQL statement '%s' (%x)",
-                            ::sqlite3_sql(stmt),
-                            stmt);
+        char *msg = ::PR_smprintf("SQL statement '%s' (%x) should have been finalized before closing the connection",
+                                  ::sqlite3_sql(stmt),
+                                  stmt);
         NS_WARNING(msg);
         ::PR_smprintf_free(msg);
         msg = nullptr;
-      }
 #endif // DEBUG
 
-      // Ensure that the loop continues properly, whether closing has succeeded
-      // or not.
-      if (srv == SQLITE_OK) {
-        stmt = nullptr;
+        srv = ::sqlite3_finalize(stmt);
+
+#ifdef DEBUG
+        if (srv != SQLITE_OK) {
+          msg = ::PR_smprintf("Could not finalize SQL statement (%x)",
+                              stmt);
+          NS_WARNING(msg);
+          ::PR_smprintf_free(msg);
+          msg = nullptr;
+        }
+#endif // DEBUG
+
+        // Ensure that the loop continues properly, whether closing has succeeded
+        // or not.
+        if (srv == SQLITE_OK) {
+          stmt = nullptr;
+        }
       }
+      // Scope exiting will unlock the mutex before we invoke sqlite3_close()
+      // again, since Sqlite will try to acquire it.
     }
 
     // Now that all statements have been finalized, we
     // should be able to close.
     srv = ::sqlite3_close(aNativeConnection);
-
   }
 
-  if (srv != SQLITE_OK) {
+  if (srv == SQLITE_OK) {
+    // The SQLite mutex is freed with the connection.
+    sharedDBMutex.destroy();
+  } else {
     MOZ_ASSERT(srv == SQLITE_OK,
                "sqlite3_close failed. There are probably outstanding statements that are listed above!");
   }
@@ -1043,7 +1081,10 @@ Connection::stepStatement(sqlite3 *aNativeConnection, sqlite3_stmt *aStatement)
   // sqlite3_close().  This usually happens when other tasks using cached
   // statements are asynchronously scheduled for execution and any of them ends
   // up after asyncClose. See bug 728653 for details.
-  if (isClosed())
+  // No sharedAsyncExecutionMutex here: callers may hold sharedDBMutex, and
+  // Statement::internalFinalize takes the two in the other order
+  // (bug 1371945).
+  if (!isConnectionReadyOnThisThread())
     return SQLITE_MISUSE;
 
   (void)::sqlite3_extended_result_codes(aNativeConnection, 1);
@@ -1077,7 +1118,10 @@ Connection::prepareStatement(sqlite3 *aNativeConnection, const nsCString &aSQL,
 {
   // We should not even try to prepare statements after the connection has
   // been closed.
-  if (isClosed())
+  // No sharedAsyncExecutionMutex here: callers may hold sharedDBMutex, and
+  // Statement::internalFinalize takes the two in the other order
+  // (bug 1371945).
+  if (!isConnectionReadyOnThisThread())
     return SQLITE_MISUSE;
 
   bool checkedMainThread = false;
@@ -1134,7 +1178,10 @@ Connection::prepareStatement(sqlite3 *aNativeConnection, const nsCString &aSQL,
 int
 Connection::executeSql(sqlite3 *aNativeConnection, const char *aSqlString)
 {
-  if (isClosed())
+  // No sharedAsyncExecutionMutex here: callers may hold sharedDBMutex, and
+  // Statement::internalFinalize takes the two in the other order
+  // (bug 1371945).
+  if (!isConnectionReadyOnThisThread())
     return SQLITE_MISUSE;
 
   TimeStamp startTime = TimeStamp::Now();
@@ -1352,8 +1399,17 @@ Connection::initializeClone(Connection* aClone, bool aReadOnly)
         nsCString path;
         rv = stmt->GetUTF8String(2, path);
         if (NS_SUCCEEDED(rv) && !path.IsEmpty()) {
-          rv = aClone->ExecuteSimpleSQL(NS_LITERAL_CSTRING("ATTACH DATABASE '") +
-            path + NS_LITERAL_CSTRING("' AS ") + name);
+          nsCOMPtr<mozIStorageStatement> attachStmt;
+          rv = aClone->CreateStatement(
+            NS_LITERAL_CSTRING("ATTACH DATABASE :path AS ") + name,
+            getter_AddRefs(attachStmt));
+          MOZ_ASSERT(NS_SUCCEEDED(rv));
+          if (NS_SUCCEEDED(rv)) {
+            rv = attachStmt->BindUTF8StringByName(NS_LITERAL_CSTRING("path"),
+                                                  path);
+            MOZ_ASSERT(NS_SUCCEEDED(rv));
+            rv = attachStmt->Execute();
+          }
           MOZ_ASSERT(NS_SUCCEEDED(rv), "couldn't re-attach database to cloned connection");
         }
       }

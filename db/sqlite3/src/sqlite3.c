@@ -39276,7 +39276,13 @@ static struct unix_syscall {
   { "open",         (sqlite3_syscall_ptr)posixOpen,  0  },
 #define osOpen      ((int(*)(const char*,int,int))aSyscall[0].pCurrent)
 
+#if defined(XP_MORPHOS)
+  /* Drops this fd's fcntl() records under the compat record lock: a plain
+  ** close() raced RecordFcntl() on another thread (mfbt/MorphOSCompat.c). */
+  { "close",        (sqlite3_syscall_ptr)MorphOS_close, 0  },
+#else
   { "close",        (sqlite3_syscall_ptr)close,      0  },
+#endif
 #define osClose     ((int(*)(int))aSyscall[1].pCurrent)
 
   { "access",       (sqlite3_syscall_ptr)access,     0  },
@@ -42169,6 +42175,18 @@ static int seekAndRead(unixFile *id, sqlite3_int64 offset, void *pBuf, int cnt){
     SimulateIOError( got = -1 );
 #else
     newOffset = lseek(id->h, offset, SEEK_SET);
+#if defined(XP_MORPHOS)
+    /* The MorphOS ram-handler rejects a seek beyond EOF with ESPIPE.  POSIX
+    ** allows it and a read there returns 0 bytes, which is what the pager
+    ** expects while it inspects an empty database it is about to create.
+    ** A read at or past EOF therefore reports a zero-length read. */
+    if( newOffset<0 && errno==ESPIPE && offset>0 ){
+      struct stat st;
+      if( fstat(id->h, &st)==0 && S_ISREG(st.st_mode) && offset>=st.st_size ){
+        return 0;
+      }
+    }
+#endif
     SimulateIOError( newOffset = -1 );
     if( newOffset<0 ){
       storeLastErrno((unixFile*)id, errno);
@@ -42298,6 +42316,18 @@ static int seekAndWriteFd(
 #else
   do{
     i64 iSeek = lseek(fd, iOff, SEEK_SET);
+#if defined(XP_MORPHOS)
+    /* Same ram-handler limitation as in seekAndRead(): seeking beyond EOF
+    ** fails with ESPIPE.  Extending the file to the requested offset is
+    ** exactly what a POSIX write past EOF would do (zero fill the gap). */
+    if( iSeek<0 && errno==ESPIPE && iOff>0 ){
+      struct stat st;
+      if( fstat(fd, &st)==0 && S_ISREG(st.st_mode) && iOff>st.st_size
+       && ftruncate(fd, (off_t)iOff)==0 ){
+        iSeek = lseek(fd, iOff, SEEK_SET);
+      }
+    }
+#endif
     SimulateIOError( iSeek = -1 );
     if( iSeek<0 ){
       rc = -1;
@@ -45562,6 +45592,44 @@ static int unixFullPathname(
 ){
   DbPath path;
   UNUSED_PARAMETER(pVfs);
+#if defined(XP_MORPHOS)
+  /* MorphOS absolute paths are "VOLUME:path" -- the volume name takes the
+  ** place of the leading '/' -- and getcwd() returns the volume name with a
+  ** trailing ':' ("Ram Disk:").  The POSIX normaliser below prepends '/'
+  ** to every element, so it would turn "RAM:pf/places.sqlite" into
+  ** "/Ram Disk:/RAM:pf/places.sqlite", which no MorphOS filesystem can
+  ** resolve; every profile database open failed with SQLITE_CANTOPEN.
+  ** SQLite's URI parser also leaves the leading '/' of file:///VOLUME:path.
+  ** Remove that URI slash from volume paths and join relative paths without
+  ** a leading slash.  (Port patch; see db/sqlite3/src/moz.build.) */
+  {
+    int nPath = (int)strlen(zPath);
+    const char* zVolume = zPath + (zPath[0]=='/');
+    const char* zColon = strchr(zVolume, ':');
+    const char* zSlash = strchr(zVolume, '/');
+    if( zColon && zColon>zVolume && (!zSlash || zColon<zSlash) ){
+      nPath = (int)strlen(zVolume);
+      if( nPath>=nOut ) return SQLITE_CANTOPEN_BKPT;
+      memcpy(zOut, zVolume, nPath+1);
+      return SQLITE_OK;
+    }
+    {
+      char zPwd[SQLITE_MAX_PATHLEN+2];
+      int nPwd;
+      if( osGetcwd(zPwd, sizeof(zPwd)-2)==0 ){
+        return unixLogError(SQLITE_CANTOPEN_BKPT, "getcwd", zPath);
+      }
+      nPwd = (int)strlen(zPwd);
+      if( nPwd+nPath+2>=nOut ) return SQLITE_CANTOPEN_BKPT;
+      memcpy(zOut, zPwd, nPwd);
+      if( nPwd>0 && zPwd[nPwd-1]!=':' && zPwd[nPwd-1]!='/' ){
+        zOut[nPwd++] = '/';
+      }
+      memcpy(&zOut[nPwd], zPath, nPath+1);
+      return SQLITE_OK;
+    }
+  }
+#endif
   path.rc = 0;
   path.nUsed = 0;
   path.nSymlink = 0;
