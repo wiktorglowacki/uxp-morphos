@@ -150,7 +150,7 @@ nsCSSRuleProcessor::ClearSheets()
 nsCSSRuleProcessor::RulesMatching(ElementRuleProcessorData *aData)
 {
   if (RuleProcessorGroup* group = GetGroup(aData->mPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       processor->RulesMatching(aData);
     }
   }
@@ -160,7 +160,7 @@ nsCSSRuleProcessor::RulesMatching(ElementRuleProcessorData *aData)
 nsCSSRuleProcessor::RulesMatching(PseudoElementRuleProcessorData* aData)
 {
   if (RuleProcessorGroup* group = GetGroup(aData->mPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       processor->RulesMatching(aData);
     }
   }
@@ -170,7 +170,7 @@ nsCSSRuleProcessor::RulesMatching(PseudoElementRuleProcessorData* aData)
 nsCSSRuleProcessor::RulesMatching(AnonBoxRuleProcessorData* aData)
 {
   if (RuleProcessorGroup* group = GetGroup(aData->mPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       processor->RulesMatching(aData);
     }
   }
@@ -180,7 +180,7 @@ nsCSSRuleProcessor::RulesMatching(AnonBoxRuleProcessorData* aData)
 nsCSSRuleProcessor::RulesMatching(XULTreeRuleProcessorData* aData)
 {
   if (RuleProcessorGroup* group = GetGroup(aData->mPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       processor->RulesMatching(aData);
     }
   }
@@ -198,7 +198,7 @@ nsCSSRuleProcessor::HasStateDependentStyle(ElementDependentRuleProcessorData* aD
 
   nsRestyleHint hint = nsRestyleHint(0);
   if (RuleProcessorGroup* group = GetGroup(aData->mPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       CascadeLayerRuleProcessor* layerProcessor =
         static_cast<CascadeLayerRuleProcessor*>(processor.get());
       layerProcessor->HasStateDependentStyle(
@@ -230,7 +230,7 @@ nsCSSRuleProcessor::HasStateDependentStyle(PseudoElementStateRuleProcessorData* 
 nsCSSRuleProcessor::HasDocumentStateDependentStyle(StateRuleProcessorData* aData)
 {
   if (RuleProcessorGroup* group = GetGroup(aData->mPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       if (processor->HasDocumentStateDependentStyle(aData)) {
         return true;
       }
@@ -247,7 +247,7 @@ nsCSSRuleProcessor::HasAttributeDependentStyle(
 {
   AttributeEnumData data(aData, aRestyleHintDataResult);
   if (RuleProcessorGroup* group = GetGroup(aData->mPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       CascadeLayerRuleProcessor* layerProcessor =
         static_cast<CascadeLayerRuleProcessor*>(processor.get());
       layerProcessor->HasAttributeDependentStyle(
@@ -355,7 +355,7 @@ nsCSSRuleProcessor::AppendFontFaceRules(
                               nsTArray<nsFontFaceRuleContainer>& aArray)
 {
   if (RuleProcessorGroup* group = GetGroup(aPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       CascadeLayerRuleProcessor* layerProcessor =
         static_cast<CascadeLayerRuleProcessor*>(processor.get());
       if (!layerProcessor->AppendFontFaceRules(aPresContext, aArray)) {
@@ -374,7 +374,7 @@ nsCSSRuleProcessor::KeyframesRuleForName(nsPresContext* aPresContext,
   nsCSSKeyframesRule* rule = nullptr;
 
   if (RuleProcessorGroup* group = GetGroup(aPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       CascadeLayerRuleProcessor* layerProcessor =
         static_cast<CascadeLayerRuleProcessor*>(processor.get());
       if (nsCSSKeyframesRule* newRule =
@@ -393,7 +393,7 @@ nsCSSRuleProcessor::CounterStyleRuleForName(nsPresContext* aPresContext,
 {
   nsCSSCounterStyleRule* rule = nullptr;
   if (RuleProcessorGroup* group = GetGroup(aPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       CascadeLayerRuleProcessor* layerProcessor =
         static_cast<CascadeLayerRuleProcessor*>(processor.get());
       if (nsCSSCounterStyleRule* newRule =
@@ -412,7 +412,7 @@ nsCSSRuleProcessor::AppendPageRules(
                               nsTArray<nsCSSPageRule*>& aArray)
 {
   if (RuleProcessorGroup* group = GetGroup(aPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       CascadeLayerRuleProcessor* layerProcessor =
         static_cast<CascadeLayerRuleProcessor*>(processor.get());
       if (!layerProcessor->AppendPageRules(aPresContext, aArray)) {
@@ -430,7 +430,7 @@ nsCSSRuleProcessor::AppendFontFeatureValuesRules(
                               nsTArray<nsCSSFontFeatureValuesRule*>& aArray)
 {
   if (RuleProcessorGroup* group = GetGroup(aPresContext)) {
-    for (nsCOMPtr<nsIStyleRuleProcessor> processor : group->mItems) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
       CascadeLayerRuleProcessor* layerProcessor =
         static_cast<CascadeLayerRuleProcessor*>(processor.get());
       if (!layerProcessor->AppendFontFeatureValuesRules(aPresContext, aArray)) {

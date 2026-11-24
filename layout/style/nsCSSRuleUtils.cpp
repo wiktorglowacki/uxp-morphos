@@ -654,7 +654,9 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
              "Has(Attribute|State)DependentStyle");
 
   nsPseudoClassList* partPseudo =
-    FindPseudoClass(aSelector, CSSPseudoClassType::part);
+    MOZ_UNLIKELY(aSelector->HasPartPseudo())
+      ? FindPseudoClass(aSelector, CSSPseudoClassType::part)
+      : nullptr;
 
   if (aNodeMatchContext.mIsFeatureless && !partPseudo &&
       !CanMatchFeaturelessElement(aSelector)) {

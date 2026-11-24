@@ -240,6 +240,7 @@ public:
   void SetHybridPseudoType(mozilla::CSSPseudoElementType aType) {
     mHybridPseudoType = aType;
   }
+  bool HasPartPseudo() const { return mHasPartPseudo; }
 
   size_t SizeOfIncludingThis(mozilla::MallocSizeOf aMallocSizeOf) const;
 
@@ -264,6 +265,7 @@ private:
   // it packs well with mOperator. (char16_t + uint8_t is less than 32bits.)
   mozilla::CSSPseudoElementType mPseudoType;
   mozilla::CSSPseudoElementType mHybridPseudoType;
+  bool mHasPartPseudo;
 
   nsCSSSelector(const nsCSSSelector& aCopy) = delete;
   nsCSSSelector& operator=(const nsCSSSelector& aCopy) = delete;

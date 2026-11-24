@@ -318,7 +318,8 @@ nsCSSSelector::nsCSSSelector(void)
     mNameSpace(kNameSpaceID_Unknown),
     mOperator(0),
     mPseudoType(CSSPseudoElementType::NotPseudo),
-    mHybridPseudoType(CSSPseudoElementType::NotPseudo)
+    mHybridPseudoType(CSSPseudoElementType::NotPseudo),
+    mHasPartPseudo(false)
 {
   MOZ_COUNT_CTOR(nsCSSSelector);
 }
@@ -336,6 +337,7 @@ nsCSSSelector::Clone(bool aDeepNext, bool aDeepNegations) const
   result->mOperator = mOperator;
   result->mPseudoType = mPseudoType;
   result->mHybridPseudoType = mHybridPseudoType;
+  result->mHasPartPseudo = mHasPartPseudo;
 
   NS_IF_CLONE(mIDList);
   NS_IF_CLONE(mClassList);
@@ -383,6 +385,7 @@ void nsCSSSelector::Reset(void)
                "mNegations can't have non-null mNext");
   NS_CSS_DELETE_LIST_MEMBER(nsCSSSelector, this, mNegations);
   mOperator = char16_t(0);
+  mHasPartPseudo = false;
 }
 
 bool nsCSSSelector::HasFeatureSelectors()
@@ -463,6 +466,9 @@ void nsCSSSelector::AddPseudoClass(CSSPseudoClassType aType,
 
 void nsCSSSelector::AddPseudoClassInternal(nsPseudoClassList *aPseudoClass)
 {
+  if (aPseudoClass->mType == CSSPseudoClassType::part) {
+    mHasPartPseudo = true;
+  }
   nsPseudoClassList** list = &mPseudoClassList;
   while (nullptr != *list) {
     list = &((*list)->mNext);
