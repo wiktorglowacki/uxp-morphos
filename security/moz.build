@@ -5,11 +5,19 @@
 
 include('/build/gyp_base.mozbuild')
 if CONFIG['MOZ_FOLD_LIBS']:
-    GeckoSharedLibrary('nss', linkage=None)
-    # TODO: The library name can be changed when bug 845217 is fixed.
-    SHARED_LIBRARY_NAME = 'nss3'
+    if CONFIG['OS_TARGET'] == 'MorphOS':
+        # MorphOS -shared links are unusable (ET_REL, no dynamic loader),
+        # so NSS+NSPR is folded into the static libnss.a that libxul and the
+        # programs expand directly.  See DSO-AUDIT.md section 4.8.
+        Library('nss')
+    else:
+        GeckoSharedLibrary('nss', linkage=None)
+        # TODO: The library name can be changed when bug 845217 is fixed.
+        SHARED_LIBRARY_NAME = 'nss3'
 
-    SDK_LIBRARY = True
+        SDK_LIBRARY = True
+
+        SYMBOLS_FILE = 'nss.symbols'
 
     USE_LIBS += [
         'nspr4',
@@ -23,7 +31,6 @@ if CONFIG['MOZ_FOLD_LIBS']:
 
     OS_LIBS += CONFIG['REALTIME_LIBS']
 
-    SYMBOLS_FILE = 'nss.symbols'
     # This changes the default targets in the NSS build, among
     # other things.
     gyp_vars['moz_fold_libs'] = 1
@@ -80,6 +87,11 @@ gyp_vars['NSS_DISABLE_AVX2'] = 1
 if CONFIG['CLANG_CXX']:
     gyp_vars['cc_is_clang'] = 1
 gyp_vars['disable_crypto_vsx'] = 1
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # Selects the static softoken/builtins targets in the NSS gyp files:
+    # nothing is dlopen()ed on MorphOS (see nss.gyp, pk11wrap.gyp and
+    # builtins.gyp).
+    gyp_vars['morphos'] = 1
 
 GYP_DIRS += ['nss']
 GYP_DIRS['nss'].input = 'nss/nss.gyp'

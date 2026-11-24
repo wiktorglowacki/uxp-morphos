@@ -162,6 +162,16 @@ nsNSSCertificate::~nsNSSCertificate()
 
 void nsNSSCertificate::virtualDestroyNSSReference()
 {
+  // Called from nsNSSShutDownList with sListLock held (bug 1375709).
+  // Deleting a user certificate from its token may ask for the master
+  // password; the prompt runnable is an nsNSSShutDownObject whose constructor
+  // takes sListLock again, which would hang the main thread at quit. So the
+  // shutdown path never deletes: the certificate marked for deletion stays in
+  // the database. The destructor path (object released before shutdown) still
+  // deletes it.
+  if (mPermDelete && mCertType == nsNSSCertificate::USER_CERT) {
+    mPermDelete = false;
+  }
   destructorSafeDestroyNSSReference();
 }
 

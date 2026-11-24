@@ -104,7 +104,12 @@ DataStorage::Init(bool& aDataWillPersist)
 
   nsresult rv;
   if (XRE_IsParentProcess()) {
+#ifdef XP_MORPHOS
+    rv = NS_NewNamedThread("DataStorage", getter_AddRefs(mWorkerThread),
+                           nullptr, 512 * 1024);
+#else
     rv = NS_NewNamedThread("DataStorage", getter_AddRefs(mWorkerThread));
+#endif
     if (NS_WARN_IF(NS_FAILED(rv))) {
       return rv;
     }

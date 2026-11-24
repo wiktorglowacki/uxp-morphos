@@ -75,10 +75,12 @@ function checkPasswordFeaturesAndResetPassword(token, initialPW) {
      "Token should still be init with a password even if an incorrect " +
      "password was given");
 
+  // BlueFox (bug 1389664 follow-up): a reset internal key token gets the empty
+  // password back at once, as a fresh database does at start-up.
   token.reset();
-  ok(token.needsUserInit,
-     "Token should need password init after reset");
-  ok(!token.isLoggedIn(), "Token should be logged out of after reset");
+  ok(!token.needsUserInit,
+     "The internal token gets the empty password back after reset");
+  ok(token.checkPassword(""), "The reset internal token has the empty password");
 }
 
 function run_test() {

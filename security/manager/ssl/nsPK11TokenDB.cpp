@@ -235,7 +235,18 @@ nsPK11Token::Reset()
   if (isAlreadyShutDown())
     return NS_ERROR_NOT_AVAILABLE;
 
-  return MapSECStatus(PK11_ResetToken(mSlot.get(), nullptr));
+  nsresult rv = MapSECStatus(PK11_ResetToken(mSlot.get(), nullptr));
+  if (NS_FAILED(rv)) {
+    return rv;
+  }
+  // A reset internal key token needs user init again; give it the empty PIN
+  // that InitializeNSS gives a fresh database, so certificate import and trust
+  // edits keep working without a restart. Never on other tokens: there
+  // PK11_InitPin would log in as SO with an empty PIN.
+  if (PK11_IsInternalKeySlot(mSlot.get()) && PK11_NeedUserInit(mSlot.get())) {
+    Unused << PK11_InitPin(mSlot.get(), "", "");
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -293,11 +304,19 @@ NS_IMETHODIMP
 nsPK11Token::InitPassword(const nsACString& initialPassword)
 {
   nsNSSShutDownPreventionLock locker;
-  if (isAlreadyShutDown())
+  if (isAlreadyShutDown()) {
     return NS_ERROR_NOT_AVAILABLE;
+  }
 
-  return MapSECStatus(
-    PK11_InitPin(mSlot.get(), "", PromiseFlatCString(initialPassword).get()));
+  const nsCString& passwordCStr = PromiseFlatCString(initialPassword);
+  // PSM initializes the sqlite-backed softoken with an empty password. The
+  // implementation considers this not to be a password (the token needs no
+  // login), but we can't actually call PK11_InitPin again. Instead, we call
+  // PK11_ChangePW with the empty password.
+  if (!PK11_NeedUserInit(mSlot.get()) && !PK11_NeedLogin(mSlot.get())) {
+    return MapSECStatus(PK11_ChangePW(mSlot.get(), "", passwordCStr.get()));
+  }
+  return MapSECStatus(PK11_InitPin(mSlot.get(), "", passwordCStr.get()));
 }
 
 NS_IMETHODIMP
