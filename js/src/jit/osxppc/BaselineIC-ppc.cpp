@@ -247,15 +247,11 @@ ICUnaryArith_Int32::Compiler::generateStubCode(MacroAssembler &masm)
     bool hasFailure2 = false;
 
     // Guard on int.
-    masm.x_li32(r0, JSVAL_TAG_INT32);
-    masm.cmplw(R0.typeReg(), r0);
-    PPC_BC(Assembler::NotEqual, failure);
+    PPC_BC(masm.ma_cmp(R0.typeReg(), ImmTag(JSVAL_TAG_INT32), Assembler::NotEqual), failure);
 
     switch (op) {
       case JSOP_BITNOT:
-        // We need to xori and xoris both.
-        masm.xori(R0.payloadReg(), R0.payloadReg(), -1);
-        masm.xoris(R0.payloadReg(), R0.payloadReg(), -1);
+        masm.nor(R0.payloadReg(), R0.payloadReg(), R0.payloadReg());
         break;
       case JSOP_NEG:
         // Guard against 0 and MIN_INT, since both result in a double.

@@ -124,11 +124,44 @@ class CodeGeneratorPPC : public CodeGeneratorShared
         	masm.bc(masm.ma_cmp(lhs, rhs, cond), label);
         }
     }
+    void branchToBlock(MBasicBlock *mir, Assembler::Condition cond)
+    {
+        mir = skipTrivialBlocks(mir);
+
+        Label *label = mir->lir()->label();
+        if (Label *oolEntry = labelForBackedgeWithImplicitCheck(mir)) {
+            // Note: the backedge is initially a jump to the next instruction.
+            // It will be patched to the target block's label during link().
+            RepatchLabel rejoin;
+            CodeOffsetJump backedge;
+            Label skip;
+
+            masm.bc(Assembler::InvertCondition(cond), &skip);
+            backedge = masm.backedgeJump(&rejoin);
+            masm.bind(&rejoin);
+            masm.bind(&skip);
+
+            if (!patchableBackedges_.append(PatchableBackedgeInfo(backedge, label, oolEntry)))
+                MOZ_CRASH();
+        } else {
+            masm.bc(cond, label);
+        }
+    }
     void branchToBlock(FloatRegister lhs, FloatRegister rhs,
                        MBasicBlock *mir, Assembler::DoubleCondition cond);
 
     // Emits a branch that directs control flow to the true block if |cond| is
     // true, and the false block if |cond| is false.
+    void emitBranch(Assembler::Condition cond,
+                    MBasicBlock *mirTrue, MBasicBlock *mirFalse)
+    {
+        if (isNextBlock(mirFalse->lir())) {
+            branchToBlock(mirTrue, cond);
+        } else {
+            branchToBlock(mirFalse, Assembler::InvertCondition(cond));
+            jumpToBlock(mirTrue);
+        }
+    }
     template <typename T>
     void emitBranch(Register lhs, T rhs, Assembler::Condition cond,
                     MBasicBlock *mirTrue, MBasicBlock *mirFalse)

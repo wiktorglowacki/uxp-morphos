@@ -671,11 +671,10 @@ MacroAssemblerPPC::ma_or(Register rd, Register rs, Imm32 imm)
     if (Imm16::IsInUnsignedRange(imm.value)) {
         ori(rd, rs, imm.value);
     } else if (!(imm.value & 0x0000FFFF)) {
-    	oris(rd, rs, (imm.value >> 16));
+        oris(rd, rs, uint32_t(imm.value) >> 16);
     } else {
-    	MOZ_ASSERT(rs != tempRegister);
-        x_li32(tempRegister, imm.value);
-        or_(rd, rs, tempRegister);
+        oris(rd, rs, uint32_t(imm.value) >> 16);
+        ori(rd, rd, imm.value & 0xFFFF);
     }
 }
 
@@ -703,11 +702,10 @@ MacroAssemblerPPC::ma_xor(Register rd, Register rs, Imm32 imm)
     if (Imm16::IsInUnsignedRange(imm.value)) {
         xori(rd, rs, imm.value);
     } else if (!(imm.value & 0x0000FFFF)) {
-    	xoris(rd, rs, (imm.value >> 16));
+        xoris(rd, rs, uint32_t(imm.value) >> 16);
     } else {
-    	MOZ_ASSERT(rs != tempRegister);
-        x_li32(tempRegister, imm.value);
-        xor_(rd, rs, tempRegister);
+        xoris(rd, rs, uint32_t(imm.value) >> 16);
+        xori(rd, rd, imm.value & 0xFFFF);
     }
 }
 
@@ -2949,16 +2947,23 @@ void
 MacroAssemblerPPCCompat::branchTestValue(Condition cond, const Address &valaddr,
                                           const ValueOperand &value, Label *label)
 {
-	ispew("branchTestValue(cond, adr, vo, l)");
+    ispew("branchTestValue(cond, adr, vo, l)");
     MOZ_ASSERT(cond == Equal || cond == NotEqual);
 
     // Test tag.
     ma_lw(tempRegister, Address(valaddr.base, valaddr.offset + TAG_OFFSET));
-    branchPtr(cond, tempRegister, value.typeReg(), label);
-
-    // Test payload.
-    ma_lw(tempRegister, Address(valaddr.base, valaddr.offset + PAYLOAD_OFFSET));
-    branchPtr(cond, tempRegister, value.payloadReg(), label);
+    if (cond == Equal) {
+        BufferOffset done = _bc(0, ma_cmp(tempRegister, value.typeReg(), NotEqual));
+        // Test payload.
+        ma_lw(tempRegister, Address(valaddr.base, valaddr.offset + PAYLOAD_OFFSET));
+        bc(ma_cmp(tempRegister, value.payloadReg(), Equal), label);
+        bindSS(done);
+    } else {
+        bc(ma_cmp(tempRegister, value.typeReg(), NotEqual), label);
+        // Test payload.
+        ma_lw(tempRegister, Address(valaddr.base, valaddr.offset + PAYLOAD_OFFSET));
+        bc(ma_cmp(tempRegister, value.payloadReg(), NotEqual), label);
+    }
 }
 
 // Unboxing.
@@ -3176,9 +3181,7 @@ MacroAssemblerPPCCompat::loadInt32OrDouble(const Address &src, FloatRegister des
     ma_lw(tempRegister, Address(src.base, src.offset + TAG_OFFSET));
     notInt32 = _bc(0,
         ma_cmp(tempRegister, ImmType(JSVAL_TYPE_INT32), Assembler::NotEqual));
-    ma_lw(tempRegister, Address(src.base, src.offset + PAYLOAD_OFFSET));
-    // XXX: tempRegister is heavily used by the conversion routines, so this is simpler for now.
-    x_mr(addressTempRegister, tempRegister);
+    ma_lw(addressTempRegister, Address(src.base, src.offset + PAYLOAD_OFFSET));
     convertInt32ToDouble(addressTempRegister, dest);
     end = _b(0);
 
@@ -3198,23 +3201,17 @@ MacroAssemblerPPCCompat::loadInt32OrDouble(Register base, Register index,
 
     // If it's an int, convert it to double.
     computeScaledAddress(BaseIndex(base, index, ShiftToScale(shift)), addressTempRegister);
-    // Since we only have one scratch, we need to stomp over it with the tag.
+    // addressTempRegister (r12) is untouched by load32(..., tempRegister) and ma_cmp.
     load32(Address(addressTempRegister, TAG_OFFSET), tempRegister);
     notInt32 = _bc(0,
         ma_cmp(tempRegister, ImmType(JSVAL_TYPE_INT32), Assembler::NotEqual));
 
-    computeScaledAddress(BaseIndex(base, index, ShiftToScale(shift)), addressTempRegister);
-    load32(Address(addressTempRegister, PAYLOAD_OFFSET), tempRegister);
-    // XXX: tempRegister is heavily used by the conversion routines, so this is simpler for now.
-    x_mr(addressTempRegister, tempRegister);
+    load32(Address(addressTempRegister, PAYLOAD_OFFSET), addressTempRegister);
     convertInt32ToDouble(addressTempRegister, dest);
     end = _b(0);
 
     // Not an int, so just load as double.
     bindSS(notInt32);
-    // First, recompute the offset that had been stored in the scratch register
-    // since the scratch register was overwritten loading in the type.
-    computeScaledAddress(BaseIndex(base, index, ShiftToScale(shift)), addressTempRegister);
     loadDouble(Address(addressTempRegister, 0), dest);
     bindSS(end);
     ispew("   loadInt32OrDouble(reg, reg, fpr, imm) ]]");
@@ -3878,8 +3875,7 @@ MacroAssembler::branchPtrInNurseryChunk(Condition cond, Register ptr, Register t
     Register scratch = temp == InvalidReg ? addressTempRegister : temp;
     MOZ_ASSERT(ptr != scratch);
 
-    movePtr(ptr, scratch);
-    orPtr(Imm32(gc::ChunkMask), scratch);
+    ma_or(scratch, ptr, Imm32(gc::ChunkMask));
     branch32(cond, Address(scratch, gc::ChunkLocationOffsetFromLastByte),
              Imm32(int32_t(gc::ChunkLocation::Nursery)), label);
 }

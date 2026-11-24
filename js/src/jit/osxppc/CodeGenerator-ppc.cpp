@@ -2280,9 +2280,8 @@ CodeGeneratorPPC::visitBitAndAndBranch(LBitAndAndBranch *lir)
     if (lir->right()->isConstant())
         masm.ma_and(tempRegister, ToRegister(lir->left()), Imm32(ToInt32(lir->right())));
     else
-        masm.ma_and(tempRegister, ToRegister(lir->left()), ToRegister(lir->right()));
-    emitBranch(tempRegister, tempRegister, Assembler::NonZero, lir->ifTrue(),
-               lir->ifFalse());
+        masm.ma_and(tempRegister, ToRegister(lir->left()), ToRegister(lir->right()), /* rc = */ true);
+    emitBranch(Assembler::NonZero, lir->ifTrue(), lir->ifFalse());
 }
 
 void
