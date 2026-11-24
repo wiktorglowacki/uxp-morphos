@@ -67,7 +67,7 @@ class TransportDIB {
   typedef base::SharedMemoryHandle Handle;
   // On Mac, the inode number of the backing file is used as an id.
   typedef base::SharedMemoryId Id;
-#elif defined(OS_LINUX) || defined(OS_SOLARIS)
+#elif defined(OS_LINUX) || defined(OS_SOLARIS) || defined(OS_MORPHOS)
   typedef int Handle;  // These two ints are SysV IPC shared memory keys
   typedef int Id;
 #endif
@@ -113,6 +113,9 @@ class TransportDIB {
   void* address_;  // mapped address
   XID x_shm_;  // X id for the shared segment
   Display* display_;  // connection to the X server
+#elif defined(OS_MORPHOS)
+  int key_;  // shared memory id
+  void* address_;  // mapped address
 #endif
 #ifdef OS_WIN
   uint32_t sequence_num_;

@@ -147,6 +147,10 @@ MessageLoop::MessageLoop(Type type, nsIThread* aThread)
     pump_ = base::MessagePumpMac::Create();
 #elif defined(OS_LINUX) || defined(OS_BSD) || defined(OS_SOLARIS)
     pump_ = new base::MessagePumpForUI();
+#elif defined(OS_MORPHOS)
+    // Placeholder until widget/morphos provides a native UI pump: use the
+    // libevent pump so timers/tasks/IO all work from the main thread.
+    pump_ = new base::MessagePumpLibevent();
 #endif  // OS_LINUX
   } else if (type_ == TYPE_IO) {
     pump_ = new base::MessagePumpLibevent();

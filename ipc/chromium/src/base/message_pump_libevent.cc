@@ -5,6 +5,10 @@
 
 #include "base/message_pump_libevent.h"
 
+#if defined(XP_MORPHOS)
+#include "mozilla/MorphOSPumpWake.h"
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #ifdef OS_SOLARIS
@@ -21,6 +25,14 @@
 #include "nsDependentSubstring.h"
 #include "event.h"
 #include "mozilla/UniquePtr.h"
+
+#if defined(XP_MORPHOS)
+// Bundled libevent's internal virtual-event API (event.c) keeps an idle
+// base waiting even with no sockets. An exec signal replaces the wake pipe:
+// bsdsocket fds are task-local and cannot be written by posting threads.
+extern "C" void event_base_add_virtual(struct event_base* base);
+extern "C" void event_base_del_virtual(struct event_base* base);
+#endif
 
 // This macro checks that the _EVENT_SIZEOF_* constants defined in
 // ipc/chromium/src/third_party/<platform>/event2/event-config.h are correct.
@@ -65,12 +77,14 @@ namespace base {
 
 // Return 0 on success
 // Too small a function to bother putting in a library?
+#if !defined(XP_MORPHOS)
 static int SetNonBlocking(int fd) {
   int flags = fcntl(fd, F_GETFL, 0);
   if (flags == -1)
     flags = 0;
   return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
+#endif
 
 MessagePumpLibevent::FileDescriptorWatcher::FileDescriptorWatcher()
     : is_persistent_(false),
@@ -109,6 +123,12 @@ bool MessagePumpLibevent::FileDescriptorWatcher::StopWatchingFileDescriptor() {
   return (rv == 0);
 }
 
+#if defined(XP_MORPHOS)
+void MessagePumpLibevent::OnWakeSignal(void* context) {
+  MessagePumpLibevent* that = static_cast<MessagePumpLibevent*>(context);
+  event_base_loopbreak(that->event_base_);
+}
+#else
 // Called if a byte is received on the wakeup pipe.
 void MessagePumpLibevent::OnWakeup(int socket, short flags, void* context) {
   base::MessagePumpLibevent* that =
@@ -122,27 +142,45 @@ void MessagePumpLibevent::OnWakeup(int socket, short flags, void* context) {
   // Tell libevent to break out of inner loop.
   event_base_loopbreak(that->event_base_);
 }
+#endif
 
 MessagePumpLibevent::MessagePumpLibevent()
     : keep_running_(true),
       in_run_(false),
       event_base_(event_base_new()),
+#if defined(XP_MORPHOS)
+      wakeup_(NULL) {
+  CHECK(Init());
+#else
       wakeup_pipe_in_(-1),
       wakeup_pipe_out_(-1) {
   if (!Init())
      NOTREACHED();
+#endif
 }
 
 bool MessagePumpLibevent::Init() {
+#if defined(XP_MORPHOS)
+  if (!event_base_)
+    return false;
+  wakeup_ = MorphOSPumpWakeCreate(OnWakeSignal, this);
+  if (!wakeup_)
+    return false;
+  event_base_add_virtual(event_base_);
+  return true;
+#else
   int fds[2];
   if (pipe(fds)) {
     DLOG(ERROR) << "pipe() failed, errno: " << errno;
+    MorphOSTrace("pump: pipe failed errno=%d", errno);
     return false;
   }
   if (SetNonBlocking(fds[0])) {
     DLOG(ERROR) << "SetNonBlocking for pipe fd[0] failed, errno: " << errno;
+    MorphOSTrace("pump: SetNonBlocking failed errno=%d", errno);
     return false;
   }
+  MorphOSTrace("pump: init fds %d/%d", fds[0], fds[1]);
   if (SetNonBlocking(fds[1])) {
     DLOG(ERROR) << "SetNonBlocking for pipe fd[1] failed, errno: " << errno;
     return false;
@@ -158,9 +196,16 @@ bool MessagePumpLibevent::Init() {
   if (event_add(wakeup_event_, 0))
     return false;
   return true;
+#endif
 }
 
 MessagePumpLibevent::~MessagePumpLibevent() {
+#if defined(XP_MORPHOS)
+  // The last posting-thread RefPtr may destroy the pump after Run exits.
+  // Run already freed its task's signal, so this teardown is task-neutral.
+  CHECK(!MorphOSPumpWakeDestroy(wakeup_));
+  event_base_del_virtual(event_base_);
+#else
   DCHECK(wakeup_event_);
   DCHECK(event_base_);
   event_del(wakeup_event_);
@@ -169,6 +214,7 @@ MessagePumpLibevent::~MessagePumpLibevent() {
     close(wakeup_pipe_in_);
   if (wakeup_pipe_out_ >= 0)
     close(wakeup_pipe_out_);
+#endif
   event_base_free(event_base_);
 }
 
@@ -344,6 +390,10 @@ MessagePumpLibevent::OnLibeventSignalNotification(int sig, short flags,
 void MessagePumpLibevent::Run(Delegate* delegate) {
   DCHECK(keep_running_) << "Quit must have been called outside of Run!";
 
+#if defined(XP_MORPHOS)
+  MorphOSPumpWake* previous;
+  CHECK(!MorphOSPumpWakeEnter(wakeup_, &previous));
+#endif
   bool old_in_run = in_run_;
   in_run_ = true;
 
@@ -390,6 +440,9 @@ void MessagePumpLibevent::Run(Delegate* delegate) {
 
   keep_running_ = true;
   in_run_ = old_in_run;
+#if defined(XP_MORPHOS)
+  CHECK(!MorphOSPumpWakeLeave(wakeup_, previous));
+#endif
 }
 
 void MessagePumpLibevent::Quit() {
@@ -400,11 +453,15 @@ void MessagePumpLibevent::Quit() {
 }
 
 void MessagePumpLibevent::ScheduleWork() {
+#if defined(XP_MORPHOS)
+  MorphOSPumpWakeSignal(wakeup_);
+#else
   // Tell libevent (in a threadsafe way) that it should break out of its loop.
   char buf = 0;
   int nwrite = HANDLE_EINTR(write(wakeup_pipe_in_, &buf, 1));
   DCHECK(nwrite == 1 || errno == EAGAIN)
       << "[nwrite:" << nwrite << "] [errno:" << errno << "]";
+#endif
 }
 
 void MessagePumpLibevent::ScheduleDelayedWork(

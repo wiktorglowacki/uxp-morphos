@@ -15,7 +15,7 @@
 ConditionVariable::ConditionVariable(Lock* user_lock)
     : user_mutex_(user_lock->lock_.native_handle()) {
   int rv = 0;
-#if !defined(OS_MACOSX)
+#if !defined(OS_MACOSX) && !defined(OS_MORPHOS)
   pthread_condattr_t attrs;
   rv = pthread_condattr_init(&attrs);
   DCHECK_EQ(0, rv);
@@ -58,7 +58,7 @@ void ConditionVariable::TimedWait(const base::TimeDelta& max_time) {
   relative_time.tv_nsec =
       (usecs % base::Time::kMicrosecondsPerSecond) * base::Time::kNanosecondsPerMicrosecond;
 
-#if defined(OS_MACOSX)
+#if defined(OS_MACOSX) || defined(OS_MORPHOS)
   int rv = pthread_cond_timedwait_relative_np(
       &condition_, user_mutex_, &relative_time);
 #else

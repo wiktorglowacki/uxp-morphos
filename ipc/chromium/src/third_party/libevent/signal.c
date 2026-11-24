@@ -168,6 +168,14 @@ evsig_cb(evutil_socket_t fd, short what, void *arg)
 int
 evsig_init(struct event_base *base)
 {
+#ifdef XP_MORPHOS
+	/* sigaction cannot deliver POSIX signals on MorphOS.  Do not create
+	 * an unused task-local socketpair that a final posting-thread reference
+	 * could later close through libnix's unrelated file-descriptor table. */
+	base->sig.ev_signal_pair[0] = base->sig.ev_signal_pair[1] = -1;
+	base->evsigsel = &evsigops;
+	return 0;
+#endif
 	/*
 	 * Our signal handler is going to write to one end of the socket
 	 * pair to wake up our event loop.  The event loop then scans for
@@ -275,6 +283,10 @@ _evsig_set_handler(struct event_base *base,
 static int
 evsig_add(struct event_base *base, evutil_socket_t evsignal, short old, short events, void *p)
 {
+#ifdef XP_MORPHOS
+	errno = ENOSYS;
+	return -1;
+#endif
 	struct evsig_info *sig = &base->sig;
 	(void)p;
 
@@ -397,6 +409,10 @@ evsig_handler(int sig)
 void
 evsig_dealloc(struct event_base *base)
 {
+#ifdef XP_MORPHOS
+	/* evsig_init deliberately allocated no signal resources. */
+	return;
+#endif
 	int i = 0;
 	if (base->sig.ev_signal_added) {
 		event_del(&base->sig.ev_signal);

@@ -119,10 +119,10 @@ Open(const PrivateIPDLInterface&,
     return false;
   }
 
-  Message* parentMsg = new ChannelOpened(parentSide, childId, aProtocol);
-  Message* childMsg = new ChannelOpened(childSide, parentId, aChildProtocol);
-  nsAutoPtr<Message> messageForUs(isParent ? parentMsg : childMsg);
-  nsAutoPtr<Message> messageForOtherSide(!isParent ? parentMsg : childMsg);
+  IPC::Message* parentMsg = new ChannelOpened(parentSide, childId, aProtocol);
+  IPC::Message* childMsg = new ChannelOpened(childSide, parentId, aChildProtocol);
+  nsAutoPtr<IPC::Message> messageForUs(isParent ? parentMsg : childMsg);
+  nsAutoPtr<IPC::Message> messageForOtherSide(!isParent ? parentMsg : childMsg);
   if (!aOpenerChannel->Echo(messageForUs.forget()) ||
       !aOpenerChannel->Send(messageForOtherSide.forget())) {
     CloseDescriptor(parentSide);
@@ -134,7 +134,7 @@ Open(const PrivateIPDLInterface&,
 
 bool
 UnpackChannelOpened(const PrivateIPDLInterface&,
-                    const Message& aMsg,
+                    const IPC::Message& aMsg,
                     TransportDescriptor* aTransport,
                     ProcessId* aOtherProcess,
                     ProtocolId* aProtocol)
@@ -545,7 +545,7 @@ IToplevelProtocol::CreateSharedMemory(size_t aSize,
     Shmem::IHadBetterBeIPDLCodeCallingThis_OtherwiseIAmADoodyhead(),
     segment.get(),
     id);
-  Message* descriptor = shmem.ShareTo(
+  IPC::Message* descriptor = shmem.ShareTo(
     Shmem::IHadBetterBeIPDLCodeCallingThis_OtherwiseIAmADoodyhead(), OtherPid(), MSG_ROUTING_CONTROL);
   if (!descriptor) {
     return nullptr;
@@ -579,7 +579,7 @@ IToplevelProtocol::DestroySharedMemory(Shmem& shmem)
     return false;
   }
 
-  Message* descriptor = shmem.UnshareFrom(
+  IPC::Message* descriptor = shmem.UnshareFrom(
     Shmem::IHadBetterBeIPDLCodeCallingThis_OtherwiseIAmADoodyhead(), OtherPid(), MSG_ROUTING_CONTROL);
 
   mShmemMap.Remove(aId);
@@ -603,7 +603,7 @@ IToplevelProtocol::DeallocShmems()
 }
 
 bool
-IToplevelProtocol::ShmemCreated(const Message& aMsg)
+IToplevelProtocol::ShmemCreated(const IPC::Message& aMsg)
 {
   Shmem::id_t id;
   RefPtr<Shmem::SharedMemory> rawmem(Shmem::OpenExisting(Shmem::IHadBetterBeIPDLCodeCallingThis_OtherwiseIAmADoodyhead(), aMsg, &id, true));
@@ -615,7 +615,7 @@ IToplevelProtocol::ShmemCreated(const Message& aMsg)
 }
 
 bool
-IToplevelProtocol::ShmemDestroyed(const Message& aMsg)
+IToplevelProtocol::ShmemDestroyed(const IPC::Message& aMsg)
 {
   Shmem::id_t id;
   PickleIterator iter = PickleIterator(aMsg);

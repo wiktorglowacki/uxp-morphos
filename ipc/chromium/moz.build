@@ -136,7 +136,16 @@ if os_solaris:
        'src/base/process_util_linux.cc',
        'src/base/time_posix.cc',
     ]
-    
+
+elif CONFIG['OS_TARGET'] == 'MorphOS':
+    # libnix/our compat layer provides fork()/execve() stubs (ENOSYS), so
+    # the Linux LaunchApp compiles; no child processes are spawned yet.
+    SOURCES += [
+        'src/base/process_util_linux.cc',
+        'src/base/time_posix.cc',
+    ]
+    LOCAL_INCLUDES += ['src/third_party/libevent/morphos']
+
 else:
     LOCAL_INCLUDES += ['src/third_party/libevent/linux']
 

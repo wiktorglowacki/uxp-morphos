@@ -13,6 +13,9 @@
 // Declare structs we need from libevent.h rather than including it
 struct event_base;
 struct event;
+#if defined(XP_MORPHOS)
+struct MorphOSPumpWake;
+#endif
 
 class nsDependentCSubstring;
 
@@ -169,6 +172,11 @@ class MessagePumpLibevent : public MessagePump {
   static void OnLibeventSignalNotification(int sig, short flags,
                                            void* context);
 
+#if defined(XP_MORPHOS)
+  // select() invokes this on the owner task when ScheduleWork signals it.
+  static void OnWakeSignal(void* context);
+  MorphOSPumpWake* wakeup_;
+#else
   // Unix pipe used to implement ScheduleWork()
   // ... callback; called by libevent inside Run() when pipe is ready to read
   static void OnWakeup(int socket, short flags, void* context);
@@ -178,6 +186,7 @@ class MessagePumpLibevent : public MessagePump {
   int wakeup_pipe_out_;
   // ... libevent wrapper for read end
   event* wakeup_event_;
+#endif
 
   DISALLOW_COPY_AND_ASSIGN(MessagePumpLibevent);
 };

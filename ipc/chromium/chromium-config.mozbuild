@@ -67,5 +67,10 @@ else:
             'OS_BSD': 1,
         })
 
+    elif CONFIG['OS_ARCH'] == 'MorphOS':
+        # build_config.h detects __MORPHOS__ itself; do not fall through to
+        # the OS_LINUX default (Linux-only includes like <sys/prctl.h>).
+        DEFINES['OS_MORPHOS'] = 1
+
     else:
         DEFINES['OS_LINUX'] = 1

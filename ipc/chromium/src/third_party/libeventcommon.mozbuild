@@ -24,6 +24,10 @@ else:
     elif CONFIG['OS_ARCH'] in ['SunOS']:
          os_solaris = 1 
          libevent_include_suffix = 'solaris'
+    elif CONFIG['OS_ARCH'] == 'MorphOS':
+        # MorphOS: no epoll/kqueue/devpoll; poll/select backends only, with a
+        # hand-maintained event-config.h (linux config minus Linux features).
+        libevent_include_suffix = 'morphos'
     else:
         os_linux = 1
         libevent_include_suffix = 'linux'

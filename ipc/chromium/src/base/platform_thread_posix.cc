@@ -48,7 +48,7 @@ PlatformThreadId PlatformThread::CurrentId() {
   return port;
 #elif defined(OS_LINUX)
   return syscall(__NR_gettid);
-#elif defined(OS_OPENBSD) || defined(OS_SOLARIS) || defined(__GLIBC__)
+#elif defined(OS_OPENBSD) || defined(OS_SOLARIS) || defined(__GLIBC__) || defined(OS_MORPHOS)
   return (intptr_t) (pthread_self());
 #elif defined(OS_NETBSD)
   return _lwp_self();
@@ -128,6 +128,14 @@ bool CreateThread(size_t stack_size, bool joinable,
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
   }
 
+#if defined(OS_MORPHOS)
+  // libnix pthread_attr_init() copies the creating task's stack size, which
+  // for the browser main task is 16 MiB of committed RAM. base::Thread passes
+  // 0 (the IPC I/O thread from NS_InitXPCOM2 does), so give the default the
+  // same 2 MiB as the NSPR default in md/_morphos.h.
+  if (stack_size == 0)
+    stack_size = 2 * 1024 * 1024;
+#endif
   if (stack_size > 0)
     pthread_attr_setstacksize(&attributes, stack_size);
 

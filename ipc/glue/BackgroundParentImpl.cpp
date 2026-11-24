@@ -508,12 +508,11 @@ public:
     NullifyContentParentRAII raii(mContentParent);
 
     nsCOMPtr<nsIPrincipal> principal = PrincipalInfoToPrincipal(mPrincipalInfo);
-    AssertAppPrincipal(mContentParent, principal);
-
-    if (principal->GetIsNullPrincipal()) {
-      mContentParent->KillHard("BroadcastChannel killed: no null principal.");
+    if (!principal) {
+      mContentParent->KillHard("BroadcastChannel killed: invalid principal.");
       return NS_OK;
     }
+    AssertAppPrincipal(mContentParent, principal);
 
     nsAutoCString origin;
     nsresult rv = principal->GetOrigin(origin);
@@ -552,7 +551,6 @@ BackgroundParentImpl::RecvPBroadcastChannelConstructor(
 
   // If the ContentParent is null we are dealing with a same-process actor.
   if (!parent) {
-    MOZ_ASSERT(aPrincipalInfo.type() != PrincipalInfo::TNullPrincipalInfo);
     return true;
   }
 

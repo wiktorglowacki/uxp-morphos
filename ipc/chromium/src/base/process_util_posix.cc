@@ -115,6 +115,11 @@ void CloseSuperfluousFds(const base::InjectiveMultimap& saved_mapping) {
 #elif defined(OS_MACOSX)
   static const rlim_t kSystemDefaultMaxFds = 256;
   static const char kFDDir[] = "/dev/fd";
+#elif defined(OS_MORPHOS)
+  // No /proc or /dev/fd: opening fails and the "try every fd" fallback
+  // below runs.
+  static const rlim_t kSystemDefaultMaxFds = 256;
+  static const char kFDDir[] = "/proc/self/fd";
 #elif defined(OS_BSD)
   // the getrlimit below should never fail, so whatever ..
   static const rlim_t kSystemDefaultMaxFds = 1024;
@@ -205,6 +210,10 @@ void SetAllFDsToCloseOnExec() {
   const char fd_dir[] = "/proc/self/fd";
 #elif defined(OS_MACOSX) || defined(OS_BSD)
   const char fd_dir[] = "/dev/fd";
+#elif defined(OS_MORPHOS)
+  // No fd directory exists; opendir below fails and the function
+  // returns early.
+  const char fd_dir[] = "/proc/self/fd";
 #endif
   ScopedDIR dir_closer(opendir(fd_dir));
   DIR *dir = dir_closer.get();

@@ -8,7 +8,9 @@
 
 #include <errno.h>
 #include <string.h>
+#if !defined(XP_MORPHOS)
 #include <sys/statvfs.h>
+#endif
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -105,11 +107,16 @@ int64_t SysInfo::AmountOfPhysicalMemory() {
 
 // static
 int64_t SysInfo::AmountOfFreeDiskSpace(const std::wstring& path) {
+#if defined(XP_MORPHOS)
+  // libnix has no statvfs(); free-space reporting is not implemented yet.
+  return -1;
+#else
   struct statvfs stats;
   if (statvfs(WideToUTF8(path).c_str(), &stats) != 0) {
     return -1;
   }
   return static_cast<int64_t>(stats.f_bavail) * stats.f_frsize;
+#endif
 }
 
 // static

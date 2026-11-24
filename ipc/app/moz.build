@@ -3,7 +3,12 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-GeckoProgram(CONFIG['MOZ_CHILD_PROCESS_NAME'], linkage='dependent')
+# MorphOS: the everything-static model puts NSS into libxul's blob, and this
+# program also links the static NSS lists, which duplicates every NSS symbol.
+# The content process is not part of the first milestones (no e10s), so the
+# program is skipped until its link is reconciled.
+if CONFIG['OS_TARGET'] != 'MorphOS':
+    GeckoProgram(CONFIG['MOZ_CHILD_PROCESS_NAME'], linkage='dependent')
 
 SOURCES += [
     'MozillaRuntimeMain.cpp',
