@@ -60,7 +60,7 @@ typedef void* APTR;
 #define REC_EXCLUSIVE_IMMED 1
 #define REC_SHARED_IMMED 3
 static int frees, supported, dos_error, lock_calls, fail_lock_at, fail_unlock_at;
-static int unlock_calls, name_result = -1;
+static int unlock_calls, fstat_calls, name_result = -1;
 static int record_allocations;
 static __attribute__((unused)) void* record_calloc(size_t count, size_t size) {
   record_allocations++; return calloc(count, size);
@@ -83,6 +83,7 @@ static int MorphOSErrnoFromIoErr(LONG e) { return e == 205 ? ENOENT : EIO; }
 static BPTR __get_handle(int fd) { return fd>=0 && fd<32 && files[fd] ? fd+100 : 0; }
 static int test_mkdir(const char* path, mode_t mode) { (void)path; (void)mode; return 0; }
 static int test_fstat(int fd, struct stat* st) {
+  fstat_calls++;
   if(!__get_handle(fd)) { errno=EBADF; return -1; }
   memset(st,0,sizeof(*st)); st->st_dev=1; st->st_ino=files[fd]; st->st_size=10000; return 0;
 }
@@ -163,9 +164,10 @@ static void MorphOSTraceFile(const char* file, const char* fmt, ...) {
 '''
 checks = r'''
 static void reset(int native) {
-  memset(sRecords,0,sizeof(sRecords)); memset(files,0,sizeof(files));
+  memset(sRecords,0,sizeof(sRecords)); memset(sFdInfo,0,sizeof(sFdInfo));
+  memset(files,0,sizeof(files));
   files[3]=files[4]=files[6]=1; files[5]=2; supported=native; nlocks=0;
-  lock_calls=unlock_calls=fail_lock_at=fail_unlock_at=0;
+  lock_calls=unlock_calls=fstat_calls=fail_lock_at=fail_unlock_at=0;
 }
 static int request(int fd,int cmd,int type,off_t start,off_t length) {
   struct flock fl={0}; fl.l_type=type; fl.l_whence=SEEK_SET;
@@ -420,6 +422,8 @@ int main(void) {
       assert(!request(3,F_SETLK,F_UNLCK,0,0));
       assert(count()==0 && nlocks==0);
     }
+    assert(fstat_calls == 1);
+    if (!native) assert(lock_calls == 1);
     struct RecordStress args[4]={{3,100},{4,200},{5,300},{6,400}};
     pthread_t threads[4];
     for(i=0;i<4;i++) assert(!pthread_create(&threads[i],0,stress_records,&args[i]));

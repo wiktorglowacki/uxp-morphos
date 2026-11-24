@@ -760,10 +760,27 @@ typedef struct MorphOSRecord {
 } MorphOSRecord;
 
 #define MORPHOS_RECORD_SLOTS 128
+#define MORPHOS_FD_CACHE_SLOTS 256
+typedef struct MorphOSFdInfo {
+  BPTR handle;
+  dev_t dev;
+  ino_t ino;
+  signed char dosSupport; /* 0: unknown, 1: native DOS LockRecord, -1: fallback */
+} MorphOSFdInfo;
 static MorphOSRecord sRecords[MORPHOS_RECORD_SLOTS];
+static MorphOSFdInfo sFdInfo[MORPHOS_FD_CACHE_SLOTS];
 static pthread_mutex_t sRecordsLock = PTHREAD_MUTEX_INITIALIZER;
 static int sRecordLockDosTrace;
 static int sRecordLockFallbackTrace;
+
+static void
+RecordCacheDosSupport(int fd, BPTR handle, int native)
+{
+  if (fd >= 0 && fd < MORPHOS_FD_CACHE_SLOTS &&
+      sFdInfo[fd].handle == handle && native >= 0) {
+    sFdInfo[fd].dosSupport = native ? 1 : -1;
+  }
+}
 
 static int
 RecordOverlap(const MorphOSRecord* rec, long long start, long long length)
@@ -929,7 +946,7 @@ RecordReplace(const MorphOSRecord* request)
   int indices[MORPHOS_RECORD_SLOTS];
   int acquired[MORPHOS_RECORD_SLOTS];
   int oldCount = 0, nextCount = 0, acquiredCount = 0;
-  int freeCount = 0, native = -1, i, error;
+  int freeCount = 0, native = request->native, i, error;
   long long end = request->start + request->length;
   old = plan;
   next = plan + MORPHOS_RECORD_SLOTS;
@@ -985,6 +1002,8 @@ RecordReplace(const MorphOSRecord* request)
       goto fail;
     }
     sRecords[slot] = next[i];
+    RecordCacheDosSupport(next[i].fd, next[i].handle, next[i].native);
+    RecordCacheDosSupport(request->fd, request->handle, next[i].native);
     acquired[acquiredCount++] = slot;
   }
   for (i = 0; i < oldCount; i++) {
@@ -1010,6 +1029,10 @@ RecordFcntl(int fd, int cmd, struct flock* fl)
 {
   MorphOSRecord request;
   struct stat st;
+  BPTR handle;
+  dev_t dev;
+  ino_t ino;
+  signed char dosSupport;
   ULONG offset, length;
   int i, result, error;
   if (!fl) { errno = EFAULT; return -1; }
@@ -1019,21 +1042,48 @@ RecordFcntl(int fd, int cmd, struct flock* fl)
     errno = EINVAL;
     return -1;
   }
-  if (fstat(fd, &st) < 0) return -1;
+  handle = __get_handle(fd);
+  if (!handle) {
+    if (fstat(fd, &st) < 0) return -1;
+    errno = ENOTSUP;
+    return -1;
+  }
   if (RecordRange(fd, fl, &offset, &length) < 0) return -1;
+
+  pthread_mutex_lock(&sRecordsLock);
+  if (fd >= 0 && fd < MORPHOS_FD_CACHE_SLOTS && sFdInfo[fd].handle == handle) {
+    dev = sFdInfo[fd].dev;
+    ino = sFdInfo[fd].ino;
+    dosSupport = sFdInfo[fd].dosSupport;
+  } else {
+    pthread_mutex_unlock(&sRecordsLock);
+    if (fstat(fd, &st) < 0) return -1;
+    dev = st.st_dev;
+    ino = st.st_ino;
+    dosSupport = 0;
+    pthread_mutex_lock(&sRecordsLock);
+    if (fd >= 0 && fd < MORPHOS_FD_CACHE_SLOTS && __get_handle(fd) == handle) {
+      if (sFdInfo[fd].handle != handle) {
+        sFdInfo[fd].handle = handle;
+        sFdInfo[fd].dev = dev;
+        sFdInfo[fd].ino = ino;
+        sFdInfo[fd].dosSupport = 0;
+      } else {
+        dosSupport = sFdInfo[fd].dosSupport;
+      }
+    }
+  }
   memset(&request, 0, sizeof(request));
   request.used = 1;
   request.fd = fd;
-  request.handle = __get_handle(fd);
-  request.dev = st.st_dev;
-  request.ino = st.st_ino;
+  request.handle = handle;
+  request.dev = dev;
+  request.ino = ino;
   request.start = offset;
   request.length = length;
   request.type = fl->l_type;
-  request.native = -1;
-  if (!request.handle) { errno = ENOTSUP; return -1; }
+  request.native = dosSupport < 0 ? 0 : -1;
 
-  pthread_mutex_lock(&sRecordsLock);
 retry:
   RecordForgetClosed();
   if (cmd == F_GETLK) {
@@ -1057,6 +1107,7 @@ retry:
     if (i < 0) { result = -1; goto done; }
     result = RecordAcquire(&request);
     if (result == 0) {
+      RecordCacheDosSupport(fd, handle, request.native);
       if (RecordUnlockDos(&request) < 0) {
         sRecords[i] = request;
         result = -1;
@@ -1142,6 +1193,9 @@ MorphOS_close(int fd)
     if (rec->used && (rec->fd == fd || (handle && rec->handle == handle))) {
       rec->used = 0;
     }
+  }
+  if (fd >= 0 && fd < MORPHOS_FD_CACHE_SLOTS) {
+    sFdInfo[fd].handle = 0;
   }
   result = close(fd);
   error = errno;
