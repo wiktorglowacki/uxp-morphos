@@ -26,7 +26,9 @@ bool GetActualReadFormats(GLContext* gl,
                           GLenum destFormat, GLenum destType,
                           GLenum* out_readFormat, GLenum* out_readType);
 
-void ReadPixelsIntoDataSurface(GLContext* aGL,
+// False means the destination could not be populated (context, allocation or copy failure).
+// GL errors remain available to the caller.
+bool ReadPixelsIntoDataSurface(GLContext* aGL,
                                gfx::DataSourceSurface* aSurface);
 
 already_AddRefed<gfx::DataSourceSurface>

@@ -109,10 +109,12 @@ IsAccelAngleSupported(const nsCOMPtr<nsIGfxInfo>& gfxInfo,
 {
     int32_t angleSupport;
     nsCString failureId;
-    gfxUtils::ThreadSafeGetFeatureStatus(gfxInfo,
+    if (NS_FAILED(gfxUtils::ThreadSafeGetFeatureStatus(gfxInfo,
                                          nsIGfxInfo::FEATURE_WEBGL_ANGLE,
                                          failureId,
-                                         &angleSupport);
+                                         &angleSupport))) {
+        angleSupport = nsIGfxInfo::FEATURE_STATUS_UNKNOWN;
+    }
     if (failureId.IsEmpty() && angleSupport != nsIGfxInfo::FEATURE_STATUS_OK) {
         // This shouldn't happen, if we see this it's because we've missed
         // some failure paths

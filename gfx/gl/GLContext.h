@@ -3657,7 +3657,8 @@ public:
     void FlushIfHeavyGLCallsSinceLastFlush();
     static bool ShouldSpew();
     static bool ShouldDumpExts();
-    void Readback(SharedSurface* src, gfx::DataSourceSurface* dest);
+    // Preserves producer locks and GL bindings even if readback cannot be performed.
+    bool Readback(SharedSurface* src, gfx::DataSourceSurface* dest);
 };
 
 bool DoesStringMatch(const char* aString, const char* aWantedString);

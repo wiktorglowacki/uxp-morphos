@@ -498,7 +498,15 @@ ScopedGLDrawState::~ScopedGLDrawState()
 static bool
 HasPBOState(const GLContext* gl)
 {
-    return (!gl->IsGLES() || gl->Version() >= 300);
+    return gl->IsGLES() ? gl->Version() >= 300
+                       : gl->Version() >= 210 ||
+                         gl->IsExtensionSupported(GLContext::ARB_pixel_buffer_object);
+}
+
+static bool
+HasPackSubimageState(const GLContext* gl)
+{
+    return !gl->IsGLES() || gl->Version() >= 300;
 }
 
 ScopedPackState::ScopedPackState(GLContext* gl)
@@ -508,15 +516,18 @@ ScopedPackState::ScopedPackState(GLContext* gl)
 
     if (mAlignment != 4) mGL->fPixelStorei(LOCAL_GL_PACK_ALIGNMENT, 4);
 
-    if (!HasPBOState(mGL))
+    if (HasPBOState(mGL)) {
+        mGL->fGetIntegerv(LOCAL_GL_PIXEL_PACK_BUFFER_BINDING, (GLint*)&mPixelBuffer);
+        if (mPixelBuffer != 0) mGL->fBindBuffer(LOCAL_GL_PIXEL_PACK_BUFFER, 0);
+    }
+
+    if (!HasPackSubimageState(mGL))
         return;
 
-    mGL->fGetIntegerv(LOCAL_GL_PIXEL_PACK_BUFFER_BINDING, (GLint*)&mPixelBuffer);
     mGL->fGetIntegerv(LOCAL_GL_PACK_ROW_LENGTH, &mRowLength);
     mGL->fGetIntegerv(LOCAL_GL_PACK_SKIP_PIXELS, &mSkipPixels);
     mGL->fGetIntegerv(LOCAL_GL_PACK_SKIP_ROWS, &mSkipRows);
 
-    if (mPixelBuffer != 0) mGL->fBindBuffer(LOCAL_GL_PIXEL_PACK_BUFFER, 0);
     if (mRowLength != 0)   mGL->fPixelStorei(LOCAL_GL_PACK_ROW_LENGTH, 0);
     if (mSkipPixels != 0)  mGL->fPixelStorei(LOCAL_GL_PACK_SKIP_PIXELS, 0);
     if (mSkipRows != 0)    mGL->fPixelStorei(LOCAL_GL_PACK_SKIP_ROWS, 0);
@@ -527,10 +538,12 @@ ScopedPackState::UnwrapImpl()
 {
     mGL->fPixelStorei(LOCAL_GL_PACK_ALIGNMENT, mAlignment);
 
-    if (!HasPBOState(mGL))
+    if (HasPBOState(mGL))
+        mGL->fBindBuffer(LOCAL_GL_PIXEL_PACK_BUFFER, mPixelBuffer);
+
+    if (!HasPackSubimageState(mGL))
         return;
 
-    mGL->fBindBuffer(LOCAL_GL_PIXEL_PACK_BUFFER, mPixelBuffer);
     mGL->fPixelStorei(LOCAL_GL_PACK_ROW_LENGTH, mRowLength);
     mGL->fPixelStorei(LOCAL_GL_PACK_SKIP_PIXELS, mSkipPixels);
     mGL->fPixelStorei(LOCAL_GL_PACK_SKIP_ROWS, mSkipRows);
