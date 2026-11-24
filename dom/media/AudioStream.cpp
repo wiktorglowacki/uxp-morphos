@@ -238,8 +238,19 @@ OpenDumpFile(uint32_t aChannels, uint32_t aRate)
    */
   static Atomic<int> gDumpedAudioCount(0);
 
+#ifdef XP_MORPHOS
+  static int sDumpAudio = -1;
+  int dumpAudio = __atomic_load_n(&sDumpAudio, __ATOMIC_RELAXED);
+  if (dumpAudio < 0) {
+    dumpAudio = getenv("MOZ_DUMP_AUDIO") != nullptr;
+    __atomic_store_n(&sDumpAudio, dumpAudio, __ATOMIC_RELAXED);
+  }
+  if (!dumpAudio)
+    return nullptr;
+#else
   if (!getenv("MOZ_DUMP_AUDIO"))
     return nullptr;
+#endif
   char buf[100];
   SprintfLiteral(buf, "dumped-audio-%d.wav", ++gDumpedAudioCount);
   FILE* f = fopen(buf, "wb");

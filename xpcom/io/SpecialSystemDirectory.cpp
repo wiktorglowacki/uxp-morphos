@@ -185,6 +185,27 @@ GetRegWindowsAppDataFolder(bool aLocal, nsIFile** aFile)
 
 #endif // XP_WIN
 
+#if defined(XP_MORPHOS)
+static const char*
+CacheMorphOSEnvDir(const char* aVal)
+{
+  if (!aVal || !*aVal) {
+    return "";
+  }
+  nsAutoCString trimmed(aVal);
+  trimmed.Trim("\r\n ", false, true);
+  if (trimmed.IsEmpty()) {
+    return "";
+  }
+  char* copy = static_cast<char*>(malloc(trimmed.Length() + 1));
+  if (!copy) {
+    return "";
+  }
+  memcpy(copy, trimmed.get(), trimmed.Length() + 1);
+  return copy;
+}
+#endif
+
 #if defined(XP_UNIX)
 static nsresult
 GetUnixHomeDir(nsIFile** aFile)
@@ -195,14 +216,23 @@ GetUnixHomeDir(nsIFile** aFile)
   // nsDependentCString() is a strlen(NULL).  Fall back to the program
   // directory, which is where this port already keeps its profile, so that
   // "Home" resolves to a real, writable drawer instead of crashing.
-  const char* home = PR_GetEnv("HOME");
-  if (!home || !*home) {
-    home = "PROGDIR:";
+  // Cache once to avoid repeated libnix getenv() allocations.
+  static const char* sCachedHome = nullptr;
+  const char* home = __atomic_load_n(&sCachedHome, __ATOMIC_ACQUIRE);
+  if (!home) {
+    const char* val = CacheMorphOSEnvDir(PR_GetEnv("HOME"));
+    const char* expected = nullptr;
+    if (__atomic_compare_exchange_n(&sCachedHome, &expected, val, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      home = val;
+    } else {
+      if (*val) {
+        free(const_cast<char*>(val));
+      }
+      home = expected;
+    }
   }
-  // libnix getenv() is GetVar() with binary-var semantics; be defensive about
-  // a trailing newline from a hand-set ENV:HOME.
-  nsAutoCString homePath(home);
-  homePath.Trim("\r\n ", false, true);
+  nsDependentCString homePath(*home ? home : "PROGDIR:");
   return NS_NewNativeLocalFile(homePath, true, aFile);
 #else
   return NS_NewNativeLocalFile(nsDependentCString(PR_GetEnv("HOME")),
@@ -610,21 +640,33 @@ GetSpecialSystemDirectory(SystemDirectories aSystemSystemDirectory,
       // an installation with TMPDIR pointing at a writable drawer -- the
       // launchers on the CD do exactly that.  A RAM: fallback is not offered:
       // it would turn a loud failure into a slow one on a 2 GB machine.
-      const char* envPath = PR_GetEnv("TMPDIR");
-      if (!envPath || !*envPath) {
-        envPath = PR_GetEnv("TMP");
-      }
-      if (!envPath || !*envPath) {
-        envPath = PR_GetEnv("TEMP");
+      static const char* sCachedTempEnv = nullptr;
+      const char* envDir = __atomic_load_n(&sCachedTempEnv, __ATOMIC_ACQUIRE);
+      if (!envDir) {
+        const char* envPath = PR_GetEnv("TMPDIR");
+        if (!envPath || !*envPath) {
+          envPath = PR_GetEnv("TMP");
+        }
+        if (!envPath || !*envPath) {
+          envPath = PR_GetEnv("TEMP");
+        }
+        const char* val = CacheMorphOSEnvDir(envPath);
+        const char* expected = nullptr;
+        if (__atomic_compare_exchange_n(&sCachedTempEnv, &expected, val, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          envDir = val;
+        } else {
+          if (*val) {
+            free(const_cast<char*>(val));
+          }
+          envDir = expected;
+        }
       }
 
-      if (envPath && *envPath) {
-        nsAutoCString envDir(envPath);
-        // libnix getenv() is GetVar() with binary-var semantics; be defensive
-        // about a trailing newline from a hand-set ENV var.
-        envDir.Trim("\r\n ", false, true);
-        if (!envDir.IsEmpty() && EnsureMorphOSDirectory(envDir)) {
-          return NS_NewNativeLocalFile(envDir, true, aFile);
+      if (*envDir) {
+        nsDependentCString dir(envDir);
+        if (EnsureMorphOSDirectory(dir)) {
+          return NS_NewNativeLocalFile(dir, true, aFile);
         }
       }
       if (EnsureMorphOSDirectory(NS_LITERAL_CSTRING("PROGDIR:tmp"))) {
