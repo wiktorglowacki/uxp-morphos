@@ -6,6 +6,11 @@
 
 #include "SSE.h"
 
+#ifdef __MORPHOS__
+#include <exec/system.h>
+#include <proto/exec.h>
+#endif
+
 #ifdef HAVE_CPUID_H
 // cpuid.h is available on gcc 4.3 and higher on i386 and x86_64
 #include <cpuid.h>
@@ -15,6 +20,17 @@
 #endif
 
 namespace {
+
+#ifdef __MORPHOS__
+static bool
+has_vmx()
+{
+  ULONG enabled = 0;
+  ULONG copied = NewGetSystemAttrsA(&enabled, sizeof(enabled),
+                                    SYSTEMINFOTYPE_PPC_ALTIVEC, nullptr);
+  return copied == sizeof(enabled) && enabled != 0;
+}
+#endif
 
 // SSE.h has parallel #ifs which declare MOZILLA_SSE_HAVE_CPUID_DETECTION.
 // We can't declare these functions in the header file, however, because
@@ -135,6 +151,10 @@ has_cpuid_bits(unsigned int level, CPUIDRegister reg, unsigned int bits)
 namespace mozilla {
 
 namespace sse_private {
+
+#ifdef __MORPHOS__
+  bool vmx_enabled = has_vmx();
+#endif
 
 #if defined(MOZILLA_SSE_HAVE_CPUID_DETECTION)
 

@@ -184,6 +184,17 @@
 
 namespace mozilla {
 
+// HAVE_ALTIVEC means that an optimized implementation can be built, not that
+// every MorphOS CPU can execute it. Other ports retain their VMX build target.
+#ifdef __MORPHOS__
+  namespace sse_private {
+    extern bool MFBT_DATA vmx_enabled;
+  }
+  inline bool supports_vmx() { return sse_private::vmx_enabled; }
+#else
+  inline bool supports_vmx() { return true; }
+#endif
+
   namespace sse_private {
 #if defined(MOZILLA_SSE_HAVE_CPUID_DETECTION)
 #if !defined(MOZILLA_PRESUME_MMX)

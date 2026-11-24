@@ -67,6 +67,22 @@ TimespecToNs(const struct timespec& aTs)
   return baseNs + uint64_t(aTs.tv_nsec);
 }
 
+#if defined(XP_MORPHOS)
+// libnix implements clock_gettime(CLOCK_MONOTONIC) as a timebase read followed
+// by three software 64-bit divisions (__udivdi3/__umoddi3/__udivdi3) to turn
+// the ticks into nanoseconds, and TimeStamp::Now() is on hot paths.  Store the
+// raw timebase ticks and convert on demand, as TimeStamp_darwin.cpp does: the
+// only division left is the tick->nanosecond scale, computed once in Startup().
+static double sNsPerTick = 1.0;
+
+static uint64_t
+ClockTimeNs()
+{
+  // Tear-free mftbu/mftb/mftbu retry loop; monotonic and 64-bit wide, so it
+  // cannot wrap in any run of this program.
+  return uint64_t(__builtin_ppc_get_timebase());
+}
+#else
 static uint64_t
 ClockTimeNs()
 {
@@ -83,6 +99,7 @@ ClockTimeNs()
   // the year 2037.
   return TimespecToNs(ts);
 }
+#endif
 
 static uint64_t
 ClockResolutionNs()
@@ -112,12 +129,18 @@ ClockResolutionNs()
   }
 
   if (0 == minres) {
+#if defined(XP_MORPHOS)
+    // The samples are timebase ticks, not nanoseconds, so clock_getres() (ns)
+    // cannot be the fallback: two adjacent reads can land in the same tick.
+    minres = 1;
+#else
     // measurable resolution is either incredibly low, ~1ns, or very
     // high.  fall back on clock_getres()
     struct timespec ts;
     if (0 == clock_getres(CLOCK_MONOTONIC, &ts)) {
       minres = TimespecToNs(ts);
     }
+#endif
   }
 
   if (0 == minres) {
@@ -134,7 +157,11 @@ namespace mozilla {
 double
 BaseTimeDurationPlatformUtils::ToSeconds(int64_t aTicks)
 {
+#if defined(XP_MORPHOS)
+  return (double(aTicks) * sNsPerTick) / kNsPerSecd;
+#else
   return double(aTicks) / kNsPerSecd;
+#endif
 }
 
 double
@@ -144,13 +171,21 @@ BaseTimeDurationPlatformUtils::ToSecondsSigDigits(int64_t aTicks)
   int64_t valueSigDigs = sResolution * (aTicks / sResolution);
   // and chop off insignificant digits
   valueSigDigs = sResolutionSigDigs * (valueSigDigs / sResolutionSigDigs);
+#if defined(XP_MORPHOS)
+  return (double(valueSigDigs) * sNsPerTick) / kNsPerSecd;
+#else
   return double(valueSigDigs) / kNsPerSecd;
+#endif
 }
 
 int64_t
 BaseTimeDurationPlatformUtils::TicksFromMilliseconds(double aMilliseconds)
 {
+#if defined(XP_MORPHOS)
+  double result = (aMilliseconds * kNsPerMsd) / sNsPerTick;
+#else
   double result = aMilliseconds * kNsPerMsd;
+#endif
   if (result > INT64_MAX) {
     return INT64_MAX;
   } else if (result < INT64_MIN) {
@@ -179,6 +214,31 @@ TimeStamp::Startup()
   if (clock_gettime(CLOCK_MONOTONIC, &dummy) != 0) {
     MOZ_CRASH("CLOCK_MONOTONIC is absent!");
   }
+
+#if defined(XP_MORPHOS)
+  // One division pair per process instead of one per Now(): sample the
+  // timebase and CLOCK_MONOTONIC across a 20 ms sleep.  Both are the same
+  // counter, so the scale needs no knowledge of the hardware timebase
+  // frequency.  The ns samples sit inside the tick window, which bounds the
+  // read skew at ~1e-4 worst case (~1e-5 typical) on top of the ~1.5e-6 tick
+  // quantisation of a ~660,000-tick window.
+  uint64_t ticks0 = ClockTimeNs();
+  if (clock_gettime(CLOCK_MONOTONIC, &dummy) != 0) {
+    MOZ_CRASH("CLOCK_MONOTONIC is absent!");
+  }
+  usleep(20000);
+  struct timespec ns1;
+  if (clock_gettime(CLOCK_MONOTONIC, &ns1) != 0) {
+    MOZ_CRASH("CLOCK_MONOTONIC failed after Startup()!");
+  }
+  uint64_t ticks1 = ClockTimeNs();
+  if (ticks1 <= ticks0) {
+    // A stopped timebase would make every TimeDuration wrong; refuse it.
+    MOZ_CRASH("timebase does not advance!");
+  }
+  sNsPerTick = double(TimespecToNs(ns1) - TimespecToNs(dummy)) /
+               double(ticks1 - ticks0);
+#endif
 
   sResolution = ClockResolutionNs();
 

@@ -54,7 +54,7 @@ if not CONFIG['JS_STANDALONE']:
         'WindowsDllBlocklist.h',
     ]
 
-    if CONFIG['CPU_ARCH'].startswith('x86'):
+    if CONFIG['CPU_ARCH'].startswith('x86') or CONFIG['OS_TARGET'] == 'MorphOS':
         SOURCES += ['SSE.cpp']
 
     if CONFIG['CPU_ARCH'] == 'arm':

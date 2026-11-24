@@ -14,6 +14,15 @@
  */
 MFBT_API void mozalloc_handle_oom(size_t requestedSize);
 
+#ifdef __MORPHOS__
+/**
+ * Abort-only OOM: shows an Abort-only requester and always aborts.  For
+ * infallible callers (NS_ABORT_OOM) that have no retry loop and must never
+ * continue; this never returns.
+ */
+MFBT_API MOZ_NORETURN void mozalloc_handle_oom_abort(size_t aSize);
+#endif
+
 /**
  * Called by embedders (specifically Mozilla breakpad) which wants to be
  * notified of an intentional abort, to annotate any crash report with

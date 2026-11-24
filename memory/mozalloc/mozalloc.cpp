@@ -6,6 +6,7 @@
 #include <cstdlib>              // These need to be included before overriding
 #include <string.h>             // with clang on 32-bit ARM Linux -dbsoft
 #include <stddef.h>             // for size_t
+#include <stdint.h>
 
 // Building with USE_STATIC_LIBS = True sets -MT instead of -MD. -MT sets _MT,
 // while -MD sets _MT and _DLL.
@@ -209,6 +210,13 @@ moz_malloc_usable_size(void *ptr)
     return malloc_usable_size_impl(ptr);
 #elif defined(XP_WIN)
     return _msize(ptr);
+#elif defined(XP_MORPHOS)
+    // shortcut: libnix's free/realloc prefix ABI; revalidate on toolchain changes.
+    const uint32_t* header = static_cast<const uint32_t*>(ptr) - 1;
+    if (!*header)
+        --header;
+    return *header - (reinterpret_cast<uintptr_t>(ptr) -
+                      reinterpret_cast<uintptr_t>(header));
 #else
     return 0;
 #endif
