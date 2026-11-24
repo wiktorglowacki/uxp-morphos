@@ -50,6 +50,11 @@
 #include "mozilla/TimeStamp.h"
 #include <pthread.h>
 
+#if defined(XP_MORPHOS)
+#include <exec/system.h>
+#include <proto/exec.h>
+#endif
+
 // Estimate of the smallest duration of time we can measure.
 static uint64_t sResolution;
 static uint64_t sResolutionSigDigs;
@@ -216,28 +221,32 @@ TimeStamp::Startup()
   }
 
 #if defined(XP_MORPHOS)
-  // One division pair per process instead of one per Now(): sample the
-  // timebase and CLOCK_MONOTONIC across a 20 ms sleep.  Both are the same
-  // counter, so the scale needs no knowledge of the hardware timebase
-  // frequency.  The ns samples sit inside the tick window, which bounds the
-  // read skew at ~1e-4 worst case (~1e-5 typical) on top of the ~1.5e-6 tick
-  // quantisation of a ~660,000-tick window.
-  uint64_t ticks0 = ClockTimeNs();
-  if (clock_gettime(CLOCK_MONOTONIC, &dummy) != 0) {
-    MOZ_CRASH("CLOCK_MONOTONIC is absent!");
+  // Query the hardware timebase frequency directly from exec.library so
+  // startup avoids a 20 ms sleep.  Fall back to measuring timebase ticks
+  // against CLOCK_MONOTONIC across 20 ms only if the query is unavailable.
+  ULONG tbFreq = 0;
+  if (NewGetSystemAttrsA(&tbFreq, sizeof(tbFreq),
+                         SYSTEMINFOTYPE_TBCLOCKFREQUENCY, nullptr) == sizeof(tbFreq) &&
+      tbFreq > 0) {
+    sNsPerTick = kNsPerSecd / double(tbFreq);
+  } else {
+    uint64_t ticks0 = ClockTimeNs();
+    if (clock_gettime(CLOCK_MONOTONIC, &dummy) != 0) {
+      MOZ_CRASH("CLOCK_MONOTONIC is absent!");
+    }
+    usleep(20000);
+    struct timespec ns1;
+    if (clock_gettime(CLOCK_MONOTONIC, &ns1) != 0) {
+      MOZ_CRASH("CLOCK_MONOTONIC failed after Startup()!");
+    }
+    uint64_t ticks1 = ClockTimeNs();
+    if (ticks1 <= ticks0) {
+      // A stopped timebase would make every TimeDuration wrong; refuse it.
+      MOZ_CRASH("timebase does not advance!");
+    }
+    sNsPerTick = double(TimespecToNs(ns1) - TimespecToNs(dummy)) /
+                 double(ticks1 - ticks0);
   }
-  usleep(20000);
-  struct timespec ns1;
-  if (clock_gettime(CLOCK_MONOTONIC, &ns1) != 0) {
-    MOZ_CRASH("CLOCK_MONOTONIC failed after Startup()!");
-  }
-  uint64_t ticks1 = ClockTimeNs();
-  if (ticks1 <= ticks0) {
-    // A stopped timebase would make every TimeDuration wrong; refuse it.
-    MOZ_CRASH("timebase does not advance!");
-  }
-  sNsPerTick = double(TimespecToNs(ns1) - TimespecToNs(dummy)) /
-               double(ticks1 - ticks0);
 #endif
 
   sResolution = ClockResolutionNs();

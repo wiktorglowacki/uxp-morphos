@@ -34,6 +34,12 @@
 #include <sys/statvfs.h>
 #endif
 
+#if defined(MORPHOS)
+#include <stdint.h>
+#include <exec/system.h>
+#include <proto/exec.h>
+#endif
+
 /*
  * Make sure _PRSockLen_t is 32-bit, because we will cast a PRUint32* or
  * PRInt32* pointer to a _PRSockLen_t* pointer.
@@ -3035,6 +3041,28 @@ PRIntervalTime _PR_UNIX_TicksPerSecond()
 #if defined(_PR_HAVE_CLOCK_MONOTONIC)
 PRIntervalTime _PR_UNIX_GetInterval2()
 {
+#if defined(MORPHOS)
+    static double sMsPerTick = 0.0;
+    static int sTbInit = 0;
+    if (!__atomic_load_n(&sTbInit, __ATOMIC_ACQUIRE)) {
+        double ms = 0.0;
+        ULONG tbFreq = 0;
+        if (NewGetSystemAttrsA(&tbFreq, sizeof(tbFreq),
+                               SYSTEMINFOTYPE_TBCLOCKFREQUENCY, NULL) == sizeof(tbFreq) &&
+            tbFreq > 0) {
+            ms = 1000.0 / (double)tbFreq;
+        }
+        Forbid();
+        if (!sTbInit) {
+            sMsPerTick = ms;
+            __atomic_store_n(&sTbInit, 1, __ATOMIC_RELEASE);
+        }
+        Permit();
+    }
+    if (sMsPerTick > 0.0) {
+        return (PRIntervalTime)(uint64_t)((double)__builtin_ppc_get_timebase() * sMsPerTick);
+    }
+#endif
     struct timespec time;
     PRIntervalTime ticks;
 
