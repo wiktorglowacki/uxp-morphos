@@ -1,0 +1,37 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+# The MorphOS libnix compatibility shim (MorphOSCompat.{c,h}) as a standalone
+# static library.  Targets which do not link mfbt (NSS's gyp-built cmd tools,
+# future standalone DSOs) link this directly; everything else keeps getting it
+# through libxul's USE_LIBS.  The source is XP_MORPHOS-guarded and compiles to
+# an empty object elsewhere; it stays out of UNIFIED_SOURCES because it is
+# plain C with file-static state.
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    Library('morphoscompat')
+
+    SOURCES += [
+        '/mfbt/MorphOSAllocTrace.c',
+        '/mfbt/MorphOSCompat.c',
+        'MorphOSCompatCxx.cpp',
+    ]
+    # PowerFox equality leaves (mfbt/MorphOSChar16.h): Char16Asm.S for
+    # char16_t, Char8Asm.S for latin1/char.  They live here, rather than in
+    # js/src or xpcom/string, because both libxul and the js shell link this
+    # library: one definition serves js::EqualChars and
+    # nsTSubstring_CharT::Equals without a second copy in either archive.
+    # PPC only; the C fallback in the header covers every other target.
+    # (This tree routes '.S' entries in SOURCES to SSRCS, not ASFILES.)
+    if CONFIG['CPU_ARCH'] == 'ppc':
+        SOURCES += ['Char16Asm.S', 'Char8Asm.S']
+    # Retain the SDK on other targets; generic G4 measurements regress in bulk.
+    if '-mcpu=e5500' in CONFIG['OS_CFLAGS']:
+        SOURCES += ['/mfbt/MorphOSFastMem.c']
+        # Match the native-tested leaf and prevent recursive loop recognition.
+        SOURCES['/mfbt/MorphOSFastMem.c'].flags += [
+            '-O2',
+            '-fno-builtin',
+            '-fno-tree-loop-distribute-patterns',
+            '-fno-tree-vectorize',
+        ]
