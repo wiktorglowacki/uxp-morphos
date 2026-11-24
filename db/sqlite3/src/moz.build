@@ -95,8 +95,9 @@ DEFINES['SQLITE_OMIT_DECLTYPE'] = True
 # performance and doesn't suffer from a full separate tmp partition.
 # Exclude 32bit platforms due to address space fragmentation issues.
 # System Sqlite is managed through a PRAGMA instead.
-if CONFIG['HAVE_64BIT_BUILD']:
-    # On 64bit platforms default to a MEMORY temp store for performance.
+if CONFIG['HAVE_64BIT_BUILD'] or CONFIG['OS_TARGET'] == 'MorphOS':
+    # On 64bit platforms (and MorphOS to avoid SFS etilqs_* temp-file churn)
+    # default to a MEMORY temp store for performance.
     DEFINES['SQLITE_TEMP_STORE'] = 2
 
 # Suppress warnings in third-party code.

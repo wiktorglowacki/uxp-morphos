@@ -29856,6 +29856,9 @@ SQLITE_PRIVATE sqlite3_mutex_methods const *sqlite3DefaultMutex(void){
 #ifdef SQLITE_MUTEX_PTHREADS
 
 #include <pthread.h>
+#if defined(XP_MORPHOS)
+#include <proto/exec.h>
+#endif
 
 /*
 ** The sqlite3_mutex.id, sqlite3_mutex.nRef, and sqlite3_mutex.owner fields
@@ -29929,10 +29932,43 @@ SQLITE_PRIVATE void sqlite3MemoryBarrier(void){
 #endif
 }
 
+static sqlite3_mutex staticMutexes[] = {
+  SQLITE3_MUTEX_INITIALIZER(2),
+  SQLITE3_MUTEX_INITIALIZER(3),
+  SQLITE3_MUTEX_INITIALIZER(4),
+  SQLITE3_MUTEX_INITIALIZER(5),
+  SQLITE3_MUTEX_INITIALIZER(6),
+  SQLITE3_MUTEX_INITIALIZER(7),
+  SQLITE3_MUTEX_INITIALIZER(8),
+  SQLITE3_MUTEX_INITIALIZER(9),
+  SQLITE3_MUTEX_INITIALIZER(10),
+  SQLITE3_MUTEX_INITIALIZER(11),
+  SQLITE3_MUTEX_INITIALIZER(12),
+  SQLITE3_MUTEX_INITIALIZER(13)
+};
+
 /*
 ** Initialize and deinitialize the mutex subsystem.
 */
-static int pthreadMutexInit(void){ return SQLITE_OK; }
+static int pthreadMutexInit(void){
+#if defined(XP_MORPHOS)
+  /* Ensure staticMutexes[] semaphores are initialized before direct
+  ** ObtainSemaphore()/AttemptSemaphore()/ReleaseSemaphore() calls. */
+  static int sStaticMutexesInit = 0;
+  if( !__atomic_load_n(&sStaticMutexesInit, __ATOMIC_ACQUIRE) ){
+    Forbid();
+    if( !sStaticMutexesInit ){
+      int i;
+      for( i = 0; i < ArraySize(staticMutexes); i++ ){
+        pthread_mutex_init(&staticMutexes[i].mutex, 0);
+      }
+      __atomic_store_n(&sStaticMutexesInit, 1, __ATOMIC_RELEASE);
+    }
+    Permit();
+  }
+#endif
+  return SQLITE_OK;
+}
 static int pthreadMutexEnd(void){ return SQLITE_OK; }
 
 /*
@@ -29984,20 +30020,6 @@ static int pthreadMutexEnd(void){ return SQLITE_OK; }
 ** the same type number.
 */
 static sqlite3_mutex *pthreadMutexAlloc(int iType){
-  static sqlite3_mutex staticMutexes[] = {
-    SQLITE3_MUTEX_INITIALIZER(2),
-    SQLITE3_MUTEX_INITIALIZER(3),
-    SQLITE3_MUTEX_INITIALIZER(4),
-    SQLITE3_MUTEX_INITIALIZER(5),
-    SQLITE3_MUTEX_INITIALIZER(6),
-    SQLITE3_MUTEX_INITIALIZER(7),
-    SQLITE3_MUTEX_INITIALIZER(8),
-    SQLITE3_MUTEX_INITIALIZER(9),
-    SQLITE3_MUTEX_INITIALIZER(10),
-    SQLITE3_MUTEX_INITIALIZER(11),
-    SQLITE3_MUTEX_INITIALIZER(12),
-    SQLITE3_MUTEX_INITIALIZER(13)
-  };
   sqlite3_mutex *p;
   switch( iType ){
     case SQLITE_MUTEX_RECURSIVE: {
@@ -30109,7 +30131,12 @@ static void pthreadMutexEnter(sqlite3_mutex *p){
 #else
   /* Use the built-in recursive mutexes if they are available.
   */
+#if defined(XP_MORPHOS)
+  /* Exec SignalSemaphores are natively recursive; bypass libpthread wrapper. */
+  ObtainSemaphore(&p->mutex.semaphore);
+#else
   pthread_mutex_lock(&p->mutex);
+#endif
 #if SQLITE_MUTEX_NREF
   assert( p->nRef>0 || p->owner==0 );
   p->owner = pthread_self();
@@ -30155,7 +30182,11 @@ static int pthreadMutexTry(sqlite3_mutex *p){
 #else
   /* Use the built-in recursive mutexes if they are available.
   */
+#if defined(XP_MORPHOS)
+  if( AttemptSemaphore(&p->mutex.semaphore) ){
+#else
   if( pthread_mutex_trylock(&p->mutex)==0 ){
+#endif
 #if SQLITE_MUTEX_NREF
     p->owner = pthread_self();
     p->nRef++;
@@ -30193,7 +30224,11 @@ static void pthreadMutexLeave(sqlite3_mutex *p){
     pthread_mutex_unlock(&p->mutex);
   }
 #else
+#if defined(XP_MORPHOS)
+  ReleaseSemaphore(&p->mutex.semaphore);
+#else
   pthread_mutex_unlock(&p->mutex);
+#endif
 #endif
 
 #ifdef SQLITE_DEBUG

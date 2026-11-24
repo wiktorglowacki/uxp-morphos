@@ -747,7 +747,7 @@ Connection::initializeInternal()
     return closeFailedOpen(srv);
   }
 
-#if defined(MOZ_MEMORY_TEMP_STORE_PRAGMA)
+#if defined(MOZ_MEMORY_TEMP_STORE_PRAGMA) || defined(XP_MORPHOS)
   (void)ExecuteSimpleSQL(NS_LITERAL_CSTRING("PRAGMA temp_store = 2;"));
 #endif
 
