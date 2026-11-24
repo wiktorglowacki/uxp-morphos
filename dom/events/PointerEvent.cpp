@@ -14,12 +14,13 @@ namespace dom {
 
 PointerEvent::PointerEvent(EventTarget* aOwner,
                            nsPresContext* aPresContext,
-                           WidgetPointerEvent* aEvent)
+                           WidgetMouseEvent* aEvent)
   : MouseEvent(aOwner, aPresContext,
                aEvent ? aEvent :
                         new WidgetPointerEvent(false, eVoidEvent, nullptr))
 {
-  NS_ASSERTION(mEvent->mClass == ePointerEventClass,
+  NS_ASSERTION(mEvent->mClass == ePointerEventClass ||
+               mEvent->mClass == eMouseEventClass,
                "event type mismatch ePointerEventClass");
 
   WidgetMouseEvent* mouseEvent = mEvent->AsMouseEvent();
@@ -32,8 +33,10 @@ PointerEvent::PointerEvent(EventTarget* aOwner,
     mouseEvent->inputSource = nsIDOMMouseEvent::MOZ_SOURCE_UNKNOWN;
   }
   // 5.2 Pointer Event types, for all pointer events, |detail| attribute SHOULD
-  // be 0.
-  mDetail = 0;
+  // be 0.  A click keeps its click count (UI Events).
+  if (mEvent->mClass == ePointerEventClass) {
+    mDetail = 0;
+  }
 }
 
 static uint16_t
@@ -116,64 +119,84 @@ PointerEvent::Constructor(const GlobalObject& aGlobal,
   return Constructor(owner, aType, aParam);
 }
 
+// A click or contextmenu that no pointing device produced: element.click(),
+// keyboard activation, the context menu key.  Pointer Events gives these
+// pointerId -1, isPrimary false and pointerType "".
+static bool
+IsNotFromPointer(WidgetEvent* aEvent)
+{
+  WidgetMouseEvent* mouseEvent = aEvent->AsMouseEvent();
+  return !aEvent->AsPointerEvent() &&
+         (mouseEvent->inputSource == nsIDOMMouseEvent::MOZ_SOURCE_UNKNOWN ||
+          mouseEvent->inputSource == nsIDOMMouseEvent::MOZ_SOURCE_KEYBOARD ||
+          mouseEvent->IsContextMenuKeyEvent());
+}
+
 void
 PointerEvent::GetPointerType(nsAString& aPointerType)
 {
-  ConvertPointerTypeToString(mEvent->AsPointerEvent()->inputSource, aPointerType);
+  if (IsNotFromPointer(mEvent)) {
+    aPointerType.Truncate();
+    return;
+  }
+  ConvertPointerTypeToString(mEvent->AsMouseEvent()->inputSource, aPointerType);
 }
 
 int32_t
 PointerEvent::PointerId()
 {
-  return mEvent->AsPointerEvent()->pointerId;
+  return IsNotFromPointer(mEvent) ? -1 : mEvent->AsMouseEvent()->pointerId;
 }
 
 int32_t
 PointerEvent::Width()
 {
-  return mEvent->AsPointerEvent()->mWidth;
+  WidgetPointerEvent* pointerEvent = mEvent->AsPointerEvent();
+  return pointerEvent ? pointerEvent->mWidth : 1;
 }
 
 int32_t
 PointerEvent::Height()
 {
-  return mEvent->AsPointerEvent()->mHeight;
+  WidgetPointerEvent* pointerEvent = mEvent->AsPointerEvent();
+  return pointerEvent ? pointerEvent->mHeight : 1;
 }
 
 float
 PointerEvent::Pressure()
 {
-  return mEvent->AsPointerEvent()->pressure;
+  return mEvent->AsMouseEvent()->pressure;
 }
 
 float
 PointerEvent::TangentialPressure()
 {
-  return mEvent->AsPointerEvent()->tangentialPressure;
+  return mEvent->AsMouseEvent()->tangentialPressure;
 }
 
 int32_t
 PointerEvent::TiltX()
 {
-  return mEvent->AsPointerEvent()->tiltX;
+  return mEvent->AsMouseEvent()->tiltX;
 }
 
 int32_t
 PointerEvent::TiltY()
 {
-  return mEvent->AsPointerEvent()->tiltY;
+  return mEvent->AsMouseEvent()->tiltY;
 }
 
 int32_t
 PointerEvent::Twist()
 {
-  return mEvent->AsPointerEvent()->twist;
+  return mEvent->AsMouseEvent()->twist;
 }
 
 bool
 PointerEvent::IsPrimary()
 {
-  return mEvent->AsPointerEvent()->mIsPrimary;
+  WidgetPointerEvent* pointerEvent = mEvent->AsPointerEvent();
+  return pointerEvent ? pointerEvent->mIsPrimary : !IsNotFromPointer(mEvent);
 }
 
 } // namespace dom
@@ -185,7 +208,7 @@ using namespace mozilla::dom;
 already_AddRefed<PointerEvent>
 NS_NewDOMPointerEvent(EventTarget* aOwner,
                       nsPresContext* aPresContext,
-                      WidgetPointerEvent *aEvent)
+                      WidgetMouseEvent* aEvent)
 {
   RefPtr<PointerEvent> it = new PointerEvent(aOwner, aPresContext, aEvent);
   return it.forget();

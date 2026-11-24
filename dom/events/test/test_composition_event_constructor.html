@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>CompositionEvent constructor (Mozilla bug 1002256)</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<div id="target"></div>
+<script>
+// https://bugzilla.mozilla.org/show_bug.cgi?id=1002256
+for (let event of [new CompositionEvent("compositionstart"),
+                   new CompositionEvent("compositionstart", {})]) {
+  ok(event instanceof CompositionEvent, "CompositionEvent instance");
+  ok(event instanceof UIEvent, "Inherits UIEvent");
+  is(event.type, "compositionstart", "Type is initialized");
+  is(event.data, "", "Data defaults to an empty string");
+  is(event.locale, "", "Locale defaults to an empty string");
+  is(event.view, null, "View defaults to null");
+  is(event.detail, 0, "Detail defaults to zero");
+  ok(!event.bubbles && !event.cancelable && !event.composed,
+     "Event flags default to false");
+  ok(!event.isTrusted, "Script-created event is untrusted");
+}
+
+let event = new CompositionEvent("compositionend", {
+  bubbles: true, cancelable: true, composed: true,
+  view: window, detail: 7, data: "Zażółć 日本語", locale: "ignored"
+});
+is(event.data, "Zażółć 日本語", "Constructor preserves Unicode data");
+is(event.view, window, "Constructor initializes view");
+is(event.detail, 7, "Constructor initializes inherited detail");
+is(event.locale, "", "Non-standard locale is not a constructor dictionary member");
+ok(event.bubbles && event.cancelable && event.composed,
+   "Constructor initializes all event flags");
+is(new CompositionEvent("compositionupdate", {data: null}).data, "null",
+   "Constructor data uses DOMString conversion");
+
+let target = document.getElementById("target");
+let received = false;
+document.body.addEventListener("compositionend", function listener(dispatched) {
+  document.body.removeEventListener("compositionend", listener);
+  received = true;
+  is(dispatched, event, "Constructed event bubbles to its parent");
+  ok(!dispatched.isTrusted, "Dispatch does not make the event trusted");
+  dispatched.preventDefault();
+});
+ok(!target.dispatchEvent(event), "Constructed event can be canceled");
+ok(received, "Constructed event was delivered");
+
+let legacy = document.createEvent("CompositionEvent");
+legacy.initCompositionEvent("compositionupdate", true, false,
+                            window, "legacy", "pl");
+is(legacy.data, "legacy", "Legacy initializer still sets data");
+is(legacy.locale, "pl", "Legacy initializer still sets locale");
+</script>

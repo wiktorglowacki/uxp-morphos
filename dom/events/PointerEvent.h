@@ -19,9 +19,11 @@ namespace dom {
 class PointerEvent : public MouseEvent
 {
 public:
+  // aEvent is a WidgetPointerEvent, or the WidgetMouseEvent of a click,
+  // auxclick or contextmenu (see EventDispatcher::CreateEvent).
   PointerEvent(EventTarget* aOwner,
                nsPresContext* aPresContext,
-               WidgetPointerEvent* aEvent);
+               WidgetMouseEvent* aEvent);
 
   virtual JSObject* WrapObjectInternal(JSContext* aCx, JS::Handle<JSObject*> aGivenProto) override
   {
@@ -59,6 +61,6 @@ void ConvertPointerTypeToString(uint16_t aPointerTypeSrc, nsAString& aPointerTyp
 already_AddRefed<mozilla::dom::PointerEvent>
 NS_NewDOMPointerEvent(mozilla::dom::EventTarget* aOwner,
                       nsPresContext* aPresContext,
-                      mozilla::WidgetPointerEvent* aEvent);
+                      mozilla::WidgetMouseEvent* aEvent);
 
 #endif // mozilla_dom_PointerEvent_h_

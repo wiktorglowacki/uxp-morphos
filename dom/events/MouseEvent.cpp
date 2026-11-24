@@ -342,6 +342,10 @@ MouseEvent::GetScreenX(int32_t* aScreenX)
 int32_t
 MouseEvent::ScreenX()
 {
+  if (mEvent->mFlags.mIsPositionless) {
+    return 0;
+  }
+
   return Event::GetScreenCoords(mPresContext, mEvent, mEvent->mRefPoint).x;
 }
 
@@ -356,6 +360,10 @@ MouseEvent::GetScreenY(int32_t* aScreenY)
 int32_t
 MouseEvent::ScreenY()
 {
+  if (mEvent->mFlags.mIsPositionless) {
+    return 0;
+  }
+
   return Event::GetScreenCoords(mPresContext, mEvent, mEvent->mRefPoint).y;
 }
 
@@ -371,6 +379,10 @@ MouseEvent::GetClientX(int32_t* aClientX)
 int32_t
 MouseEvent::ClientX()
 {
+  if (mEvent->mFlags.mIsPositionless) {
+    return 0;
+  }
+
   return Event::GetClientCoords(mPresContext, mEvent, mEvent->mRefPoint,
                                 mClientPoint).x;
 }
@@ -386,6 +398,10 @@ MouseEvent::GetClientY(int32_t* aClientY)
 int32_t
 MouseEvent::ClientY()
 {
+  if (mEvent->mFlags.mIsPositionless) {
+    return 0;
+  }
+
   return Event::GetClientCoords(mPresContext, mEvent, mEvent->mRefPoint,
                                 mClientPoint).y;
 }
@@ -393,6 +409,10 @@ MouseEvent::ClientY()
 int32_t
 MouseEvent::OffsetX()
 {
+  if (mEvent->mFlags.mIsPositionless) {
+    return 0;
+  }
+
   return Event::GetOffsetCoords(mPresContext, mEvent, mEvent->mRefPoint,
                                 mClientPoint).x;
 }
@@ -400,6 +420,10 @@ MouseEvent::OffsetX()
 int32_t
 MouseEvent::OffsetY()
 {
+  if (mEvent->mFlags.mIsPositionless) {
+    return 0;
+  }
+
   return Event::GetOffsetCoords(mPresContext, mEvent, mEvent->mRefPoint,
                                 mClientPoint).y;
 }

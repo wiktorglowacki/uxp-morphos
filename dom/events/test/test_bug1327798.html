@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Test for bug 1327798</title>
+<script type="application/javascript" src="/tests/SimpleTest/SimpleTest.js"></script>
+<script type="text/javascript" src="/tests/SimpleTest/EventUtils.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+</head>
+<body>
+<a target="_blank" href="https://bugzilla.mozilla.org/show_bug.cgi?id=1327798">Mozilla Bug 1327798</a>
+<p id="display"></p>
+<div id="content" style="display: none;"></div>
+
+<div contenteditable="true" id="editable1"><b>Formatted Text</b><br></div>
+<pre>
+<script class="testbody" type="application/javascript">
+SimpleTest.waitForExplicitFinish();
+SimpleTest.waitForFocus(() => {
+  var editable = document.getElementById("editable1");
+  editable.focus();
+
+  window.getSelection().selectAllChildren(editable);
+
+  SpecialPowers.doCommand(window, "cmd_copy");
+
+  //--------- now check the content of the clipboard
+  var clipboard = SpecialPowers.Cc["@mozilla.org/widget/clipboard;1"]
+                               .getService(SpecialPowers.Ci.nsIClipboard);
+  // does the clipboard contain text/unicode data ?
+  ok(clipboard.hasDataMatchingFlavors(["text/unicode"], 1, clipboard.kGlobalClipboard),
+     "clipboard contains unicode text");
+  // does the clipboard contain text/html data ?
+  ok(clipboard.hasDataMatchingFlavors(["text/html"], 1, clipboard.kGlobalClipboard),
+     "clipboard contains html text");
+
+  let plainText;
+  let savedData;
+  let plainOnly = false;
+  function onPaste(e) {
+    is(e.type, "paste", "both commands dispatch the ordinary DOM paste event");
+    ok(e.isTrusted, "the editor command dispatches a trusted paste event");
+    savedData = e.clipboardData;
+    if (plainOnly) {
+      is(savedData.types.indexOf("text/html"), -1,
+         "plain-text paste does not expose the HTML flavor");
+      is(savedData.getData("text/html"), "",
+         "plain-text paste cannot read HTML clipboard data");
+      is(savedData.getData("text/plain"), plainText,
+         "plain-text paste preserves the exact ordinary-paste text");
+    } else {
+      ok(savedData.types.indexOf("text/html") >= 0,
+         "ordinary paste continues to expose HTML");
+      plainText = savedData.getData("text/plain");
+      ok(plainText.indexOf("Formatted Text") >= 0,
+         "ordinary paste exposes the copied text");
+    }
+    e.preventDefault();
+  }
+  window.addEventListener("paste", onPaste);
+  SpecialPowers.doCommand(window, "cmd_paste");
+  is(savedData.types.length, 0, "ordinary paste data is cleared after dispatch");
+  is(savedData.getData("text/plain"), "", "ordinary paste cannot retain clipboard access");
+  plainOnly = true;
+  SpecialPowers.doCommand(window, "cmd_pasteNoFormatting");
+  is(savedData.types.length, 0, "plain-text paste data is cleared after dispatch");
+  is(savedData.getData("text/plain"), "", "plain-text paste cannot retain clipboard access");
+  is(editable.innerHTML, "<b>Formatted Text</b><br>", "cancelled paste does not edit content");
+  window.removeEventListener("paste", onPaste);
+  SimpleTest.finish();
+});
+</script>
+</pre>
+</body>
+</html>

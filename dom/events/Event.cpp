@@ -712,6 +712,7 @@ Event::GetEventPopupControlState(WidgetEvent* aEvent, nsIDOMEvent* aDOMEvent)
     // triggered while handling user input. See
     // nsPresShell::HandleEventInternal() for details.
     if (EventStateManager::IsHandlingUserInput()) {
+      abuse = openBlocked;
       switch(aEvent->mMessage) {
       case eFormSelect:
         if (PopupAllowedForEvent("select")) {
@@ -733,6 +734,7 @@ Event::GetEventPopupControlState(WidgetEvent* aEvent, nsIDOMEvent* aDOMEvent)
     // while handling user input. See
     // nsPresShell::HandleEventInternal() for details.
     if (EventStateManager::IsHandlingUserInput()) {
+      abuse = openBlocked;
       switch(aEvent->mMessage) {
       case eEditorInput:
         if (PopupAllowedForEvent("input")) {
@@ -749,6 +751,7 @@ Event::GetEventPopupControlState(WidgetEvent* aEvent, nsIDOMEvent* aDOMEvent)
     // while handling user input. See
     // nsPresShell::HandleEventInternal() for details.
     if (EventStateManager::IsHandlingUserInput()) {
+      abuse = openBlocked;
       switch(aEvent->mMessage) {
       case eFormChange:
         if (PopupAllowedForEvent("change")) {
@@ -765,6 +768,7 @@ Event::GetEventPopupControlState(WidgetEvent* aEvent, nsIDOMEvent* aDOMEvent)
     break;
   case eKeyboardEventClass:
     if (aEvent->IsTrusted()) {
+      abuse = openBlocked;
       uint32_t key = aEvent->AsKeyboardEvent()->mKeyCode;
       switch(aEvent->mMessage) {
       case eKeyPress:
@@ -795,13 +799,17 @@ Event::GetEventPopupControlState(WidgetEvent* aEvent, nsIDOMEvent* aDOMEvent)
     break;
   case eTouchEventClass:
     if (aEvent->IsTrusted()) {
+      // Local hardening: openBlocked (pickers allowed) only for touch
+      // start/end, not touchmove (upstream sets it for every touch).
       switch (aEvent->mMessage) {
       case eTouchStart:
+        abuse = openBlocked;
         if (PopupAllowedForEvent("touchstart")) {
           abuse = openControlled;
         }
         break;
       case eTouchEnd:
+        abuse = openBlocked;
         if (PopupAllowedForEvent("touchend")) {
           abuse = openControlled;
         }
@@ -814,13 +822,18 @@ Event::GetEventPopupControlState(WidgetEvent* aEvent, nsIDOMEvent* aDOMEvent)
   case eMouseEventClass:
     if (aEvent->IsTrusted()) {
       if(aEvent->AsMouseEvent()->button == WidgetMouseEvent::eLeftButton) {
+        // Local hardening: openBlocked (pickers allowed) only for press,
+        // release and clicks, not mousemove/mouseover (upstream sets it for
+        // every left-button mouse event).
         switch(aEvent->mMessage) {
         case eMouseUp:
+          abuse = openBlocked;
           if (PopupAllowedForEvent("mouseup")) {
             abuse = openControlled;
           }
           break;
         case eMouseDown:
+          abuse = openBlocked;
           if (PopupAllowedForEvent("mousedown")) {
             abuse = openControlled;
           }
@@ -830,11 +843,13 @@ Event::GetEventPopupControlState(WidgetEvent* aEvent, nsIDOMEvent* aDOMEvent)
              historical status as a more legitimate event handler. If
              click popups are enabled in the prefs, clear the popup
              status completely. */
+          abuse = openBlocked;
           if (PopupAllowedForEvent("click")) {
             abuse = openAllowed;
           }
           break;
         case eMouseDoubleClick:
+          abuse = openBlocked;
           if (PopupAllowedForEvent("dblclick")) {
             abuse = openControlled;
           }
@@ -879,6 +894,7 @@ Event::GetEventPopupControlState(WidgetEvent* aEvent, nsIDOMEvent* aDOMEvent)
     // triggered while handling user input. See
     // nsPresShell::HandleEventInternal() for details.
     if (EventStateManager::IsHandlingUserInput()) {
+      abuse = openBlocked;
       switch(aEvent->mMessage) {
       case eFormSubmit:
         if (PopupAllowedForEvent("submit")) {

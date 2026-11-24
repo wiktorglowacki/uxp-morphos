@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox 54 onerror cancellation uses literal booleans</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<iframe id="target" hidden></iframe>
+<script>
+SimpleTest.waitForExplicitFinish();
+addEventListener("load", function() {
+  var target = document.getElementById("target").contentWindow;
+  var values = [true, false, "", "true", {}, 0, 1, -1, null, undefined,
+                2.5, NaN, Infinity, Symbol("return"), new Error("return"),
+                new Boolean(true), { valueOf() { return true; } }];
+  var assertions = 0;
+  try {
+    values.forEach(function(value, index) {
+      var calls = 0;
+      var error = new Error("event payload");
+      target.onerror = function(message, filename, line, column, actualError) {
+        calls++;
+        is(message, "message", "Window handler receives the message: " + index);
+        is(actualError, error, "Window handler preserves the error object: " + index);
+        assertions += 2;
+        return value;
+      };
+      var event = new target.ErrorEvent("error", {
+        cancelable: true, message: "message", error: error
+      });
+      var dispatched = target.dispatchEvent(event);
+      is(event.defaultPrevented, value === true,
+         "Only literal true cancels Window error: " + index);
+      is(dispatched, value !== true, "Dispatch result matches cancellation: " + index);
+      is(calls, 1, "Handler called exactly once: " + index);
+      assertions += 3;
+    });
+    target.onerror = null;
+
+    // Firefox 54 also reverses boolean cancellation for node error handlers.
+    // Modern Firefox uses ordinary false cancellation here instead.
+    var element = document.createElement("div");
+    [true, false, 1, ""].forEach(function(value, index) {
+      element.onerror = function() { return value; };
+      var event = new ErrorEvent("error", { cancelable: true });
+      element.dispatchEvent(event);
+      is(event.defaultPrevented, value === true,
+         "Firefox 54 element error cancels only for literal true: " + index);
+      assertions++;
+    });
+    is(assertions, 89, "All Window and element return-value checks ran");
+  } finally {
+    target.onerror = null;
+    SimpleTest.finish();
+  }
+});
+</script>

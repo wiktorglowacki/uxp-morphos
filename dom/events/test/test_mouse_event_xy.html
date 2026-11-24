@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MouseEvent coordinate aliases (Mozilla bug 424390)</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script>
+for (let coordinates of [[0, 0], [37, -19], [-2147483648, 2147483647]]) {
+  let event = new MouseEvent("mousemove", {
+    clientX: coordinates[0], clientY: coordinates[1], screenX: 103, screenY: 211
+  });
+  is(event.x, coordinates[0], "x aliases clientX rather than screenX");
+  is(event.y, coordinates[1], "y aliases clientY rather than screenY");
+  event.initMouseEvent("mousemove", false, false, window, 0,
+                      103, 211, -7, 23, false, false, false, false, 0, null);
+  is(event.x, event.clientX, "x follows legacy reinitialization");
+  is(event.y, event.clientY, "y follows legacy reinitialization");
+  is(event.x, -7, "Reinitialized x value");
+  is(event.y, 23, "Reinitialized y value");
+}
+let wheel = new WheelEvent("wheel", {clientX: 13, clientY: 29});
+is(wheel.x, 13, "Derived mouse event inherits x");
+is(wheel.y, 29, "Derived mouse event inherits y");
+</script>

@@ -26,6 +26,7 @@
 #include "mozilla/dom/CloseEvent.h"
 #include "mozilla/dom/CustomEvent.h"
 #include "mozilla/dom/DeviceOrientationEvent.h"
+#include "mozilla/dom/ErrorEvent.h"
 #include "mozilla/dom/EventTarget.h"
 #include "mozilla/dom/FocusEvent.h"
 #include "mozilla/dom/HashChangeEvent.h"
@@ -37,7 +38,9 @@
 #include "mozilla/dom/PageTransitionEvent.h"
 #include "mozilla/dom/PointerEvent.h"
 #include "mozilla/dom/PopStateEvent.h"
+#include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/dom/ScrollAreaEvent.h"
+#include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/dom/SimpleGestureEvent.h"
 #include "mozilla/dom/StorageEvent.h"
 #include "mozilla/dom/SubmitEvent.h"
@@ -53,6 +56,7 @@
 #include "mozilla/ipc/MessageChannel.h"
 #include "mozilla/MiscEvents.h"
 #include "mozilla/MouseEvents.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/TextEvents.h"
 #include "mozilla/TouchEvents.h"
 #include "mozilla/Unused.h"
@@ -1033,7 +1037,8 @@ EventDispatcher::DispatchDOMEvent(nsISupports* aTarget,
 EventDispatcher::CreateEvent(EventTarget* aOwner,
                              nsPresContext* aPresContext,
                              WidgetEvent* aEvent,
-                             const nsAString& aEventType)
+                             const nsAString& aEventType,
+                             CallerType aCallerType)
 {
   if (aEvent) {
     switch(aEvent->mClass) {
@@ -1056,8 +1061,28 @@ EventDispatcher::CreateEvent(EventTarget* aOwner,
     case eCompositionEventClass:
       return NS_NewDOMCompositionEvent(aOwner, aPresContext,
                                        aEvent->AsCompositionEvent());
-    case eMouseEventClass:
+    case eMouseEventClass: {
+      // UI Events makes click, auxclick and contextmenu PointerEvents
+      // (Firefox 129, bug 1675847).  YouTube's player seeks on a progress bar
+      // click only when it is `instanceof PointerEvent` with pointerType
+      // "mouse".  Only the DOM interface changes: the engine still handles a
+      // WidgetMouseEvent of eMouseEventClass, so no C++ path sees a new class.
+      static bool sPointerEventsPrefInit = false;
+      static bool sPointerEventsEnabled = false;
+      if (!sPointerEventsPrefInit) {
+        Preferences::AddBoolVarCache(&sPointerEventsEnabled,
+                                     "dom.w3c_pointer_events.enabled", false);
+        sPointerEventsPrefInit = true;
+      }
+      if ((aEvent->mMessage == eMouseClick ||
+           aEvent->mMessage == eMouseAuxClick ||
+           aEvent->mMessage == eContextMenu) &&
+          sPointerEventsEnabled) {
+        return NS_NewDOMPointerEvent(aOwner, aPresContext,
+                                     aEvent->AsMouseEvent());
+      }
       return NS_NewDOMMouseEvent(aOwner, aPresContext, aEvent->AsMouseEvent());
+    }
     case eFocusEventClass:
       return NS_NewDOMFocusEvent(aOwner, aPresContext, aEvent->AsFocusEvent());
     case eMouseScrollEventClass:
@@ -1106,6 +1131,23 @@ EventDispatcher::CreateEvent(EventTarget* aOwner,
   }
 
   // And if we didn't get an event, check the type argument.
+
+  // Obsolete names that the DOM standard and other browsers do not support
+  // (bug 1251198). Web content gets NotSupportedError for them; chrome code
+  // and legacy add-ons keep them.
+  if (aCallerType != CallerType::System) {
+    static const char* const kChromeOnlyNames[] = {
+      "popupevents", "dragevents", "textevents", "svgevent", "timeevents",
+      "xulcommandevent", "xulcommandevents", "commandevent", "commandevents",
+      "datacontainerevent", "datacontainerevents", "notifypaintevent",
+      "simplegestureevent", "pagetransition"
+    };
+    for (const char* name : kChromeOnlyNames) {
+      if (aEventType.LowerCaseEqualsASCII(name)) {
+        return nullptr;
+      }
+    }
+  }
 
   if (aEventType.LowerCaseEqualsLiteral("mouseevent")) {
     return NS_NewDOMMouseEvent(aOwner, aPresContext, nullptr);
@@ -1255,6 +1297,13 @@ EventDispatcher::CreateEvent(EventTarget* aOwner,
   }
   if (aEventType.LowerCaseEqualsLiteral("focusevent")) {
     RefPtr<Event> event = NS_NewDOMFocusEvent(aOwner, aPresContext, nullptr);
+    event->MarkUninitialized();
+    return event.forget();
+  }
+  if (aEventType.LowerCaseEqualsLiteral("errorevent")) {
+    RootedDictionary<ErrorEventInit> init(RootingCx());
+    RefPtr<Event> event =
+      ErrorEvent::Constructor(aOwner, EmptyString(), init);
     event->MarkUninitialized();
     return event.forget();
   }
