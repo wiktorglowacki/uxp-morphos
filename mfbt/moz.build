@@ -59,6 +59,10 @@ EXPORTS.mozilla = [
     'MaybeOneOf.h',
     'MemoryChecking.h',
     'MemoryReporting.h',
+    'MorphOSChar16.h',
+    'MorphOSCompat.h',
+    'MorphOSDiskSpace.h',
+    'MorphOSPumpWake.h',
     'Move.h',
     'NotNull.h',
     'NullPtr.h',
@@ -122,6 +126,11 @@ UNIFIED_SOURCES += mfbt_src_cppsrcs
 DEFINES['IMPL_MFBT'] = True
 
 SOURCES += mfbt_nonunified_src_cppsrcs
+
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # The libnix POSIX compat layer builds as its own static library
+    # ('morphoscompat'), so that targets which do not link mfbt can use it.
+    DIRS += ['morphoscompat']
 
 DISABLE_STL_WRAPPING = True
 
