@@ -19,6 +19,7 @@
 #endif
 #include "nsXULPopupManager.h"
 #include "nsIPresShell.h"
+#include "nsIFrame.h"
 #include "nsPresContext.h"
 #include "mozilla/StartupTimeline.h"
 #include "GeckoProfiler.h"
@@ -745,6 +746,8 @@ bool nsViewManager::PaintWindow(nsIWidget* aWidget,
   // Get the view pointer here since NS_WILL_PAINT might have
   // destroyed it during CallWillPaintOnObservers (bug 378273).
   nsView* view = nsView::GetViewFor(aWidget);
+  MorphOSTrace("paintwindow widget=%p view=%p region_empty=%d", (void*)aWidget,
+               (void*)view, (int)aRegion.IsEmpty());
   if (view && !aRegion.IsEmpty()) {
     Refresh(view, aRegion);
   }
@@ -814,6 +817,15 @@ nsViewManager::DispatchEvent(WidgetGUIEvent *aEvent,
     // want to cause its destruction in, say, some JavaScript event handler.
     nsCOMPtr<nsIPresShell> shell = view->GetViewManager()->GetPresShell();
     if (shell) {
+      if (aEvent->mMessage == eMouseDown ||
+          aEvent->mMessage == eMouseUp) {
+        nsWeakFrame weakFrame(frame);
+        shell->FlushPendingNotifications(Flush_Layout);
+        if (!weakFrame.IsAlive()) {
+          *aStatus = nsEventStatus_eIgnore;
+          return;
+        }
+      }
       shell->HandleEvent(frame, aEvent, false, aStatus);
 	  return;
     }

@@ -61,6 +61,8 @@ namespace widget {
 struct IMEState;
 } // namespace widget
 
+enum class ParagraphSeparator { div, p, br };
+
 /**
  * The HTML editor implementation.<br>
  * Use to edit HTML document represented as a DOM tree.
@@ -367,6 +369,14 @@ public:
   NS_IMETHOD StyleSheetLoaded(StyleSheet* aSheet,
                               bool aWasAlternate, nsresult aStatus) override;
 
+  /**
+   * Whether the changes of bug 1297414 are active: the
+   * "defaultParagraphSeparator" command and the Enter-key handling that
+   * comes with it. Pref editor.defaultParagraphSeparator.enabled, off by
+   * default; every hunk of that bug is behind this test.
+   */
+  static bool DefaultParagraphSeparatorEnabled();
+
   // Utility Routines, not part of public API
   NS_IMETHOD TypedText(const nsAString& aString,
                        ETypingAction aAction) override;
@@ -440,6 +450,15 @@ public:
     return attrCount > 1 ||
            (1 == attrCount &&
             !aElement->GetAttrNameAt(0)->Equals(nsGkAtoms::mozdirty));
+  }
+
+  ParagraphSeparator GetDefaultParagraphSeparator() const
+  {
+    return mDefaultParagraphSeparator;
+  }
+  void SetDefaultParagraphSeparator(ParagraphSeparator aSep)
+  {
+    mDefaultParagraphSeparator = aSep;
   }
 
 protected:
@@ -1080,6 +1099,8 @@ protected:
 
   bool mDisabledLinkHandling = false;
   bool mOldLinkHandlingEnabled = false;
+
+  ParagraphSeparator mDefaultParagraphSeparator;
 
 public:
   friend class HTMLEditorEventListener;

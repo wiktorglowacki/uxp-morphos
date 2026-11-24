@@ -1,0 +1,164 @@
+<!DOCTYPE HTML>
+<html>
+<!--
+https://bugzilla.mozilla.org/show_bug.cgi?id=1297414
+-->
+<head>
+  <title>Test for Bug 1297414: defaultParagraphSeparator and its pref</title>
+  <script type="text/javascript" src="/tests/SimpleTest/SimpleTest.js"></script>
+  <link rel="stylesheet" type="text/css" href="/tests/SimpleTest/test.css" />
+</head>
+<body>
+<a target="_blank" href="https://bugzilla.mozilla.org/show_bug.cgi?id=1297414">Mozilla Bug 1297414</a>
+<p id="display"></p>
+<div id="content">
+  <div contenteditable="true" id="edit"></div>
+</div>
+<pre id="test">
+<script class="testbody" type="text/javascript">
+
+/**
+ * The set of bug 1297414 (with bug 1353695) is behind
+ * editor.defaultParagraphSeparator.enabled in this tree. With the pref false
+ * the command does not exist and Enter behaves as before; with it true the
+ * behaviour is Firefox 56's (default separator br, because
+ * editor.use_div_for_default_newlines is false).
+ *
+ * Enter is execCommand("insertParagraph"), which takes the same path as the
+ * key (TypedText(eTypedBreak)), so no key events are needed.
+ */
+
+var edit = document.getElementById("edit");
+
+// Element children of aNode as "TAG:text" strings, <br> left out.
+function blocks(aNode) {
+  return Array.prototype.filter.call(aNode.children, c => c.localName != "br")
+              .map(c => c.localName + ":" + c.textContent).join(" ");
+}
+
+function brCount(aNode) {
+  return Array.prototype.filter.call(aNode.children,
+                                     c => c.localName == "br").length;
+}
+
+// Sets the editor's content, puts the caret in the text node selected by
+// aFindText at aOffset, runs insertParagraph.
+function enterIn(aHTML, aFindText, aOffset) {
+  edit.innerHTML = aHTML;
+  edit.focus();
+  var text = aFindText(edit);
+  getSelection().collapse(text, aOffset);
+  document.execCommand("insertParagraph");
+}
+
+function testOff() {
+  ok(!document.queryCommandSupported("defaultParagraphSeparator"),
+     "off: the command is not supported");
+  edit.focus();
+  is(document.execCommand("defaultParagraphSeparator", false, "div"), false,
+     "off: execCommand returns false");
+  is(document.queryCommandValue("defaultParagraphSeparator"), "",
+     "off: no value");
+
+  enterIn("foobar", e => e.firstChild, 3);
+  is(blocks(edit), "", "off: Enter in the host makes no block");
+  is(brCount(edit), 1, "off: Enter in the host inserts one <br>");
+  is(edit.textContent, "foobar", "off: text kept (host)");
+
+  enterIn("<div>foobar</div>", e => e.firstChild.firstChild, 3);
+  is(blocks(edit), "div:foobar", "off: Enter in a <div> does not split it");
+  is(brCount(edit.firstChild), 1, "off: Enter in a <div> inserts one <br>");
+
+  enterIn("<p>foobar</p>", e => e.firstChild.firstChild, 3);
+  is(blocks(edit), "p:foo p:bar", "off: Enter in a <p> splits it");
+
+  enterIn("<h1>foo</h1>", e => e.firstChild.firstChild, 3);
+  is(blocks(edit), "h1:foo p:",
+     "off: Enter at the end of a heading makes a <p>");
+
+  edit.innerHTML = "a<span contenteditable=\"false\">b</span>c";
+  edit.focus();
+  getSelection().selectAllChildren(edit);
+  document.execCommand("formatBlock", false, "p");
+  is(edit.textContent, "acb",
+     "off: formatBlock leaves the non-editable node behind");
+}
+
+function testOn() {
+  ok(document.queryCommandSupported("defaultParagraphSeparator"),
+     "on: the command is supported");
+  edit.focus();
+  is(document.queryCommandValue("defaultParagraphSeparator"), "br",
+     "on: the default separator is br (editor.use_div_for_default_newlines false)");
+  is(document.execCommand("defaultParagraphSeparator", false, "span"), false,
+     "on: an invalid value is refused");
+  is(document.queryCommandValue("defaultParagraphSeparator"), "br",
+     "on: an invalid value changes nothing");
+
+  // br: the host gets a <br>, a nested <div> is split like a <p>.
+  enterIn("foobar", e => e.firstChild, 3);
+  is(blocks(edit), "", "on, br: Enter in the host makes no block");
+  is(brCount(edit), 1, "on, br: Enter in the host inserts one <br>");
+
+  enterIn("<div>foobar</div>", e => e.firstChild.firstChild, 3);
+  is(blocks(edit), "div:foo div:bar", "on, br: Enter in a <div> splits it");
+
+  ["div", "p", "DIV"].forEach(function(sep) {
+    is(document.execCommand("defaultParagraphSeparator", false, sep), true,
+       "on: execCommand(" + sep + ") returns true");
+    var tag = sep.toLowerCase();
+    is(document.queryCommandValue("defaultParagraphSeparator"), tag,
+       "on: value is " + tag);
+
+    enterIn("foobar", e => e.firstChild, 3);
+    is(blocks(edit), tag + ":foo " + tag + ":bar",
+       "on, " + sep + ": Enter in the host makes two blocks");
+    is(brCount(edit), 0, "on, " + sep + ": no <br> in the host");
+
+    // Bug 1353695: an empty editor (a line that only holds a <br>).
+    enterIn("", e => e, 0);
+    is(edit.children.length, 2,
+       "on, " + sep + ": Enter on an empty line is not ignored");
+    is(blocks(edit), tag + ": " + tag + ":",
+       "on, " + sep + ": Enter on an empty line makes two empty blocks");
+
+    enterIn("<h1>foo</h1>", e => e.firstChild.firstChild, 3);
+    is(blocks(edit), "h1:foo " + tag + ":",
+       "on, " + sep + ": Enter at the end of a heading makes a " + tag);
+  });
+
+  is(document.execCommand("defaultParagraphSeparator", false, "br"), true,
+     "on: execCommand(br) returns true");
+  enterIn("<h1>foo</h1>", e => e.firstChild.firstChild, 3);
+  is(blocks(edit), "h1:foo p:",
+     "on, br: Enter at the end of a heading makes a <p>");
+
+  edit.innerHTML = "a<span contenteditable=\"false\">b</span>c";
+  edit.focus();
+  getSelection().selectAllChildren(edit);
+  document.execCommand("formatBlock", false, "p");
+  is(edit.textContent, "abc",
+     "on: formatBlock moves the non-editable node with its neighbours");
+  is(blocks(edit), "p:abc", "on: formatBlock made one <p>");
+}
+
+SimpleTest.waitForExplicitFinish();
+SimpleTest.waitForFocus(function() {
+  // The default state first, then on, then off again (the pref is read live).
+  testOff();
+  SpecialPowers.pushPrefEnv(
+    {set: [["editor.defaultParagraphSeparator.enabled", true]]}, function() {
+      testOn();
+      SpecialPowers.pushPrefEnv(
+        {set: [["editor.defaultParagraphSeparator.enabled", false]]},
+        function() {
+          testOff();
+          SimpleTest.finish();
+        });
+    });
+});
+
+</script>
+</pre>
+</body>
+</html>

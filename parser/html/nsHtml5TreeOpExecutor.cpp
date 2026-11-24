@@ -65,7 +65,7 @@ static nsITimer* gFlushTimer = nullptr;
 nsHtml5TreeOpExecutor::nsHtml5TreeOpExecutor()
   : nsHtml5DocumentBuilder(false)
   , mPreloadedURLs(23)  // Mean # of preloadable resources per page on dmoz
-  , mSpeculationReferrerPolicy(mozilla::net::RP_Default)
+  , mSpeculationReferrerPolicy(mozilla::net::RP_Unset)
 {
   // zeroing operator new for everything else
 }

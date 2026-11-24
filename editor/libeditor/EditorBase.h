@@ -1013,14 +1013,6 @@ public:
    */
   void HideCaret(bool aHide);
 
-  void FlushFrames()
-  {
-    nsCOMPtr<nsIDocument> doc = GetDocument();
-    if (doc) {
-      doc->FlushPendingNotifications(Flush_Frames);
-    }
-  }
-
 private:
   // Weak reference to the nsISelectionController.
   // Use GetSelectionController() to retrieve actual pointer.

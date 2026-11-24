@@ -92,6 +92,21 @@ IsNamedAnchorTag(const nsString& s)
   return s.EqualsIgnoreCase("anchor") || s.EqualsIgnoreCase("namedanchor");
 }
 
+// static
+bool
+HTMLEditor::DefaultParagraphSeparatorEnabled()
+{
+  static bool sEnabled = false;
+  static bool sInitialized = false;
+  if (!sInitialized) {
+    sInitialized = true;
+    Preferences::AddBoolVarCache(&sEnabled,
+                                 "editor.defaultParagraphSeparator.enabled",
+                                 false);
+  }
+  return sEnabled;
+}
+
 HTMLEditor::HTMLEditor()
   : mCRInParagraphCreatesParagraph(false)
   , mCSSAware(false)
@@ -131,6 +146,10 @@ HTMLEditor::HTMLEditor()
   , mPositionedObjectBorderLeft(0)
   , mPositionedObjectBorderTop(0)
   , mGridSize(0)
+  , mDefaultParagraphSeparator(
+      DefaultParagraphSeparatorEnabled() &&
+      Preferences::GetBool("editor.use_div_for_default_newlines", true)
+      ? ParagraphSeparator::div : ParagraphSeparator::br)
 {
   mIsHTMLEditorClass = true;
 }
@@ -669,7 +688,8 @@ HTMLEditor::HandleKeyPressEvent(nsIDOMKeyEvent* aKeyEvent)
         return NS_OK;
       }
       aKeyEvent->AsEvent()->PreventDefault(); // consumed
-      if (nativeKeyEvent->IsShift() && !IsPlaintextEditor()) {
+      if (nativeKeyEvent->IsShift() &&
+          (!IsPlaintextEditor() || DefaultParagraphSeparatorEnabled())) {
         // only inserts a br node
         return TypedText(EmptyString(), eTypedBR);
       }
@@ -965,6 +985,8 @@ NS_IMETHODIMP
 HTMLEditor::TypedText(const nsAString& aString,
                       ETypingAction aAction)
 {
+  MOZ_ASSERT(!aString.IsEmpty() || aAction != eTypedText);
+
   AutoPlaceHolderBatch batch(this, nsGkAtoms::TypingTxnName);
 
   if (aAction == eTypedBR) {
@@ -1772,6 +1794,10 @@ HTMLEditor::GetCSSBackgroundColorState(bool* aMixed,
     if (IsTextNode(nodeToExamine)) {
       // if the node of interest is a text node, let's climb a level
       nodeToExamine = nodeToExamine->GetParentNode();
+    }
+    // Return default value due to no parent node
+    if (!nodeToExamine) {
+      return NS_OK;
     }
     do {
       // is the node to examine a block ?
@@ -3102,7 +3128,7 @@ HTMLEditor::DeleteNode(nsIDOMNode* aNode)
 {
   // do nothing if the node is read-only
   nsCOMPtr<nsIContent> content = do_QueryInterface(aNode);
-  if (!IsModifiableNode(aNode) && !IsMozEditorBogusNode(content)) {
+  if (NS_WARN_IF(!IsModifiableNode(aNode) && !IsMozEditorBogusNode(content))) {
     return NS_ERROR_FAILURE;
   }
 

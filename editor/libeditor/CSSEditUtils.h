@@ -213,7 +213,7 @@ public:
    *                                values (out).
    * @param aStyleType     [IN] eSpecified or eComputed.
    * @return               A boolean being true if the css properties are
-   *                       set.
+   *                       not same as initial value.
    */
   bool IsCSSEquivalentToHTMLInlineStyleSet(nsINode* aContent,
                                            nsIAtom* aProperty,
@@ -238,6 +238,14 @@ public:
                                            const nsAString* aAttribute,
                                            nsAString& aValue,
                                            StyleType aStyleType);
+
+  /**
+   * Return whether the style is explicitly set, including its initial value.
+   */
+  bool HaveCSSEquivalentStyles(nsINode& aNode,
+                               nsIAtom* aProperty,
+                               nsIAtom* aAttribute,
+                               StyleType aStyleType);
 
   /**
    * Adds to the node the CSS inline styles equivalent to the HTML style

@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox54 style commands replace explicit initial CSS values</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<div id="editor" contenteditable></div>
+<script>
+SimpleTest.waitForExplicitFinish();
+addEventListener("load", function() {
+  var editor = document.getElementById("editor");
+  var selection = getSelection();
+  try {
+    document.execCommand("styleWithCSS", false, true);
+    [
+      {command: "bold", style: "font-weight: normal", property: "fontWeight", active: "700"},
+      {command: "italic", style: "font-style: normal", property: "fontStyle", active: "italic"}
+    ].forEach(function(test) {
+      [false, true].forEach(function(partial) {
+        editor.innerHTML = '<span style="' + test.style + '">ABCD</span>';
+        editor.focus();
+        var range = document.createRange();
+        range.setStart(editor.firstChild.firstChild, partial ? 1 : 0);
+        range.setEnd(editor.firstChild.firstChild, partial ? 3 : 4);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        var label = test.command + (partial ? " partial" : " full");
+        ok(!document.queryCommandState(test.command), label + " begins in initial state");
+        ok(document.execCommand(test.command, false, null), label + " command succeeds");
+        is(editor.textContent, "ABCD", label + " retains text");
+        is(selection.toString(), partial ? "BC" : "ABCD", label + " retains selection");
+        var walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, null, false);
+        var node, index = 0;
+        while ((node = walker.nextNode())) {
+          var actual = getComputedStyle(node.parentElement)[test.property];
+          for (var i = 0; i < node.data.length; i++, index++) {
+            var selected = !partial || (index >= 1 && index < 3);
+            is(actual, selected ? test.active : (test.command === "bold" ? "400" : "normal"),
+               label + " styles character " + index + " according to the selection");
+          }
+        }
+        is(index, 4, label + " examines all characters");
+      });
+    });
+  } catch (error) { ok(false, "Style command regression failed: " + error); }
+  finally {
+    selection.removeAllRanges();
+    editor.innerHTML = "";
+    document.execCommand("styleWithCSS", false, false);
+    SimpleTest.finish();
+  }
+}, {once: true});
+</script>

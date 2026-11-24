@@ -1494,7 +1494,7 @@ HTMLEditor::PasteTransferable(nsITransferable* aTransferable)
 NS_IMETHODIMP
 HTMLEditor::PasteNoFormatting(int32_t aSelectionType)
 {
-  if (!FireClipboardEvent(ePaste, aSelectionType)) {
+  if (!FireClipboardEvent(ePasteNoFormatting, aSelectionType)) {
     return NS_OK;
   }
 
@@ -1666,9 +1666,6 @@ HTMLEditor::PasteAsCitedQuotation(const nsAString& aCitation,
   // Set the selection to the underneath the node we just inserted:
   rv = selection->Collapse(newNode, 0);
   NS_ENSURE_SUCCESS(rv, rv);
-
-  // Ensure that the inserted <blockquote> has a frame to make it IsEditable.
-  FlushFrames();
 
   return Paste(aSelectionType);
 }
@@ -1890,9 +1887,6 @@ HTMLEditor::InsertAsPlaintextQuotation(const nsAString& aQuotedText,
     selection->Collapse(newNode, 0);
   }
 
-  // Ensure that the inserted <span> has a frame to make it IsEditable.
-  FlushFrames();
-
   if (aAddCites) {
     rv = TextEditor::InsertAsQuotation(aQuotedText, aNodeInserted);
   } else {
@@ -1975,9 +1969,6 @@ HTMLEditor::InsertAsCitedQuotation(const nsAString& aQuotedText,
 
   // Set the selection inside the blockquote so aQuotedText will go there:
   selection->Collapse(newNode, 0);
-
-  // Ensure that the inserted <blockquote> has a frame to make it IsEditable.
-  FlushFrames();
 
   if (aInsertHTML) {
     rv = LoadHTML(aQuotedText);
