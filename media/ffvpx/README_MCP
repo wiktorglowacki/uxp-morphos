@@ -1,13 +1,48 @@
 This directory contains files used in Goanna builds from FFmpeg
-(http://ffmpeg.org). The current files are from FFmpeg as of
-Release n6.1.2
+(http://ffmpeg.org). The base files are from FFmpeg Release n6.1.2,
+with the codec extension and selective maintenance updates recorded below.
 
-All source files match their path from the library's source archive.
+Source files retain their path from the library's source archive.
 The FFmpeg project recommends to use the branch tip, however we
 usually stick with tagged releases.
 
-Currently, we only use the VP8 and VP9 portions of the library. If this changes,
-configuration files will need to be updated.
+Currently, we use the VP8, VP9 and FLAC portions of the library. MorphOS also
+builds the MP3 float decoder and its MPEG audio/DCT32 dependencies, including
+the PPC DSP initializer. Those files are unmodified from the same n6.1.2 release:
+https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz
+SHA-256: 3b624649725ecdc565c903ca6643d41f33bd49239922e45c9b1442c63dca4e38
+The source copyright and LGPL notices are preserved in each file. MorphOS
+enables MP3FLOAT and its MPEGAUDIO, MPEGAUDIODSP and MPEGAUDIOHEADER
+dependencies in config_override.h; other targets retain their codec selection.
+
+MorphOS also builds the matching software H.264 and AAC decoders, their parsers,
+the configure-selected generic/PPC dependencies, and H.264 side-data helpers.
+The whole MorphOS selection -- these, VP8/VP9/FLAC and the H.264 family
+(CABAC, ERROR_RESILIENCE, VIDEODSP, H264CHROMA/DSP/PARSE/PRED/QPEL, H264_SEI) --
+is made in config_override.h under `#ifdef XP_MORPHOS`, which config.h includes
+after the architecture and component headers. The FFMPEG_CONFIGURATION string in
+config_unix_ppc.h is not that selection: that header is shared with the other
+ppc unix targets and keeps its upstream `--enable-decoder='vp8,vp9,flac'` value,
+and config_components.h keeps every CONFIG_*_DECODER at 0.
+The 132 added files use FFmpeg 6.1.6, with four subsequent release/6.1 H.264
+frame-threading/error-resilience fixes applied to h264_direct.c/h264_slice.c.
+Three existing shared core files (get_buffer.c, parser.c, vlc.c) also receive
+the 6.1.6 zero-initialization, parser-padding and allocation-failure repairs.
+`morphos-codec-import.json` records release SHA-256 digests, exact later Git
+blob digests and pinned official commit URLs. Verify it with:
+
+  python3 tests/check-morphos-codec-import.py [/path/to/ffmpeg-6.1.6]
+
+Release source: https://ffmpeg.org/releases/ffmpeg-6.1.6.tar.xz
+SHA-256: d4fcb164028dd3beee5d92c0ac72e46aac6973c75ea12dc14de07bf8f407370a
+Public headers and library ABI version tuples are unchanged from 6.1.2.
+
+The copied files retain their upstream source notices. This includes the IJG
+derived jrevdct implementation: this software is based in part on the work of
+the Independent JPEG Group. The software codecs do not enable GPL, nonfree,
+external codec libraries or hardware decoder backends. Other platforms retain
+their existing source lists and codec selection. The existing static MorphOS
+FFVPX linker and Gecko demux/decoder interfaces are used without a new backend.
 
 This library only uses a small part of `ffmpeg`. To update the source tree, run:
 > rsync -av --existing /path/to/ffmpeg-upstream/ /UXP/media/ffvpx/

@@ -18,7 +18,13 @@ elif CONFIG['CPU_ARCH'].startswith('ppc'):
 elif CONFIG['CPU_ARCH'].startswith('loongarch64'):
     DIRS += ['loongarch']
 
-SharedLibrary('mozavcodec')
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # MorphOS has no loadable POSIX DSOs: the ffvpx libraries are folded into
+    # the consumers and bound statically (see DSO-AUDIT.md section 4.11).
+    Library('mozavcodec')
+else:
+    SharedLibrary('mozavcodec')
+    SYMBOLS_FILE = 'avcodec.symbols'
 SOURCES += [
     'allcodecs.c',
     'avcodec.c',
@@ -40,7 +46,6 @@ SOURCES += [
     'golomb.c',
     'h264pred.c',
     'imgconvert.c',
-    'log2_tab.c',
     'mathtables.c',
     'null_bsf.c',
     'options.c',
@@ -53,7 +58,6 @@ SOURCES += [
     'qsv_api.c',
     'raw.c',
     'refstruct.c',
-    'reverse.c',
     'utils.c',
     'version.c',
     'videodsp.c',
@@ -80,6 +84,23 @@ SOURCES += [
     'xiph.c'
 ]
 
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # MPEG audio decoder and dependencies from the matching FFmpeg n6.1.2.
+    SOURCES += [
+        'dct32_fixed.c',
+        'dct32_float.c',
+        'mpegaudio.c',
+        'mpegaudiodata.c',
+        'mpegaudiodec_common.c',
+        'mpegaudiodec_float.c',
+        'mpegaudiodecheader.c',
+        'mpegaudiodsp.c',
+        'mpegaudiodsp_data.c',
+        'mpegaudiodsp_fixed.c',
+        'mpegaudiodsp_float.c',
+        'mpegaudiotabs.c',
+    ]
+
 # When building debug, there's a linker symbol inclusion issue, requiring us to
 # include dummy function definitions to have symbols exposed.
 # See discussion in UXP issue #2725
@@ -88,7 +109,6 @@ if CONFIG['MOZ_DEBUG']:
         'dummy_funcs.c',
     ]
 
-SYMBOLS_FILE = 'avcodec.symbols'
 NO_VISIBILITY_FLAGS = True
 
 if CONFIG['GNU_CXX']:
@@ -104,3 +124,66 @@ USE_LIBS += [
 ]
 
 include("../ffvpxcommon.mozbuild")
+
+# libavcodec is also shipped with copies of two libavutil tables.  In the
+# shared-library build each library keeps its own copy, but MorphOS links
+# everything statically into libxul, where two definitions collide
+# (ff_log2_tab, ff_reverse).  Keep libavutil's copies only.
+if CONFIG['OS_TARGET'] != 'MorphOS':
+    SOURCES += [
+        'log2_tab.c',
+        'reverse.c',
+    ]
+
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # Matching n6.1.2 H.264/AAC decoders and configure-selected dependencies.
+    SOURCES += [
+        'aac_ac3_parser.c',
+        'aac_parser.c',
+        'aacdec.c',
+        'aacps_common.c',
+        'aacps_float.c',
+        'aacpsdsp_float.c',
+        'aacsbr.c',
+        'aactab.c',
+        'adts_header.c',
+        'adts_parser.c',
+        'atsc_a53.c',
+        'cabac.c',
+        'cbrt_data.c',
+        'error_resilience.c',
+        'faanidct.c',
+        'h2645_parse.c',
+        'h2645_sei.c',
+        'h2645_vui.c',
+        'h2645data.c',
+        'h264_cabac.c',
+        'h264_cavlc.c',
+        'h264_direct.c',
+        'h264_loopfilter.c',
+        'h264_mb.c',
+        'h264_parse.c',
+        'h264_parser.c',
+        'h264_picture.c',
+        'h264_ps.c',
+        'h264_refs.c',
+        'h264_sei.c',
+        'h264_slice.c',
+        'h264chroma.c',
+        'h264data.c',
+        'h264dec.c',
+        'h264dsp.c',
+        'h264idct.c',
+        'h264qpel.c',
+        'h274.c',
+        'idctdsp.c',
+        'jrevdct.c',
+        'kbdwin.c',
+        'me_cmp.c',
+        'mpeg4audio.c',
+        'mpeg4audio_sample_rates.c',
+        'sbrdsp.c',
+        'simple_idct.c',
+        'sinewin.c',
+        'startcode.c',
+    ]

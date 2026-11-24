@@ -31,6 +31,9 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <machine/cpu.h>
+#elif defined(__MORPHOS__)
+#include <exec/system.h>
+#include <proto/exec.h>
 #elif defined(__AMIGAOS4__)
 #include <exec/exec.h>
 #include <interfaces/exec.h>
@@ -48,7 +51,16 @@
 int ff_get_cpu_flags_ppc(void)
 {
 #if HAVE_ALTIVEC == 1
-#ifdef __AMIGAOS4__
+#ifdef __MORPHOS__
+    /* Compiled with -maltivec, but not every MorphOS CPU can execute it. */
+    ULONG enabled = 0;
+    ULONG copied = NewGetSystemAttrsA(&enabled, sizeof(enabled),
+                                      SYSTEMINFOTYPE_PPC_ALTIVEC, NULL);
+
+    if (copied == sizeof(enabled) && enabled != 0)
+        return AV_CPU_FLAG_ALTIVEC;
+    return 0;
+#elif defined(__AMIGAOS4__)
     ULONG result = 0;
     extern struct ExecIFace *IExec;
 

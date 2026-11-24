@@ -10,6 +10,30 @@ SOURCES += [
     'vp9dsp_altivec.c'
 ]
 
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    SOURCES += ['mpegaudiodsp_altivec.c']
+
 FINAL_LIBRARY = 'mozavcodec'
 
 include('/media/ffvpx/ffvpxcommon.mozbuild')
+
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # Matching n6.1.2 H.264/AAC decoders and configure-selected dependencies.
+    SOURCES += [
+        'h264chroma_init.c',
+        'h264dsp.c',
+        'h264qpel.c',
+        'idctdsp.c',
+        'me_cmp.c',
+    ]
+
+# HAVE_ALTIVEC is the old-configure.in probe; the e5500 compiler rejects
+# -maltivec so the gate is empty there.
+altivec_sources = ['hpeldsp_altivec.c', 'vp8dsp_altivec.c', 'vp9dsp_altivec.c']
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    altivec_sources += ['h264dsp.c', 'idctdsp.c', 'me_cmp.c',
+                        'mpegaudiodsp_altivec.c', 'h264qpel.c',
+                        'h264chroma_init.c']
+if CONFIG['HAVE_ALTIVEC']:
+    for f in altivec_sources:
+        SOURCES[f].flags += ['-maltivec']

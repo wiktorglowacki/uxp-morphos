@@ -18,7 +18,13 @@ elif CONFIG['CPU_ARCH'].startswith('ppc'):
 elif CONFIG['CPU_ARCH'].startswith('loongarch64'):
     DIRS += ['loongarch']
 
-SharedLibrary('mozavutil')
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # MorphOS has no loadable POSIX DSOs: the ffvpx libraries are folded into
+    # the consumers and bound statically (see DSO-AUDIT.md section 4.11).
+    Library('mozavutil')
+else:
+    SharedLibrary('mozavutil')
+    SYMBOLS_FILE =  'avutil.symbols'
 SOURCES += [
     'adler32.c',
     'avsscanf.c',
@@ -68,9 +74,18 @@ EXPORTS.ffvpx = [
     "tx.h"
 ]
 
-SYMBOLS_FILE =  'avutil.symbols'
 NO_VISIBILITY_FLAGS = True
 
 OS_LIBS += CONFIG['REALTIME_LIBS']
 
 include("../ffvpxcommon.mozbuild")
+
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # Side-data helpers used by the matching H.264 SEI decoder.
+    SOURCES += [
+        'ambient_viewing_environment.c',
+        'display.c',
+        'film_grain_params.c',
+        'mastering_display_metadata.c',
+        'stereo3d.c',
+    ]

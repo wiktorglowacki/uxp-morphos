@@ -22,6 +22,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* The port's FFmpegLibWrapper.cpp (C++) binds these entry points statically;
+ * this header is the one ffmpeg header here without the usual extern "C"
+ * block, so without it the reference is C++-mangled and never resolves. */
+#if defined(XP_MORPHOS) && defined(__cplusplus)
+extern "C" {
+#endif
+
 typedef struct AVTXContext AVTXContext;
 
 typedef struct AVComplexFloat {
@@ -206,5 +213,9 @@ int av_tx_init(AVTXContext **ctx, av_tx_fn *tx, enum AVTXType type,
  * Frees a context and sets *ctx to NULL, does nothing when *ctx == NULL.
  */
 void av_tx_uninit(AVTXContext **ctx);
+
+#if defined(XP_MORPHOS) && defined(__cplusplus)
+}
+#endif
 
 #endif /* AVUTIL_TX_H */

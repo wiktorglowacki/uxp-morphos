@@ -1,0 +1,744 @@
+{
+  "source": "https://ffmpeg.org/releases/ffmpeg-6.1.6.tar.xz",
+  "archiveSHA256": "d4fcb164028dd3beee5d92c0ac72e46aac6973c75ea12dc14de07bf8f407370a",
+  "files": [
+    {
+      "path": "libavcodec/aac.h",
+      "sha256": "734398ced7554a8065158f091bf5be126f6facab100b88118bc3a9d8af6467cf",
+      "bytes": 13609
+    },
+    {
+      "path": "libavcodec/aac_ac3_parser.c",
+      "sha256": "c7298a895b9c9ff7ba5d6fcb1517624b9a01a3f65cb54c7c91756d5d4ed1c155",
+      "bytes": 5909
+    },
+    {
+      "path": "libavcodec/aac_ac3_parser.h",
+      "sha256": "d99829040d005111e55d9d698812afb2bba2fb910a6639372d6aa18e960d0584",
+      "bytes": 1980
+    },
+    {
+      "path": "libavcodec/aac_defines.h",
+      "sha256": "dec315c5a9ee7cd0838222d42e0ee51f0235551adaea1a04d35e3e3b42b7f74b",
+      "bytes": 5137
+    },
+    {
+      "path": "libavcodec/aac_parser.c",
+      "sha256": "bc8fc43bef663cfa87aad3678885967059d5f13716d90eb3517429e2f35030e7",
+      "bytes": 2013
+    },
+    {
+      "path": "libavcodec/aacdec.c",
+      "sha256": "1c0ea4318431e3c46f5c33b0750fcb500b88eb8950e680b06671e87d9181eb8d",
+      "bytes": 18657
+    },
+    {
+      "path": "libavcodec/aacdec_template.c",
+      "sha256": "419a48f213f2905302a2404bc2347cdd6622fc9ddc0b7c7e55a16a79f174fc49",
+      "bytes": 130267
+    },
+    {
+      "path": "libavcodec/aacdectab.h",
+      "sha256": "02dcc83ba07703e5a56b8d1c4546151e56aa6454161fc483b9135dd0dd95feb0",
+      "bytes": 6747
+    },
+    {
+      "path": "libavcodec/aacps.c",
+      "sha256": "3c0681d1bb069a5ac45babe9d53c24761224b323e4b3b847a2c3716ed595870b",
+      "bytes": 29343
+    },
+    {
+      "path": "libavcodec/aacps.h",
+      "sha256": "44029fc5155d31c0e91360b484ee85b0df3e031023cd143e161083367234a63d",
+      "bytes": 3913
+    },
+    {
+      "path": "libavcodec/aacps_common.c",
+      "sha256": "98671bd9a11539cdf3e4413bcfb900181b52fbccd2c21b5f2043a93ee1605494",
+      "bytes": 11247
+    },
+    {
+      "path": "libavcodec/aacps_float.c",
+      "sha256": "600abbb031a52a65de359ab09a5c7833749b27d92639bcab8cf8ca63912ade30",
+      "bytes": 916
+    },
+    {
+      "path": "libavcodec/aacps_tablegen.h",
+      "sha256": "8ceaf054605635c0a448b0632ec4cacba21874c84e8830480e42b36fc87eadc4",
+      "bytes": 8639
+    },
+    {
+      "path": "libavcodec/aacpsdata.c",
+      "sha256": "c46e41033a5c0da4b1acd4d906b6964ddf7b9fccd245bc8bf596b0631b0f58c0",
+      "bytes": 6095
+    },
+    {
+      "path": "libavcodec/aacpsdsp.h",
+      "sha256": "17ff146076d0fa82ef81260c4d9872018681aa2ab9c07a7f25f9dffc9a48bc90",
+      "bytes": 2528
+    },
+    {
+      "path": "libavcodec/aacpsdsp_float.c",
+      "sha256": "391e02c18bba1ddc12bd257f5de647ab8cf03045ba088f58b8a2fa7357485576",
+      "bytes": 881
+    },
+    {
+      "path": "libavcodec/aacpsdsp_template.c",
+      "sha256": "d8623d6f114f3a26642aba6d3338ef71d39b3fe12d2c7bda4fecaf642ca503e8",
+      "bytes": 8587
+    },
+    {
+      "path": "libavcodec/aacsbr.c",
+      "sha256": "5c3b3f9d71b5bc30ff8056c6b8e1a292a5c623060f9e5505ecfbbf7a7fa50582",
+      "bytes": 14782
+    },
+    {
+      "path": "libavcodec/aacsbr.h",
+      "sha256": "59e42d4c2f3308bb3f1b48167856e8cf7793b341976f3d3dc7ecb0fbaf412216",
+      "bytes": 3034
+    },
+    {
+      "path": "libavcodec/aacsbr_template.c",
+      "sha256": "46c548511c6ddcb38353b9c89279b7f7fafeb438726106c1a7b4de934e8a7d6d",
+      "bytes": 60100
+    },
+    {
+      "path": "libavcodec/aacsbrdata.h",
+      "sha256": "39284bba3b9045a9310867765131e27992f7740a9eadb99cdece6cb776021cc8",
+      "bytes": 25943
+    },
+    {
+      "path": "libavcodec/aactab.c",
+      "sha256": "759acea694e05a18080b6cdc18744e2aa839da66ac59b8ffc9bc1441e60a7bd6",
+      "bytes": 164534
+    },
+    {
+      "path": "libavcodec/aactab.h",
+      "sha256": "cda5359505501dcaee152c44be522b9630db9bcf30ed2e405c28e93370d88f97",
+      "bytes": 4804
+    },
+    {
+      "path": "libavcodec/ac3_parser_internal.h",
+      "sha256": "34bddbbf6228c95ec3ba18dd90afee871d6f54baf67108731ae9b3d6b2cd4682",
+      "bytes": 2750
+    },
+    {
+      "path": "libavcodec/ac3defs.h",
+      "sha256": "788ed8bb8e286f1d2fc0b9ed2126f01e36cd9de688d61637151524fa5ce48f59",
+      "bytes": 2979
+    },
+    {
+      "path": "libavcodec/adts_header.c",
+      "sha256": "66f918404c4c016bfacbb9eb0ef3fab1ec42cc2bf2c3dbe80e5640a546a0eb6e",
+      "bytes": 2679
+    },
+    {
+      "path": "libavcodec/adts_header.h",
+      "sha256": "300b86bf3384e2a41ce3a9f2b9567b73f9485ba4a08a391f0a2d61ee2adb82b8",
+      "bytes": 2594
+    },
+    {
+      "path": "libavcodec/adts_parser.c",
+      "sha256": "101f256427ae430b3f273315f2d5d9f3f2c94a17ff427df1043c81f6dd94c838",
+      "bytes": 2112
+    },
+    {
+      "path": "libavcodec/adts_parser.h",
+      "sha256": "d466583a8dc1260b015e588adbe3abd45f3f8ca0e43722f3088b472e80492a15",
+      "bytes": 1354
+    },
+    {
+      "path": "libavcodec/atsc_a53.c",
+      "sha256": "0ca0d55dc65820113d9cd64d40ed915b86e1ce5d154d41bbcdeac327c09c5fec",
+      "bytes": 3349
+    },
+    {
+      "path": "libavcodec/atsc_a53.h",
+      "sha256": "180e19aeff0ba00e06a12473b42678f1daf05b118fa4f31c6b81463b757648f7",
+      "bytes": 2344
+    },
+    {
+      "path": "libavcodec/cabac.c",
+      "sha256": "2071685aebb034f27df24f950526bf5de883797331327a1c8deea5d5b203ff89",
+      "bytes": 10211
+    },
+    {
+      "path": "libavcodec/cabac.h",
+      "sha256": "7a15d32fc3405bf51872eaa32e8dcc7e55ae1329464bf2a836554199d62a1711",
+      "bytes": 1584
+    },
+    {
+      "path": "libavcodec/cabac_functions.h",
+      "sha256": "4d5b876ca36562e1a5644a260191cbdd7ae7c8a8303f76a0a49c7237255d543d",
+      "bytes": 5661
+    },
+    {
+      "path": "libavcodec/cbrt_data.c",
+      "sha256": "d89af06c0ec6c4d4f2e90abf33128cbac29b58cb2e2a7e0e88bd8761af436c2c",
+      "bytes": 1011
+    },
+    {
+      "path": "libavcodec/cbrt_data.h",
+      "sha256": "79883cf050012b3e5731331c25598fc86abb898e8f6eee47f64a05273c400432",
+      "bytes": 1286
+    },
+    {
+      "path": "libavcodec/cbrt_tablegen.h",
+      "sha256": "636eb479b36985d6cc8dbe9ddc6470c394a990653a6225f079fdc5ec2c74756b",
+      "bytes": 2234
+    },
+    {
+      "path": "libavcodec/copy_block.h",
+      "sha256": "47726c44d6d7fba0ade8017e487dc1aa2bf7e045f2af1aa99c38f153ba46b2f2",
+      "bytes": 2489
+    },
+    {
+      "path": "libavcodec/dynamic_hdr_vivid.h",
+      "sha256": "97843c75d197f2773f33599bfacb1943cd2466562177714319b318c2fdf451a1",
+      "bytes": 1419
+    },
+    {
+      "path": "libavcodec/error_resilience.c",
+      "sha256": "e54d2cb9e5f7708946b26276946371c591364fd5862c81bc7f9ddecc8a9ed687",
+      "bytes": 51996
+    },
+    {
+      "path": "libavcodec/faanidct.c",
+      "sha256": "7bfa75dc3a52426c64588f7133860eb0f0c8ba4163f4fe0f65c770a29edb0bd1",
+      "bytes": 6134
+    },
+    {
+      "path": "libavcodec/faanidct.h",
+      "sha256": "cffa35dab859c771be695fba2f88fcb6c5c5962bde4d255cb5f3c5c33d71484f",
+      "bytes": 1175
+    },
+    {
+      "path": "libavcodec/h264.h",
+      "sha256": "1b6a3724e55b2d5dac875bed666f9499ed33f404c14b37a560433bc34bde64c1",
+      "bytes": 3965
+    },
+    {
+      "path": "libavcodec/h2645_parse.c",
+      "sha256": "496f59947edabe92ac07b042480c895f664db02c407862d8300755ebd4626352",
+      "bytes": 19853
+    },
+    {
+      "path": "libavcodec/h2645_parse.h",
+      "sha256": "b4b90ab152dbb1197817b268c875181c060615a0b7c3e4aebd7f394eea31a7ba",
+      "bytes": 4065
+    },
+    {
+      "path": "libavcodec/h2645_sei.c",
+      "sha256": "f98ef351c3ba4d6b982c8a5d8457dd907ea8f021d8ec5677c1d26d83bb7b1201",
+      "bytes": 29243
+    },
+    {
+      "path": "libavcodec/h2645_sei.h",
+      "sha256": "8969f19524ac3d5a08fe6be2c29881f035dac8e98e4f47125654367d0b232e99",
+      "bytes": 5430
+    },
+    {
+      "path": "libavcodec/h2645_vui.c",
+      "sha256": "6f38ed869ef0e50894b20b7a191d7597b0be99022faa588e8273cc41bf530e38",
+      "bytes": 3653
+    },
+    {
+      "path": "libavcodec/h2645_vui.h",
+      "sha256": "1c01d4d0fc618235a407dfaf83311d76d834d07273ef1ea41d6713fc5bf5d8fc",
+      "bytes": 1676
+    },
+    {
+      "path": "libavcodec/h2645data.c",
+      "sha256": "436ff2474d4538982857ecd46ced67c4609ea157ebab8dcd16b0557581887333",
+      "bytes": 1125
+    },
+    {
+      "path": "libavcodec/h2645data.h",
+      "sha256": "fd8587eb73a22407f40b0177e4762125b21da50f5e5801c81bc14cc0c8e47f0a",
+      "bytes": 939
+    },
+    {
+      "path": "libavcodec/h264_cabac.c",
+      "sha256": "c9f735f1f9497c162aa1621df6234f90a6a3f978bb015c607a4585ff30188f48",
+      "bytes": 118855
+    },
+    {
+      "path": "libavcodec/h264_cavlc.c",
+      "sha256": "0d8ad799fb7cebf9120ea958ed11ab411998a49d2c07f04a988bf1d1465764c9",
+      "bytes": 44975
+    },
+    {
+      "path": "libavcodec/h264_direct.c",
+      "sha256": "e90713e406d74e2eaadca0fa079d96be390db4857fadf92dd617970be9d3331c",
+      "bytes": 31179,
+      "releaseSHA256": "e3702fd2a91983087a96cdd3903b08668bbf837a58f027f447f09b7d33264902",
+      "baseSourceCommit": "a4f6f7588ed5f68ded49136b321a5ceb72671a63",
+      "baseGitBlobSHA1": "1bc4f911ba357ccde2944670ebf32231676b7ea1"
+    },
+    {
+      "path": "libavcodec/h264_loopfilter.c",
+      "sha256": "6539735551bc03b05b261675fdec3841dc803c1660e8e4ad3fca17f7ee515ac9",
+      "bytes": 43373
+    },
+    {
+      "path": "libavcodec/h264_mb.c",
+      "sha256": "e1213bf6c2769adb3f813c6fb0f82bec40ee27cacff1ac31178f6e12874766a0",
+      "bytes": 38200
+    },
+    {
+      "path": "libavcodec/h264_mb_template.c",
+      "sha256": "3b667d71c5fe827480405c345326e112a862dc15fbe8dd91dc6c77186150bea8",
+      "bytes": 16071
+    },
+    {
+      "path": "libavcodec/h264_mc_template.c",
+      "sha256": "bbfbaf9144e7129402d4511a5ffc7084c2eab11312a3e8db1a8cbc8e9715e23b",
+      "bytes": 7726
+    },
+    {
+      "path": "libavcodec/h264_mvpred.h",
+      "sha256": "af4acc2719736b77363ae04ee918f6d0ebaac2e0994a718a7105baf26f85e1bb",
+      "bytes": 40580
+    },
+    {
+      "path": "libavcodec/h264_parse.c",
+      "sha256": "b17bd508e463f17205d40b034caa0830c433b1c5e0ba09a4e3b1f9abd1a3f951",
+      "bytes": 19810
+    },
+    {
+      "path": "libavcodec/h264_parse.h",
+      "sha256": "94183f879c57c55f84408e5d82e5bb2699744829caaf975a9d1e6c30e296f340",
+      "bytes": 4842
+    },
+    {
+      "path": "libavcodec/h264_parser.c",
+      "sha256": "12eb8d340e6b520d4571aca8689cec8a6ffdad287eb1aa24aded5cf7bdaf6913",
+      "bytes": 25763
+    },
+    {
+      "path": "libavcodec/h264_picture.c",
+      "sha256": "8609e4c65aff40660780eb64c268694a11df583eba2235633ca921711e2266e5",
+      "bytes": 7861
+    },
+    {
+      "path": "libavcodec/h264_ps.c",
+      "sha256": "ec8b6e722dc028dddaf572db28818d2c87285e26e9d3160afa4f5dec96c61b75",
+      "bytes": 32695
+    },
+    {
+      "path": "libavcodec/h264_ps.h",
+      "sha256": "ce6caa680f97b96fba1a19245b1cf219754bd0e96d5db36b577d978fe1e0d240",
+      "bytes": 6551
+    },
+    {
+      "path": "libavcodec/h264_refs.c",
+      "sha256": "2c49edd006611fdb5f7dd5430596664e8ecb30dcc61ed6ce17416080a4ed9026",
+      "bytes": 31759
+    },
+    {
+      "path": "libavcodec/h264_sei.c",
+      "sha256": "9e86b7769044d7b6403a418bb13951125ed18460eeaaf4592ad0c3d7f02472cf",
+      "bytes": 12712
+    },
+    {
+      "path": "libavcodec/h264_sei.h",
+      "sha256": "72035b7b5a02ae0612555226ff919c6771e734393961aa62b0f2829cb4145c77",
+      "bytes": 4884
+    },
+    {
+      "path": "libavcodec/h264_slice.c",
+      "sha256": "f7fbaf6a03cb0844572d35c7037ace8ebdc23ecbf36bc09377358d37bbdbc395",
+      "bytes": 108499,
+      "releaseSHA256": "f17380b92204d5f2ec64ebf741c7db571e9ed52affe8bfe625ee4a54de0500ac",
+      "baseSourceCommit": "facf02226a11d240e8959b97dd837bde6f3f34ee",
+      "baseGitBlobSHA1": "c71844d5d6e40a2cfc0a0ca70514bbd339f1283d",
+      "localPatch": "8dda29ef32"
+    },
+    {
+      "path": "libavcodec/h264addpx_template.c",
+      "sha256": "5cad7f0c7afc7292511453f33d73ef6d47af0902b219b679057d9703826d1213",
+      "bytes": 2101
+    },
+    {
+      "path": "libavcodec/h264chroma.c",
+      "sha256": "4e2c894ca636875a599afebf9a323ddbe496f17ae89408b893e3c24aa4dcfa36",
+      "bytes": 2305
+    },
+    {
+      "path": "libavcodec/h264chroma_template.c",
+      "sha256": "4f28873911b0ed5c7140f3fe365d3e72828fdb25b8080e3f52c8bdc7229e007f",
+      "bytes": 7265
+    },
+    {
+      "path": "libavcodec/h264data.c",
+      "sha256": "04731d87e1a6a208c8746e36136c96e216dc12cd4fc665655ca35dc02ff54da3",
+      "bytes": 9927
+    },
+    {
+      "path": "libavcodec/h264data.h",
+      "sha256": "a2e981853e8e2d084217a4941fe5b0d77c626fcfe1d0d9226a3a96466a4e2271",
+      "bytes": 1968
+    },
+    {
+      "path": "libavcodec/h264dec.c",
+      "sha256": "f1b48b6db2104fd61fb79403ff780435a4287a895a4449df29d4d045f058da9c",
+      "bytes": 39155
+    },
+    {
+      "path": "libavcodec/h264dec.h",
+      "sha256": "a9cc7f69939c150b51252dca2431ccbac24eda6263570b4ac573efecc4924fc8",
+      "bytes": 19697
+    },
+    {
+      "path": "libavcodec/h264dsp.c",
+      "sha256": "1ac7cb9bf7188c5226f7d0ab6aa4ca08f5706c3515356cc1c79f0dab52dc2c9a",
+      "bytes": 6063
+    },
+    {
+      "path": "libavcodec/h264dsp_template.c",
+      "sha256": "f4fee93f12b36ec9127c1f6f93b89faeb7461c1404a915f53a2c16dc9fc7c011",
+      "bytes": 12373
+    },
+    {
+      "path": "libavcodec/h264idct.c",
+      "sha256": "f9c2a5c05a821b8d2ff2c340028c72cf6235498c0643d3724e6c59f5cd9a1d84",
+      "bytes": 1295
+    },
+    {
+      "path": "libavcodec/h264idct.h",
+      "sha256": "0d942f1878677538da92950695f7d7bb9ae1c62dd223a41675ce7c9822c6217b",
+      "bytes": 2252
+    },
+    {
+      "path": "libavcodec/h264idct_template.c",
+      "sha256": "4af2f5e5b8f79161d018c8b3ca9c08ad372eb4da08c22e9cc0e0b6ea25850ef7",
+      "bytes": 12601
+    },
+    {
+      "path": "libavcodec/h264qpel.c",
+      "sha256": "d93d677d34fab36a0398b153a423e530505c29bd38cb20326235aa2c921de203",
+      "bytes": 3773
+    },
+    {
+      "path": "libavcodec/h264qpel.h",
+      "sha256": "1b0db4eb363698e853020f5aa6e77c7a5d7287e631efd892c97925dd81e3ff54",
+      "bytes": 1590
+    },
+    {
+      "path": "libavcodec/h264qpel_template.c",
+      "sha256": "60eb59ac9bb5a954ea433b74b7cf235ed53373c8087634138d29cac2c61586ca",
+      "bytes": 25141
+    },
+    {
+      "path": "libavcodec/h274.c",
+      "sha256": "e1e600ae0dc4a2ebea8e157a7d70579d2001fe2bfd72c9bb09b29ade4b52d524",
+      "bytes": 46735
+    },
+    {
+      "path": "libavcodec/h274.h",
+      "sha256": "d1dbcb5c4ee18720a1fe265bc279ec2402703faa5cb2b30a3026f99f177aa4ae",
+      "bytes": 2461
+    },
+    {
+      "path": "libavcodec/hevc.h",
+      "sha256": "49d7d741550c7989ccdb92638f28db85406803d27ae9f2081ac0355b00be8a62",
+      "bytes": 5742
+    },
+    {
+      "path": "libavcodec/hpel_template.c",
+      "sha256": "f8e36ec2aab6dc86c675007775f717af7bccca1680168ddd63d81208c7227a62",
+      "bytes": 6442
+    },
+    {
+      "path": "libavcodec/idctdsp.c",
+      "sha256": "feddfed714a9c0eae1a832ad92ffe30e15733c9b12318463e1cb2b21445b7612",
+      "bytes": 10394
+    },
+    {
+      "path": "libavcodec/jrevdct.c",
+      "sha256": "8b63f07d8dd5360c73ee85acdefe7d7122dc806e6c49321cb7d5ef93b5cc1082",
+      "bytes": 44393
+    },
+    {
+      "path": "libavcodec/kbdwin.c",
+      "sha256": "e81662b570c8e4f62e4f4b3d0ba25d688146b58972bd0263255c78072ad0642d",
+      "bytes": 2296
+    },
+    {
+      "path": "libavcodec/kbdwin.h",
+      "sha256": "184cf664fd123547231de91babb2fc3b3b4bea22456c3610e5ea5c519bd00a73",
+      "bytes": 1356
+    },
+    {
+      "path": "libavcodec/lpc.h",
+      "sha256": "ec68dc1b4916f610982c3205204b8ef7b212f16da13531e786b1e0d098947289",
+      "bytes": 6540
+    },
+    {
+      "path": "libavcodec/me_cmp.c",
+      "sha256": "11b3824d0561dd8b10ce70bdce640711e8fe3b36dc8ebbed5339067a223848c6",
+      "bytes": 40571
+    },
+    {
+      "path": "libavcodec/mpeg4audio.c",
+      "sha256": "e37da22204ba6b570bb6827caa943b2481a0c0dfa4e5ea844ac9e50358caaf02",
+      "bytes": 5691
+    },
+    {
+      "path": "libavcodec/mpeg4audio.h",
+      "sha256": "0c88e92b3317b9434a802d122f2a6012386b2bbf6d73848fd3d8dbf5416d92c0",
+      "bytes": 6615
+    },
+    {
+      "path": "libavcodec/mpeg4audio_sample_rates.c",
+      "sha256": "10ca6a962aff4c88234e84b98bc48d84a9834dc32b80a18457bcf8c6c190a387",
+      "bytes": 965
+    },
+    {
+      "path": "libavcodec/mpeg4audio_sample_rates.h",
+      "sha256": "c32bf4da9e1dbd9da5117933607995d945d0b1e0eca1e98882f4b1b86a6d9348",
+      "bytes": 1164
+    },
+    {
+      "path": "libavcodec/mpegvideoenc.h",
+      "sha256": "ad5c0c22f667f78abeb29aab75447f88535fcb999c74b789304114dc31ecf51d",
+      "bytes": 12456
+    },
+    {
+      "path": "libavcodec/pel_template.c",
+      "sha256": "f4c25c4647379361b674bdd1bfe57387b46ac43305da587f33e65b2f93ab83c5",
+      "bytes": 4351
+    },
+    {
+      "path": "libavcodec/pixels.h",
+      "sha256": "d803e529fce9aa7b401098f90cf0e4375d26ce903167cc164fdffa44020cbc2e",
+      "bytes": 1384
+    },
+    {
+      "path": "libavcodec/ppc/h264chroma_init.c",
+      "sha256": "34d7b78ef7f964a69fd9adba560428c12f90434bd65cc723970c23bfe8e7e2a2",
+      "bytes": 2290
+    },
+    {
+      "path": "libavcodec/ppc/h264chroma_template.c",
+      "sha256": "3d4d17107ca8a3004601c5100f9503fda7a03ee42a2b97cf101edd035cec73ed",
+      "bytes": 8788
+    },
+    {
+      "path": "libavcodec/ppc/h264dsp.c",
+      "sha256": "11b167a36bdfd52a383ebadcdc5b7c9d615521ab0e9f94b18cdfa7ca70c9ad82",
+      "bytes": 36689
+    },
+    {
+      "path": "libavcodec/ppc/h264qpel.c",
+      "sha256": "76d4237ddce72bc0781738f64b5c6962de8207ed9319d4e875249fdb26a0f2f4",
+      "bytes": 13778
+    },
+    {
+      "path": "libavcodec/ppc/h264qpel_template.c",
+      "sha256": "737484062ca38d30d499a98f9b28989e67a6af6c039568a937c9aca36b9f151d",
+      "bytes": 16395
+    },
+    {
+      "path": "libavcodec/ppc/idctdsp.c",
+      "sha256": "3a233897ff21aa5b4b47276fe9b16c7969cc03996a08e94d0e655ce51d4043bb",
+      "bytes": 12059
+    },
+    {
+      "path": "libavcodec/ppc/me_cmp.c",
+      "sha256": "de1bcd01abe08490a0dc3779efc4bcb78868f0ff2c36eb2c6c72dcd00f5e48bd",
+      "bytes": 32888
+    },
+    {
+      "path": "libavcodec/sbr.h",
+      "sha256": "90919df789ae9499de490bbe3bc54a2b972f95f3925b2cfb4e42b4ccaf042512",
+      "bytes": 7798
+    },
+    {
+      "path": "libavcodec/sbrdsp.c",
+      "sha256": "1d9acd2641f9b0d41e9d22c531134a09f14914e4101b92135fa8c472c788f1ab",
+      "bytes": 7637
+    },
+    {
+      "path": "libavcodec/sbrdsp.h",
+      "sha256": "c54c6afc41dbb1bbe193d1d40300e61c7269464728537787d8f38fa8c4f861df",
+      "bytes": 2251
+    },
+    {
+      "path": "libavcodec/sbrdsp_template.c",
+      "sha256": "6508448c9af5b82d7108f6661a0e7bffce4ab359d159328a0d91be1677f37ab9",
+      "bytes": 30917
+    },
+    {
+      "path": "libavcodec/sei.h",
+      "sha256": "537585dac2bc5e4dbdc1ac71c1463f31860ad98d71c56e3517f264c982f40d50",
+      "bytes": 8843
+    },
+    {
+      "path": "libavcodec/simple_idct.c",
+      "sha256": "6ea2c4ac7e5ebe567c2d6e85fefa748f2bd3d97cb360de4fd726e7ccb9358e86",
+      "bytes": 6674
+    },
+    {
+      "path": "libavcodec/simple_idct.h",
+      "sha256": "fcfdd224b3d6d70b67e56caad9b18763cb4d3d9ede84b613cc6cb987995b9b1c",
+      "bytes": 2572
+    },
+    {
+      "path": "libavcodec/simple_idct_template.c",
+      "sha256": "092d1b0973e329b0b0aaae634e7cf2f5e97c06aaca2ce98450298ae185c3a14b",
+      "bytes": 11724
+    },
+    {
+      "path": "libavcodec/sinewin.c",
+      "sha256": "515494ac041df33d492da0ed3e0cd99d7953db608106141c33a3f46bf44c6101",
+      "bytes": 815
+    },
+    {
+      "path": "libavcodec/sinewin.h",
+      "sha256": "b486c555871a4d098500ed0f389dff5f5cb07c17df8c70c8c155b5bd3f15f5f9",
+      "bytes": 1684
+    },
+    {
+      "path": "libavcodec/sinewin_tablegen.h",
+      "sha256": "a2defd94fb60f2c6b838e51219afedf6a0991f393fccae6dd9d205a60b5c78de",
+      "bytes": 3366
+    },
+    {
+      "path": "libavcodec/startcode.c",
+      "sha256": "c3d8b98d90fbeebbff0dd92b19f02249886723c3e0765d60ea4b7850d8a1f35c",
+      "bytes": 1814
+    },
+    {
+      "path": "libavcodec/vvc.h",
+      "sha256": "0bfc09f7dd8defd181e85fc2c47eb7e14802147a6c14b9717dc610f80f56b305",
+      "bytes": 5276
+    },
+    {
+      "path": "libavcodec/xvididct.h",
+      "sha256": "5e0d36dc0361dd496243d7511a4881445c4d6505247f2d96ba7b39d5ca6576b3",
+      "bytes": 1268
+    },
+    {
+      "path": "libavutil/ambient_viewing_environment.c",
+      "sha256": "7906b71aa5e07e036a482da41ab6ab23dfd112fee8c271b73d32b9c00a7faa82",
+      "bytes": 1621
+    },
+    {
+      "path": "libavutil/ambient_viewing_environment.h",
+      "sha256": "00135de08089f8c711bb113588f80575a1d26e86d50b6dac5928a27a0ff9a8c7",
+      "bytes": 2585
+    },
+    {
+      "path": "libavutil/display.c",
+      "sha256": "f9819e1245080a9a63d3e27c7b97ce3e701562e8507e56435f7241bc20743f6d",
+      "bytes": 2129
+    },
+    {
+      "path": "libavutil/display.h",
+      "sha256": "b9c78c80aa9331b945802b6bcd1db4ecc9ec4f9fad41993cc82b880c0dec2576",
+      "bytes": 3472
+    },
+    {
+      "path": "libavutil/film_grain_params.c",
+      "sha256": "253f4de314d55896a496272cd164c60f4c36a92f8fa88d6061d8d484cb18dad8",
+      "bytes": 1465
+    },
+    {
+      "path": "libavutil/film_grain_params.h",
+      "sha256": "e1bda2934dce25cb0bb9fa6eaae230cd21aca79428905b66417f74fc8f0fa72a",
+      "bytes": 8499
+    },
+    {
+      "path": "libavutil/hdr_dynamic_metadata.h",
+      "sha256": "457274c2eda1fe91e83ae76b9d1ab8682e6144adfacbd2c86f5fb4a03ede421f",
+      "bytes": 14385
+    },
+    {
+      "path": "libavutil/hdr_dynamic_vivid_metadata.h",
+      "sha256": "9f50e471376bc9e8ca504a338cfe74ef634b8f2c242ccefed2e4da67197112de",
+      "bytes": 10004
+    },
+    {
+      "path": "libavutil/mastering_display_metadata.c",
+      "sha256": "6d64938c0fa3a4e61e9bca825a95e846649abf8759bf3bbeec6954fe898e92b2",
+      "bytes": 2303
+    },
+    {
+      "path": "libavutil/mastering_display_metadata.h",
+      "sha256": "9d5743a42306ac0158e26248a1281ae8be9ebfeb02e67f14e0e6ae770a543a65",
+      "bytes": 3944
+    },
+    {
+      "path": "libavutil/stereo3d.c",
+      "sha256": "d314afbeca7f2169e7257583e69986208028a4df256d081aa8b33e5d1ea4af73",
+      "bytes": 2399
+    },
+    {
+      "path": "libavutil/stereo3d.h",
+      "sha256": "5ece3ffb6baafd288f9f2d8747cae92b1b3985e6693fa2de6bc200173a1981b6",
+      "bytes": 5224
+    }
+  ],
+  "maintenanceCommits": [
+    {
+      "commit": "c13d2d1152ad5e4461edfab445e043f244ce379d",
+      "url": "https://github.com/FFmpeg/FFmpeg/commit/c13d2d1152ad5e4461edfab445e043f244ce379d",
+      "subject": "avcodec/h264_direct: move check before loading things",
+      "files": [
+        "libavcodec/h264_direct.c"
+      ]
+    },
+    {
+      "commit": "c277e33a18c0d7f7812b00aced15a56a1b263d28",
+      "url": "https://github.com/FFmpeg/FFmpeg/commit/c277e33a18c0d7f7812b00aced15a56a1b263d28",
+      "subject": "avcodec/h264_direct: await both fields of a colocated field pair",
+      "files": [
+        "libavcodec/h264_direct.c"
+      ]
+    },
+    {
+      "commit": "facf02226a11d240e8959b97dd837bde6f3f34ee",
+      "url": "https://github.com/FFmpeg/FFmpeg/commit/facf02226a11d240e8959b97dd837bde6f3f34ee",
+      "subject": "avcodec/h264_slice: clear the ER picture when starting a second field",
+      "files": [
+        "libavcodec/h264_slice.c"
+      ]
+    },
+    {
+      "commit": "a4f6f7588ed5f68ded49136b321a5ceb72671a63",
+      "url": "https://github.com/FFmpeg/FFmpeg/commit/a4f6f7588ed5f68ded49136b321a5ceb72671a63",
+      "subject": "avcodec/h264_direct: do not read the other field's rows of colocated mb_type",
+      "files": [
+        "libavcodec/h264_direct.c"
+      ]
+    }
+  ],
+  "backports": [
+    {
+      "path": "libavcodec/get_buffer.c",
+      "sha256": "333222108dfe7532c7e4cdc1d94d5d15e94df98441244917ff5cc1cf747b3bfd",
+      "bytes": 8778,
+      "commits": [
+        "c1b50c8188bdca86592bdb72b960bd49f02b94c2"
+      ]
+    },
+    {
+      "path": "libavcodec/parser.c",
+      "sha256": "4bf582b061a7240c5d9cfd6b171729d7dbef41ed5e38e7703b53199c39772800",
+      "bytes": 9785,
+      "commits": [
+        "f10edfe2181542d43a52ef22e915671e4792a859",
+        "852b178240e7a857a7ffefc4a3c625973518b1d4"
+      ]
+    },
+    {
+      "path": "libavcodec/vlc.c",
+      "sha256": "7292421f696021e936abb1a73ca4362962d0a69f63e4ac5654f7075dcc4e7721",
+      "bytes": 19019,
+      "commits": [
+        "beec7084e4cc353acf6e208ee714990090f546be"
+      ]
+    }
+  ]
+}

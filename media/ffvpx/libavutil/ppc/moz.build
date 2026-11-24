@@ -13,3 +13,8 @@ SOURCES += [
 FINAL_LIBRARY = 'mozavutil'
 
 include('/media/ffvpx/ffvpxcommon.mozbuild')
+
+# HAVE_ALTIVEC is the old-configure.in probe; the e5500 compiler rejects
+# -maltivec so the gate is empty there.
+if CONFIG['HAVE_ALTIVEC']:
+    CFLAGS += ['-maltivec']
