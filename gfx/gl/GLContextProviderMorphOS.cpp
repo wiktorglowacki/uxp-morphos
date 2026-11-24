@@ -1153,6 +1153,10 @@ struct TinyGLShim {
     GLint scissor[4];
     // For the trace: what was last sent to the driver.
     GLint sentScissor[4] = { 0, 0, 0, 0 };
+    // R300 viewport-scissor latch: while true, the driver's scissor box and
+    // GL_SCISSOR_TEST hold clippedBox rather than the page's scissor state.
+    bool driverScissorClipped = false;
+    GLint clippedBox[4] = { 0, 0, 0, 0 };
     bool viewportSet = false;
     GLint viewport[4] = { 0, 0, 0, 0 };
     bool scissorTest = false, depthTest = false, blend = false;
@@ -1171,6 +1175,10 @@ struct TinyGLShim {
     // Consecutive draws per program that raised a driver error; at
     // kLatchAfter the program is not drawn again (DrawAllowed, RunDraw).
     std::map<GLuint, uint8_t> drawErrors;
+    // Programs that have completed at least one clean draw since their last
+    // link: subsequent draws skip per-draw glGetError round-trips when !sTrace.
+    std::set<GLuint> verifiedPrograms;
+    bool programVerified = false;
     // For the stall watchdog: each shader's source as sent to the driver,
     // the shaders attached to each program, the fragment source each program
     // was last linked with, and the programs whose link was refused.
@@ -1961,6 +1969,8 @@ GuardedQuery(const char* aKind, GLenum aName, T* aParams, Call aCall)
     }
 }
 
+static void RestoreDriverScissor(TinyGLShim& s);
+
 static void GLAPIENTRY
 GetIntegervMorphOS(GLenum aName, GLint* aParams)
 {
@@ -1986,9 +1996,18 @@ GetIntegervMorphOS(GLenum aName, GLint* aParams)
     default: break;
     }
     // Rejected by the driver (X5000 logs); Gecko's scoped binders read it.
-    if (aName == LOCAL_GL_RENDERBUFFER_BINDING && sShim) {
-        aParams[0] = GLint(sShim->renderbuffer);
-        return;
+    if (sShim) {
+        if (aName == LOCAL_GL_RENDERBUFFER_BINDING) {
+            aParams[0] = GLint(sShim->renderbuffer);
+            return;
+        }
+        if (aName == LOCAL_GL_SCISSOR_TEST) {  // see RunDraw R300 scissor latch
+            aParams[0] = sShim->scissorTest ? 1 : 0;
+            return;
+        }
+        if (aName == LOCAL_GL_SCISSOR_BOX && sShim->driverScissorClipped) {
+            RestoreDriverScissor(*sShim);
+        }
     }
     GuardedQuery("glGetIntegerv", aName, aParams, [&] { sGetIntegerv(aName, aParams); });
     // The page reads back what it set (FrontFaceMorphOS).
@@ -2008,15 +2027,33 @@ GetFloatvMorphOS(GLenum aName, GLfloat* aParams)
             return;
         }
     }
+    if (sShim) {
+        if (aName == LOCAL_GL_SCISSOR_TEST) {  // see RunDraw R300 scissor latch
+            aParams[0] = sShim->scissorTest ? 1.0f : 0.0f;
+            return;
+        }
+        if (aName == LOCAL_GL_SCISSOR_BOX && sShim->driverScissorClipped) {
+            RestoreDriverScissor(*sShim);
+        }
+    }
     GuardedQuery("glGetFloatv", aName, aParams, [&] { sGetFloatv(aName, aParams); });
 }
 
 static void GLAPIENTRY
 GetBooleanvMorphOS(GLenum aName, realGLboolean* aParams)
 {
-    if (aName == LOCAL_GL_STENCIL_TEST && sShim) {  // see EnableMorphOS
-        aParams[0] = sShim->stencilTest;
-        return;
+    if (sShim) {
+        if (aName == LOCAL_GL_STENCIL_TEST) {  // see EnableMorphOS
+            aParams[0] = sShim->stencilTest;
+            return;
+        }
+        if (aName == LOCAL_GL_SCISSOR_TEST) {  // see RunDraw R300 scissor latch
+            aParams[0] = sShim->scissorTest;
+            return;
+        }
+        if (aName == LOCAL_GL_SCISSOR_BOX && sShim->driverScissorClipped) {
+            RestoreDriverScissor(*sShim);
+        }
     }
     GuardedQuery("glGetBooleanv", aName, aParams, [&] { sGetBooleanv(aName, aParams); });
 }
@@ -2125,8 +2162,13 @@ DriverCap(GLenum aCap)
 static realGLboolean GLAPIENTRY
 IsEnabledMorphOS(GLenum aCap)
 {
-    if (aCap == LOCAL_GL_STENCIL_TEST && sShim) {
-        return sShim->stencilTest;
+    if (sShim) {
+        if (aCap == LOCAL_GL_STENCIL_TEST) {
+            return sShim->stencilTest;
+        }
+        if (aCap == LOCAL_GL_SCISSOR_TEST) {
+            return sShim->scissorTest;
+        }
     }
     return sIsEnabled(aCap);
 }
@@ -2134,6 +2176,9 @@ IsEnabledMorphOS(GLenum aCap)
 static void GLAPIENTRY
 EnableMorphOS(GLenum aCap)
 {
+    if (aCap == LOCAL_GL_SCISSOR_TEST && sShim) {
+        RestoreDriverScissor(*sShim);
+    }
     if (DriverCap(aCap)) {
         sEnable(aCap);
     }
@@ -2143,6 +2188,9 @@ EnableMorphOS(GLenum aCap)
 static void GLAPIENTRY
 DisableMorphOS(GLenum aCap)
 {
+    if (aCap == LOCAL_GL_SCISSOR_TEST && sShim) {
+        RestoreDriverScissor(*sShim);
+    }
     if (DriverCap(aCap)) {
         sDisable(aCap);
     }
@@ -2239,6 +2287,28 @@ ApplyScissor(TinyGLShim& s)
     SendFlippedScissor(s, s.scissor);
 }
 
+static void
+RestoreDriverScissor(TinyGLShim& s)
+{
+    if (!s.driverScissorClipped) {
+        return;
+    }
+    s.driverScissorClipped = false;
+    if (!s.scissorTest) {
+        sDisable(LOCAL_GL_SCISSOR_TEST);
+    }
+    if (s.scissorSet) {
+        ApplyScissor(s);
+    } else {
+        const GLint side = MaxDrawingBufferSide();
+        sScissor(0, 0, side, side);
+        s.sentScissor[0] = 0;
+        s.sentScissor[1] = 0;
+        s.sentScissor[2] = side;
+        s.sentScissor[3] = side;
+    }
+}
+
 static void GLAPIENTRY
 ViewportMorphOS(GLint aX, GLint aY, GLsizei aWidth, GLsizei aHeight)
 {
@@ -2271,7 +2341,11 @@ ScissorMorphOS(GLint aX, GLint aY, GLsizei aWidth, GLsizei aHeight)
     s->scissor[2] = aWidth;
     s->scissor[3] = aHeight;
     s->scissorSet = true;
-    ApplyScissor(*s);
+    if (s->driverScissorClipped) {
+        RestoreDriverScissor(*s);
+    } else {
+        ApplyScissor(*s);
+    }
 }
 
 static void GLAPIENTRY
@@ -2283,7 +2357,11 @@ BindFramebufferMorphOS(GLenum aTarget, GLuint aFB)
     if (s && (aTarget == LOCAL_GL_FRAMEBUFFER || aTarget == LOCAL_GL_DRAW_FRAMEBUFFER)) {
         s->drawFB = aFB;
         s->RefreshFBHeight();
-        ApplyScissor(*s);
+        if (s->driverScissorClipped) {
+            RestoreDriverScissor(*s);
+        } else {
+            ApplyScissor(*s);
+        }
     }
 }
 
@@ -2311,7 +2389,11 @@ Attached(TinyGLShim* s, GLenum aAttachment, GLenum aTarget, GLuint aName)
     sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
     sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, s->drawFB);
     s->RefreshFBHeight();
-    ApplyScissor(*s);
+    if (s->driverScissorClipped) {
+        RestoreDriverScissor(*s);
+    } else {
+        ApplyScissor(*s);
+    }
     if (Tracing(kTraceAttach)) {
         MorphOSTraceFile(kLog, "webgl-trace: attach %#x %#x name %u to fb %u (height %d), "
                          "status %#x", (unsigned)aAttachment, (unsigned)aTarget,
@@ -2402,7 +2484,11 @@ Respecified(TinyGLShim& s, GLenum aTarget, GLuint aName)
         sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, s.drawFB);
         DrainErrors();
         s.RefreshFBHeight();
-        ApplyScissor(s);
+        if (s.driverScissorClipped) {
+            RestoreDriverScissor(s);
+        } else {
+            ApplyScissor(s);
+        }
     }
 }
 
@@ -2444,7 +2530,11 @@ DeleteFramebuffersMorphOS(GLsizei aCount, const GLuint* aNames)
         if (s->drawFB == aNames[i]) {  // GL binds 0 in its place
             s->drawFB = 0;
             s->boundFBHeight = -1;
-            ApplyScissor(*s);
+            if (s->driverScissorClipped) {
+                RestoreDriverScissor(*s);
+            } else {
+                ApplyScissor(*s);
+            }
         }
     }
 }
@@ -2479,7 +2569,11 @@ DeleteTexturesMorphOS(GLsizei aCount, const GLuint* aNames)
     }
     if (detached) {
         s->RefreshFBHeight();
-        ApplyScissor(*s);
+        if (s->driverScissorClipped) {
+            RestoreDriverScissor(*s);
+        } else {
+            ApplyScissor(*s);
+        }
     }
 }
 
@@ -2504,7 +2598,11 @@ DeleteRenderbuffersMorphOS(GLsizei aCount, const GLuint* aNames)
     }
     if (detached) {
         s->RefreshFBHeight();
-        ApplyScissor(*s);
+        if (s->driverScissorClipped) {
+            RestoreDriverScissor(*s);
+        } else {
+            ApplyScissor(*s);
+        }
     }
 }
 
@@ -3426,12 +3524,15 @@ RunDraw(TinyGLShim& s, TracedCall& aTraced, uint64_t aVertices, uint64_t aUpper,
         Draw aDraw)
 {
     ChargeBudget(s, aVertices, aUpper);
-    s.DeferPending("a draw");
+    const bool checkErrors = sTrace || !s.programVerified || !s.drawErrors.empty();
+    if (checkErrors) {
+        s.DeferPending("a draw");
+    }
     // On R300 (e.g. QEMU Radeon 9700, !sR500Rules) the viewport transform does
     // not clip primitives to the viewport rectangle when GL_SCISSOR_TEST is
     // off. Clip the draw to the viewport (intersected with the page's scissor
-    // box when GL_SCISSOR_TEST is on), skipping when the active scissor box is
-    // already completely contained inside the viewport.
+    // box when GL_SCISSOR_TEST is on), latching the driver scissor across
+    // consecutive draws until RestoreDriverScissor restores logical state.
     bool clipViewport = !sR500Rules && s.viewportSet;
     if (clipViewport && s.scissorTest && s.scissorSet &&
         int64_t(s.scissor[0]) >= int64_t(s.viewport[0]) &&
@@ -3454,32 +3555,31 @@ RunDraw(TinyGLShim& s, TracedCall& aTraced, uint64_t aVertices, uint64_t aUpper,
             box[2] = GLint(std::max<int64_t>(0, x1 - x0));
             box[3] = GLint(std::max<int64_t>(0, y1 - y0));
         }
-        SendFlippedScissor(s, box);
-        if (!s.scissorTest) {
-            sEnable(LOCAL_GL_SCISSOR_TEST);
+        if (!s.driverScissorClipped || memcmp(s.clippedBox, box, sizeof(box)) != 0) {
+            SendFlippedScissor(s, box);
+            if (!s.driverScissorClipped && !s.scissorTest) {
+                sEnable(LOCAL_GL_SCISSOR_TEST);
+            }
+            memcpy(s.clippedBox, box, sizeof(box));
+            s.driverScissorClipped = true;
         }
+    } else if (s.driverScissorClipped) {
+        RestoreDriverScissor(s);
     }
     aDraw();
-    const GLenum error = sGetError();
-    if (clipViewport) {
-        if (!s.scissorTest) {
-            sDisable(LOCAL_GL_SCISSOR_TEST);
-        }
-        if (s.scissorSet) {
-            ApplyScissor(s);
-        } else {
-            const GLint side = MaxDrawingBufferSide();
-            sScissor(0, 0, side, side);
-            s.sentScissor[0] = 0;
-            s.sentScissor[1] = 0;
-            s.sentScissor[2] = side;
-            s.sentScissor[3] = side;
-        }
-        DrainErrors();
+    if (!checkErrors) {
+        return true;
     }
+    const GLenum error = sGetError();
     if (error == LOCAL_GL_NO_ERROR) {
-        if (aLast && s.program && !s.drawErrors.empty()) {
-            s.drawErrors.erase(s.program);
+        if (aLast && s.program) {
+            if (!s.drawErrors.empty()) {
+                s.drawErrors.erase(s.program);
+            }
+            if (!s.programVerified) {
+                s.verifiedPrograms.insert(s.program);
+                s.programVerified = true;
+            }
         }
         return true;
     }
@@ -3543,6 +3643,9 @@ ClearColorMorphOS(GLfloat aRed, GLfloat aGreen, GLfloat aBlue, GLfloat aAlpha)
 static void GLAPIENTRY
 ClearMorphOS(GLbitfield aMask)
 {
+    if (sShim) {
+        RestoreDriverScissor(*sShim);
+    }
     aMask &= ~GLbitfield(LOCAL_GL_STENCIL_BUFFER_BIT);
     if (sShim && sShim->colorMaskOff) {
         aMask &= ~GLbitfield(LOCAL_GL_COLOR_BUFFER_BIT);
@@ -4734,6 +4837,10 @@ LinkProgram(GLuint aProgram, bool aRetry = false)
         sShim->refused.erase(aProgram);
         sShim->hiddenUniform.erase(aProgram);
         sShim->zeroPending.erase(aProgram);
+        sShim->verifiedPrograms.erase(aProgram);
+        if (aProgram == sShim->program) {
+            sShim->programVerified = false;
+        }
         if (fragment && sRefuseStalledShaders && KnownToStall(*fragment)) {
             sShim->refused[aProgram] = kRefusedLog;
             sShim->drawErrors.erase(aProgram);
@@ -4825,6 +4932,8 @@ UseProgramMorphOS(GLuint aProgram)
         if (aProgram != sShim->program) {
             sShim->program = aProgram;
             sShim->currentFragmentNoted = false;
+            sShim->programVerified = aProgram != 0 && !sShim->verifiedPrograms.empty() &&
+                                     sShim->verifiedPrograms.count(aProgram) != 0;
             const auto linked = sShim->linkedFragment.find(aProgram);
             sShim->currentFragment =
                 linked != sShim->linkedFragment.end() ? linked->second : nullptr;
@@ -4846,6 +4955,12 @@ DeleteProgramMorphOS(GLuint aProgram)
     if (sShim) {
         if (!sShim->drawErrors.empty()) {
             sShim->drawErrors.erase(aProgram);
+        }
+        if (!sShim->verifiedPrograms.empty()) {
+            sShim->verifiedPrograms.erase(aProgram);
+        }
+        if (aProgram == sShim->program) {
+            sShim->programVerified = false;
         }
         const auto attached = sShim->attached.find(aProgram);
         if (attached != sShim->attached.end()) {
@@ -4905,6 +5020,9 @@ public:
         }
         // Frees the screen buffer's GL objects with this context current.
         MarkDestroyed();
+        if (sCurrentContext == this) {
+            sCurrentContext = nullptr;
+        }
         const bool current = sShim == &mShim;
         if (current) {
             sShim = nullptr;
@@ -4928,8 +5046,12 @@ public:
 
     bool SetupLookupFunction() override;
 
-    bool MakeCurrentImpl(bool) override
+    bool MakeCurrentImpl(bool aForce) override
     {
+        if (MOZ_LIKELY(!aForce && !gMorphOSWebGLStalled &&
+                       sCurrentContext == this && sShim == &mShim)) {
+            return true;
+        }
         if (gMorphOSWebGLStalled) {
             StopCalls();
             return false;
@@ -5156,16 +5278,25 @@ LookupTinyGL(const char* aName)
         WRAP("glCompileShaderARB", CompileShaderMorphOS),
         WRAP("glFlush", FlushMorphOS),
         WRAP("glFinish", FinishMorphOS),
-#define UNIFORM_WRAP(Name, Params, Args) WRAP("gl" #Name, Name##MorphOS),
-        UNIFORM_WRAPPERS(UNIFORM_WRAP)
-#undef UNIFORM_WRAP
     };
-#undef WRAP
     for (const Wrap& wrap : kWraps) {
         if (!strcmp(aName, wrap.name)) {
             return wrap.wrapper;
         }
     }
+    if (sCallTrace >= 2) {
+        static const Wrap kUniformWraps[] = {
+#define UNIFORM_WRAP(Name, Params, Args) WRAP("gl" #Name, Name##MorphOS),
+            UNIFORM_WRAPPERS(UNIFORM_WRAP)
+#undef UNIFORM_WRAP
+        };
+        for (const Wrap& wrap : kUniformWraps) {
+            if (!strcmp(aName, wrap.name)) {
+                return wrap.wrapper;
+            }
+        }
+    }
+#undef WRAP
     return reinterpret_cast<PRFuncPtr>(real);
 }
 
