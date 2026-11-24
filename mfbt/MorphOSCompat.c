@@ -1809,6 +1809,7 @@ socketpair(int domain, int type, int protocol, int sv[2])
  */
 static struct Task* sWakeTask;
 static BYTE sWakeSigBit = -1;
+static int sWakePending;
 
 int
 MorphOSWakeInstall(void)
@@ -1818,6 +1819,7 @@ MorphOSWakeInstall(void)
       __atomic_load_n(&sWakeSigBit, __ATOMIC_RELAXED) < 0) {
     Forbid();
     __atomic_store_n(&sWakeTask, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&sWakePending, 0, __ATOMIC_RELEASE);
     Permit();
     BYTE bit = AllocSignal(-1);
     if (bit < 0) {
@@ -1842,6 +1844,7 @@ MorphOSWakeUninstall(void)
     __atomic_store_n(&sWakeTask, NULL, __ATOMIC_RELEASE);
     bit = __atomic_load_n(&sWakeSigBit, __ATOMIC_ACQUIRE);
     __atomic_store_n(&sWakeSigBit, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&sWakePending, 0, __ATOMIC_RELEASE);
   }
   Permit();
   if (bit >= 0) {
@@ -1852,11 +1855,16 @@ MorphOSWakeUninstall(void)
 void
 MorphOSWakeSignal(void)
 {
+  if (__atomic_exchange_n(&sWakePending, 1, __ATOMIC_ACQ_REL) != 0) {
+    return;
+  }
   Forbid();
   struct Task* task = __atomic_load_n(&sWakeTask, __ATOMIC_ACQUIRE);
   BYTE bit = __atomic_load_n(&sWakeSigBit, __ATOMIC_ACQUIRE);
   if (task && bit >= 0) {
     Signal(task, 1UL << bit);
+  } else {
+    __atomic_store_n(&sWakePending, 0, __ATOMIC_RELEASE);
   }
   Permit();
 }
@@ -1877,11 +1885,16 @@ struct MorphOSPumpWake {
 static pthread_once_t sPumpWakeOnce = PTHREAD_ONCE_INIT;
 static pthread_key_t sPumpWakeKey;
 static int sPumpWakeKeyError;
+static int sPumpWakeKeyReady;
+static int sPumpWakeActiveCount;
 
 static void
 MorphOSPumpWakeInitKey(void)
 {
   sPumpWakeKeyError = pthread_key_create(&sPumpWakeKey, NULL);
+  if (!sPumpWakeKeyError) {
+    __atomic_store_n(&sPumpWakeKeyReady, 1, __ATOMIC_RELEASE);
+  }
 }
 
 MorphOSPumpWake*
@@ -1943,6 +1956,7 @@ MorphOSPumpWakeEnter(MorphOSPumpWake* wake, MorphOSPumpWake** previous)
   }
   wake->task = FindTask(NULL);
   wake->depth++;
+  __atomic_add_fetch(&sPumpWakeActiveCount, 1, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&wake->lock);
   return 0;
 }
@@ -1964,6 +1978,7 @@ MorphOSPumpWakeLeave(MorphOSPumpWake* wake, MorphOSPumpWake* previous)
     errno = error;
     return -1;
   }
+  __atomic_sub_fetch(&sPumpWakeActiveCount, 1, __ATOMIC_RELEASE);
   if (!--wake->depth) {
     /* No posting task can Signal this bit after it has been released. */
     wake->task = NULL;
@@ -2047,8 +2062,8 @@ select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
        struct timeval *timeout)
 {
   MorphOSPumpWake* wake = NULL;
-  if (!pthread_once(&sPumpWakeOnce, MorphOSPumpWakeInitKey) &&
-      !sPumpWakeKeyError) {
+  if (__atomic_load_n(&sPumpWakeActiveCount, __ATOMIC_ACQUIRE) > 0 &&
+      __atomic_load_n(&sPumpWakeKeyReady, __ATOMIC_ACQUIRE)) {
     wake = (MorphOSPumpWake*)pthread_getspecific(sPumpWakeKey);
   }
   if (wake) {
@@ -2074,6 +2089,8 @@ select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
   }
   if (sWakeTask && sWakeTask == FindTask(NULL) && sWakeSigBit >= 0) {
     ULONG mask = 1UL << sWakeSigBit;
+    int rv;
+    __atomic_store_n(&sWakePending, 0, __ATOMIC_SEQ_CST);
     ULONG pending = SetSignal(0, mask);
     if (pending & mask) {
       /* A wakeup arrived while the caller was busy: do not block, it will
@@ -2085,7 +2102,9 @@ select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
      * and rewrites *sigmp with the arrived bits, so it has to be a fresh
      * local on every call.  NSPR's poll then treats the 0 as "nothing ready"
      * and returns to the transport loop, which runs its queue. */
-    return WaitSelect(nfds, readfds, writefds, exceptfds, timeout, &mask);
+    rv = WaitSelect(nfds, readfds, writefds, exceptfds, timeout, &mask);
+    __atomic_store_n(&sWakePending, 0, __ATOMIC_SEQ_CST);
+    return rv;
   }
   return WaitSelect(nfds, readfds, writefds, exceptfds, timeout, NULL);
 }

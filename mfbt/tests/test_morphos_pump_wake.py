@@ -39,6 +39,7 @@ struct Task {
 static _Thread_local struct Task* currentTask;
 static struct Task* sWakeTask;
 static BYTE sWakeSigBit = -1;
+static int sWakePending;
 static int failAlloc, failSet, failMemory;
 static void initTask(struct Task* task) {
   memset(task, 0, sizeof(*task));
@@ -279,6 +280,7 @@ int main(void) {
     atomic_store(&poster.stop, 1); assert(!pthread_join(thread, 0));
   }
   assert(!mainTask.allocated);
+  assert(sPumpWakeActiveCount == 0);
   assert(!MorphOSPumpWakeDestroy(a) && !MorphOSPumpWakeDestroy(b));
   puts("MORPHOS-PUMP-WAKE:PASS pending, nesting, blocking, readiness, deadlines, teardown");
   return 0;
