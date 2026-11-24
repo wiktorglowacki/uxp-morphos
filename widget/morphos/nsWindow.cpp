@@ -2779,13 +2779,17 @@ nsWindow::OverlayUpload(const layers::PlanarYCbCrData& aData,
     } else {
       for (uint32_t row = 0; row < chromaHeight; ++row) {
         const UBYTE* inCb = cbPlane + row * aData.mCbCrStride;
-        const UBYTE* inCr = crPlane + row * aData.mCbCrStride;
         UBYTE* outCb = cb + row * chromaPitch;
-        UBYTE* outCr = cr + row * chromaPitch;
         memcpy(outCb, inCb, chromaWidth);
-        memcpy(outCr, inCr, chromaWidth);
         if (chromaPad) {
           memset(outCb + chromaWidth, inCb[chromaWidth - 1], chromaPad);
+        }
+      }
+      for (uint32_t row = 0; row < chromaHeight; ++row) {
+        const UBYTE* inCr = crPlane + row * aData.mCbCrStride;
+        UBYTE* outCr = cr + row * chromaPitch;
+        memcpy(outCr, inCr, chromaWidth);
+        if (chromaPad) {
           memset(outCr + chromaWidth, inCr[chromaWidth - 1], chromaPad);
         }
       }
