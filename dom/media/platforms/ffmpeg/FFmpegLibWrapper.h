@@ -81,6 +81,7 @@ struct FFmpegLibWrapper
   AVFrame* (*av_frame_alloc)();
   void (*av_frame_free)(AVFrame** frame);
   void (*av_frame_unref)(AVFrame* frame);
+  void (*av_frame_move_ref)(AVFrame* dst, AVFrame* src);
   int (*av_frame_get_colorspace)(const AVFrame *frame);
   int (*av_frame_get_color_range)(const AVFrame *frame);
 

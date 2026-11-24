@@ -126,6 +126,8 @@ private:
   // H.264 above this many frames/s (per-sample duration) is decoded with
   // skip_frame = AVDISCARD_NONREF; 0 never.
   DECL_MEDIA_PREF("media.morphos.skip-nonref-above-fps",      MorphOSSkipNonRefAboveFps, int32_t, 30);
+  // H.264 whose short side is above this is decoded with skip_frame = AVDISCARD_NONREF; 0 never.
+  DECL_MEDIA_PREF("media.morphos.skip-nonref-above-height",   MorphOSSkipNonRefAboveHeight, int32_t, 720);
   // Video whose short side is above this is decoded with skip_loop_filter = AVDISCARD_NONKEY
   // unless media.ffvpx.skip-loop-filter sets a level; 0 never.
   DECL_MEDIA_PREF("media.morphos.skip-loop-filter-above-height", MorphOSSkipLoopFilterAboveHeight, int32_t, 480);

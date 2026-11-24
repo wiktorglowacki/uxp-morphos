@@ -49,6 +49,7 @@ void av_freep(void* ptr);
 AVFrame* av_frame_alloc(void);
 void av_frame_free(AVFrame** frame);
 void av_frame_unref(AVFrame* frame);
+void av_frame_move_ref(AVFrame* dst, AVFrame* src);
 }
 
 namespace {
@@ -80,6 +81,7 @@ const StaticAVSymbol gStaticAVSymbols[] = {
   { "av_frame_alloc", (PRFuncPtr)&::av_frame_alloc },
   { "av_frame_free", (PRFuncPtr)&::av_frame_free },
   { "av_frame_unref", (PRFuncPtr)&::av_frame_unref },
+  { "av_frame_move_ref", (PRFuncPtr)&::av_frame_move_ref },
   { "av_tx_init", (PRFuncPtr)&::av_tx_init },
   { "av_tx_uninit", (PRFuncPtr)&::av_tx_uninit },
 };
@@ -232,6 +234,7 @@ FFmpegLibWrapper::Link()
   AV_FUNC(av_frame_alloc, AV_FUNC_AVUTIL_ALL)
   AV_FUNC(av_frame_free, AV_FUNC_AVUTIL_ALL)
   AV_FUNC(av_frame_unref, AV_FUNC_AVUTIL_ALL)
+  AV_FUNC_OPTION(av_frame_move_ref, AV_FUNC_AVUTIL_ALL)
   AV_FUNC_OPTION(av_frame_get_colorspace, AV_FUNC_AVUTIL_58)
   AV_FUNC_OPTION(av_frame_get_color_range, AV_FUNC_AVUTIL_58)
   AV_FUNC_OPTION(av_tx_init, AV_FUNC_AVUTIL_ALL)

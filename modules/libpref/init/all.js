@@ -432,6 +432,9 @@ pref("media.morphos.show-late-frames", true);
 // without its non-reference frames, roughly half the work: 720p60 then shows
 // ~30 frames/s instead of a still. 0 = never. Applies from the next packet.
 pref("media.morphos.skip-nonref-above-fps", 30);
+// H.264 whose short side is above this (in pixels: 1080p, not 720p) is also
+// decoded without its non-reference frames. 0 = never. Applies from the next packet.
+pref("media.morphos.skip-nonref-above-height", 720);
 // Video whose short side is above this (in pixels: 720p, not portrait 480p)
 // is decoded without the loop filter (deblocking) except on IDR frames, unless media.ffvpx.skip-loop-filter sets
 // a level of its own. 0 = never. Takes effect for the next video.

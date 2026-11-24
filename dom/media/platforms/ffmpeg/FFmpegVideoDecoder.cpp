@@ -17,6 +17,10 @@
 #include "FFmpegVideoDecoder.h"
 #include "FFmpegLog.h"
 #include "FFmpegUtils.h"
+#ifdef XP_MORPHOS
+#include "VideoLimits.h"
+#include "mozilla/CheckedInt.h"
+#endif
 #include "mozilla/PodOperations.h"
 #include "mozilla/ScopeExit.h"
 #include "prsystem.h" // for PR_GetNumberOfProcessors
@@ -184,9 +188,20 @@ FFmpegVideoDecoder<LIBAV_VER>::InitCodecContext()
   // FFmpeg will call back to this to negotiate a video pixel format.
   mCodecContext->get_format = ChoosePixelFormat;
 
-  mCodecParser = mLib->av_parser_init(mCodecID);
-  if (mCodecParser) {
-    mCodecParser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+#ifdef XP_MORPHOS
+  // MP4/MSE H.264 feeds complete AVCC access units (valid avcC extradata), so
+  // av_parser_parse2() would only re-scan and RBSP-parse every frame for
+  // nothing. Keep the parser for Annex-B and non-H.264 codecs (VP8/VP9).
+  const bool skipParser =
+    mCodecID == AV_CODEC_ID_H264 && mExtraData &&
+    mExtraData->Length() >= 7 && (*mExtraData)[0] == 1;
+  if (!skipParser)
+#endif
+  {
+    mCodecParser = mLib->av_parser_init(mCodecID);
+    if (mCodecParser) {
+      mCodecParser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    }
   }
 }
 
@@ -273,9 +288,14 @@ FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample, bool* aGotFrame,
   // drops before the sink. The NAL length size is avcC's lengthSizeMinusOne
   // (byte 4) + 1; FFmpeg is fed AVCC (kNeedAVCC) with this avcC as extradata.
   bool nullOutput = false;
-  if (mCodecID == AV_CODEC_ID_H264 && aSample->mDuration > 0) {
-    bool skip = MorphOSAboveFps(aSample->mDuration,
-                                MediaPrefs::MorphOSSkipNonRefAboveFps());
+  if (mCodecID == AV_CODEC_ID_H264) {
+    const int32_t nonRefAboveH = MediaPrefs::MorphOSSkipNonRefAboveHeight();
+    const bool aboveHeight = nonRefAboveH > 0 &&
+      std::min(mInfo.mImage.width, mInfo.mImage.height) > nonRefAboveH;
+    const bool aboveFps = aSample->mDuration > 0 &&
+      MorphOSAboveFps(aSample->mDuration,
+                      MediaPrefs::MorphOSSkipNonRefAboveFps());
+    const bool skip = aboveHeight || aboveFps;
     mCodecContext->skip_frame = skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
     nullOutput = skip && mExtraData && mExtraData->Length() >= 7 &&
                  (*mExtraData)[0] == 1 &&
@@ -397,6 +417,71 @@ FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample,
   } while (true);
 }
 
+#ifdef XP_MORPHOS
+namespace {
+
+// Zero-copy PlanarYCbCrImage backed directly by a moved refcounted AVFrame.
+// Stores the static av_frame_free function pointer rather than FFmpegLibWrapper*
+// so the image can safely outlive the decoder.
+class FFmpegAVFrameImage final : public PlanarYCbCrImage
+{
+public:
+  FFmpegAVFrameImage(AVFrame* aFrame, void (*aFrameFree)(AVFrame**),
+                     uint32_t aBufferSize)
+    : mAVFrame(aFrame)
+    , mFrameFree(aFrameFree)
+  {
+    mBufferSize = aBufferSize;
+  }
+
+  ~FFmpegAVFrameImage() override
+  {
+    if (mAVFrame && mFrameFree) {
+      mFrameFree(&mAVFrame);
+    }
+  }
+
+  bool CopyData(const Data& aData) override
+  {
+    return false;
+  }
+
+  uint8_t* AllocateAndGetNewBuffer(uint32_t aSize) override
+  {
+    return nullptr;
+  }
+
+  already_AddRefed<gfx::SourceSurface> GetAsSourceSurface() override
+  {
+    if (!IsValid()) {
+      return nullptr;
+    }
+    return PlanarYCbCrImage::GetAsSourceSurface();
+  }
+
+  size_t SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) const override
+  {
+    return mBufferSize;
+  }
+
+private:
+  AVFrame* mAVFrame;
+  void (*mFrameFree)(AVFrame**);
+};
+
+static bool
+ValidateZeroCopyPlane(const VideoData::YCbCrBuffer::Plane& aPlane)
+{
+  return aPlane.mWidth <= PlanarYCbCrImage::MAX_DIMENSION &&
+         aPlane.mHeight <= PlanarYCbCrImage::MAX_DIMENSION &&
+         aPlane.mWidth * aPlane.mHeight <
+           uint32_t(MAX_VIDEO_WIDTH * MAX_VIDEO_HEIGHT) &&
+         aPlane.mStride > 0 && aPlane.mWidth <= aPlane.mStride;
+}
+
+} // namespace
+#endif
+
 MediaResult
 FFmpegVideoDecoder<LIBAV_VER>::CreateImage(int64_t aOffset, int64_t aPts,
                                            int64_t aDuration, DecodedData& aResults)
@@ -461,6 +546,60 @@ FFmpegVideoDecoder<LIBAV_VER>::CreateImage(int64_t aOffset, int64_t aPts,
 #endif
   b.mColorRange = range == AVCOL_RANGE_JPEG ? ColorRange::FULL : ColorRange::LIMITED;
 
+  const gfx::IntRect picture =
+    mInfo.ScaledImageRect(mFrame->width, mFrame->height);
+
+#ifdef XP_MORPHOS
+  const bool zeroCopyPixFmt =
+    mCodecContext->pix_fmt == AV_PIX_FMT_YUV420P ||
+    mCodecContext->pix_fmt == AV_PIX_FMT_YUVJ420P ||
+    mCodecContext->pix_fmt == AV_PIX_FMT_YUV444P;
+  if (mImageContainer && zeroCopyPixFmt &&
+      mLib->av_frame_move_ref && mLib->av_frame_alloc && mLib->av_frame_free &&
+      mFrame->buf[0] &&
+      mFrame->data[0] && mFrame->data[1] && mFrame->data[2] &&
+      mFrame->width > 0 && mFrame->height > 0 &&
+      mFrame->linesize[0] > 0 && mFrame->linesize[1] > 0 &&
+      mFrame->linesize[1] == mFrame->linesize[2] &&
+      picture.width > 0 && picture.height > 0 &&
+      picture.x >= 0 && picture.y >= 0 &&
+      ValidateZeroCopyPlane(b.mPlanes[0]) &&
+      ValidateZeroCopyPlane(b.mPlanes[1]) &&
+      ValidateZeroCopyPlane(b.mPlanes[2])) {
+    CheckedUint32 xLimit = CheckedUint32(picture.x) + picture.width;
+    CheckedUint32 yLimit = CheckedUint32(picture.y) + picture.height;
+    CheckedUint32 bufferSize =
+      CheckedUint32(b.mPlanes[1].mStride) * b.mPlanes[1].mHeight * 2 +
+      CheckedUint32(b.mPlanes[0].mStride) * b.mPlanes[0].mHeight;
+    if (xLimit.isValid() && xLimit.value() <= b.mPlanes[0].mStride &&
+        yLimit.isValid() && yLimit.value() <= b.mPlanes[0].mHeight &&
+        bufferSize.isValid() && bufferSize.value() > 0) {
+      if (AVFrame* owned = mLib->av_frame_alloc()) {
+        const bool keyframe = !!mFrame->key_frame;
+        mLib->av_frame_move_ref(owned, mFrame);
+        RefPtr<FFmpegAVFrameImage> avImage =
+          new FFmpegAVFrameImage(owned, mLib->av_frame_free,
+                                 bufferSize.value());
+        if (!VideoData::SetVideoDataToImage(avImage, mInfo, b, picture,
+                                            /* aCopyData = */ false)) {
+          return MediaResult(NS_ERROR_OUT_OF_MEMORY,
+                             RESULT_DETAIL("image allocation error"));
+        }
+        RefPtr<Image> baseImage(avImage);
+        RefPtr<VideoData> v =
+          VideoData::CreateFromImage(mInfo, aOffset, aPts, aDuration,
+                                     baseImage, keyframe, -1, picture);
+        if (!v) {
+          return MediaResult(NS_ERROR_OUT_OF_MEMORY,
+                             RESULT_DETAIL("image allocation error"));
+        }
+        aResults.AppendElement(Move(v));
+        return NS_OK;
+      }
+    }
+  }
+#endif
+
   RefPtr<VideoData> v =
     VideoData::CreateAndCopyData(mInfo,
                                   mImageContainer,
@@ -470,8 +609,7 @@ FFmpegVideoDecoder<LIBAV_VER>::CreateImage(int64_t aOffset, int64_t aPts,
                                   b,
                                   !!mFrame->key_frame,
                                   -1,
-                                  mInfo.ScaledImageRect(mFrame->width,
-                                                        mFrame->height),
+                                  picture,
                                   mImageAllocator);
 
   if (!v) {
