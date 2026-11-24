@@ -220,6 +220,17 @@ public:
 
   void SetOptimizable();
 
+  /**
+   * Mark this frame as one its owner rewrites after Finish(), as FrameAnimator
+   * does with its compositing frames.
+   *
+   * Such a frame is never reported as an immutable surface. Finish() is not the
+   * end of the pixels for it, and a backend that keeps what it built from an
+   * immutable surface (DrawTargetSkia's SkImage cache) would keep the first
+   * composite for every later draw.
+   */
+  void SetRewritable();
+
   already_AddRefed<SourceSurface> GetSourceSurface();
 
   void AddSizeOfExcludingThis(MallocSizeOf aMallocSizeOf, size_t& aHeapSizeOut,
@@ -290,6 +301,7 @@ private: // data
   bool mAborted;
   bool mFinished;
   bool mOptimizable;
+  bool mRewritable;
 
 
   //////////////////////////////////////////////////////////////////////////////
@@ -336,8 +348,13 @@ public:
 
   explicit DrawableFrameRef(imgFrame* aFrame)
     : mFrame(aFrame)
-    , mRef(aFrame->mVBuf)
   {
+    MOZ_ASSERT(aFrame);
+    // mVBuf is protected by the frame's monitor; a decode thread may be
+    // replacing it in Optimize() (bug 1074192).
+    MonitorAutoLock lock(aFrame->mMonitor);
+    mRef = aFrame->mVBuf;
+
     if (mRef.WasBufferPurged()) {
       mFrame = nullptr;
       mRef = nullptr;

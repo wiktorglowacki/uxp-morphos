@@ -178,10 +178,12 @@ RasterImage::RequestRefresh(const TimeStamp& aTime)
     res = mFrameAnimator->RequestRefresh(*mAnimationState, aTime, mAnimationFinished);
   }
 
-  if (res.mFrameAdvanced) {
+  if (res.mFrameAdvanced || !res.mDirtyRect.IsEmpty()) {
     // Notify listeners that our frame has actually changed, but do this only
     // once for all frames that we've now passed (if AdvanceFrame() was called
-    // more than once).
+    // more than once). A dirty rect without an advanced frame is the
+    // whole-image rect FrameAnimator reports on the tick where the composited
+    // frame of a re-decoded animation becomes valid; it must not be dropped.
     #ifdef DEBUG
       mFramesNotified++;
     #endif
@@ -400,9 +402,16 @@ RasterImage::WillDrawOpaqueNow()
     return false;
   }
 
-  if (mAnimationState && !gfxPrefs::ImageMemAnimatedDiscardable()) {
-    // We never discard frames of animated images.
-    return true;
+  if (mAnimationState) {
+    if (!gfxPrefs::ImageMemAnimatedDiscardable()) {
+      // We never discard frames of animated images.
+      return true;
+    } else {
+      if (mAnimationState->GetCompositedFrameInvalid()) {
+        // We're not going to draw anything at all.
+        return false;
+      }
+    }
   }
 
   // If we are not locked our decoded data could get discard at any time (ie
@@ -450,7 +459,10 @@ RasterImage::OnSurfaceDiscardedInternal(bool aAnimatedFramesDiscarded)
 
   if (aAnimatedFramesDiscarded && mAnimationState) {
     MOZ_ASSERT(gfxPrefs::ImageMemAnimatedDiscardable());
-    mAnimationState->UpdateState(mAnimationFinished, this, mSize);
+    mImageContainer = nullptr;
+    gfx::IntRect rect =
+      mAnimationState->UpdateState(mAnimationFinished, this, mSize);
+    NotifyProgress(NoProgress, rect);
   }
 
   if (mProgressTracker) {
@@ -1050,7 +1062,10 @@ RasterImage::Discard()
   SurfaceCache::RemoveImage(ImageKey(this));
 
   if (mAnimationState) {
-    mAnimationState->UpdateState(mAnimationFinished, this, mSize);
+    mImageContainer = nullptr;
+    gfx::IntRect rect =
+      mAnimationState->UpdateState(mAnimationFinished, this, mSize);
+    NotifyProgress(NoProgress, rect);
   }
 
   // Notify that we discarded.
@@ -1194,13 +1209,14 @@ RasterImage::Decode(const IntSize& aSize,
                                                   mSourceBuffer, mSize,
                                                   decoderFlags, surfaceFlags,
                                                   currentFrame);
-    mAnimationState->UpdateState(mAnimationFinished, this, mSize);
-    // If the animation is finished we can draw right away because we just draw
-    // the final frame all the time from now on. See comment in
-    // AnimationState::UpdateState.
-    if (mAnimationFinished) {
-      mAnimationState->SetCompositedFrameInvalid(false);
-    }
+    // We pass false for aAllowInvalidation because we may be asked to use
+    // async notifications. Any potential invalidation here will be sent when
+    // RequestRefresh is called, or NotifyDecodeComplete.
+#ifdef DEBUG
+    gfx::IntRect rect =
+#endif
+      mAnimationState->UpdateState(mAnimationFinished, this, mSize, false);
+    MOZ_ASSERT(rect.IsEmpty());
   } else {
     task = DecoderFactory::CreateDecoder(mDecoderType, WrapNotNull(this),
                                          mSourceBuffer, mSize, aSize,
@@ -1642,7 +1658,11 @@ RasterImage::NotifyDecodeComplete(const DecoderFinalStatus& aStatus,
     // any more frames.
     if (aStatus.mFinished && !aStatus.mHadError) {
       mAnimationState->NotifyDecodeComplete();
-      mAnimationState->UpdateState(mAnimationFinished, this, mSize);
+      gfx::IntRect rect =
+        mAnimationState->UpdateState(mAnimationFinished, this, mSize);
+      if (!rect.IsEmpty()) {
+        NotifyProgress(NoProgress, rect);
+      }
     }
   }
 

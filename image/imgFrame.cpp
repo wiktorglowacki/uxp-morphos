@@ -164,6 +164,7 @@ imgFrame::imgFrame()
   , mAborted(false)
   , mFinished(false)
   , mOptimizable(false)
+  , mRewritable(false)
   , mTimeout(FrameTimeout::FromRawMilliseconds(100))
   , mDisposalMethod(DisposalMethod::NOT_SPECIFIED)
   , mBlendMethod(BlendMethod::OVER)
@@ -796,6 +797,13 @@ imgFrame::SetOptimizable()
   mOptimizable = true;
 }
 
+void
+imgFrame::SetRewritable()
+{
+  MonitorAutoLock lock(mMonitor);
+  mRewritable = true;
+}
+
 already_AddRefed<SourceSurface>
 imgFrame::GetSourceSurface()
 {
@@ -818,6 +826,11 @@ imgFrame::GetSourceSurfaceInternal()
   }
 
   if (mImageSurface) {
+    if (mFinished && !mAborted && !mRewritable) {
+      // The pixels are final: backends may keep what they build from them, and
+      // a fresh wrapper per call would make Skia upload the image again.
+      mImageSurface->SetImmutable();
+    }
     RefPtr<SourceSurface> surf(mImageSurface);
     return surf.forget();
   }
@@ -831,7 +844,22 @@ imgFrame::GetSourceSurfaceInternal()
     return nullptr;
   }
 
-  return CreateLockedSurface(mVBuf, mFrameRect.Size(), mFormat);
+  RefPtr<DataSourceSurface> surf =
+    CreateLockedSurface(mVBuf, mFrameRect.Size(), mFormat);
+  if (!surf) {
+    return nullptr;
+  }
+  if (mFinished && !mAborted) {
+    // Keep the one wrapper: Optimize() drops mImageSurface and this path ran
+    // per draw, so every draw would otherwise wrap the same pixels in a new
+    // surface with a new generation ID. A frame its owner rewrites keeps the
+    // wrapper but stays mutable, so nothing may cache what it draws from it.
+    if (!mRewritable) {
+      surf->SetImmutable();
+    }
+    mImageSurface = surf;
+  }
+  return surf.forget();
 }
 
 AnimationData

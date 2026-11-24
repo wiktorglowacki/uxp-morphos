@@ -64,7 +64,11 @@ nsICODecoder::nsICODecoder(RasterImage* aImage)
   , mCurrMaskLine(0)
   , mIsCursor(false)
   , mHasMaskAlpha(false)
-{ }
+{
+  // Zeroed, so that ReadDirEntry() fails cleanly (image offset 0) when no
+  // directory entry is accepted.
+  mDirEntry = IconDirEntry();
+}
 
 nsresult
 nsICODecoder::FinishInternal()
@@ -223,39 +227,43 @@ nsICODecoder::ReadDirEntry(const char* aData)
   // that matches it best below.
   const Maybe<IntSize> desiredSize = ExplicitOutputSize();
 
-  // Determine if this is the biggest resource we've seen so far. We always use
-  // the biggest resource for the intrinsic size, and if we don't have a
-  // specific desired size, we select it as the best resource as well.
-  IntSize entrySize(GetRealWidth(e), GetRealHeight(e));
-  if (e.mBitCount >= mBiggestResourceColorDepth &&
-      entrySize.width * entrySize.height >=
-        mBiggestResourceSize.width * mBiggestResourceSize.height) {
-    mBiggestResourceSize = entrySize;
-    mBiggestResourceColorDepth = e.mBitCount;
-    mBiggestResourceHotSpot = IntSize(e.mXHotspot, e.mYHotspot);
+  // Only accept entries with sufficient resource data to actually contain
+  // some image data (bug 1385409).
+  if (e.mBytesInRes > BITMAPINFOSIZE) {
+    // Determine if this is the biggest resource we've seen so far. We always use
+    // the biggest resource for the intrinsic size, and if we don't have a
+    // specific desired size, we select it as the best resource as well.
+    IntSize entrySize(GetRealWidth(e), GetRealHeight(e));
+    if (e.mBitCount >= mBiggestResourceColorDepth &&
+        entrySize.width * entrySize.height >=
+          mBiggestResourceSize.width * mBiggestResourceSize.height) {
+      mBiggestResourceSize = entrySize;
+      mBiggestResourceColorDepth = e.mBitCount;
+      mBiggestResourceHotSpot = IntSize(e.mXHotspot, e.mYHotspot);
 
-    if (!desiredSize) {
-      mDirEntry = e;
+      if (!desiredSize) {
+        mDirEntry = e;
+      }
     }
-  }
 
-  if (desiredSize) {
-    // Calculate the delta between this resource's size and the desired size, so
-    // we can see if it is better than our current-best option.  In the case of
-    // several equally-good resources, we use the last one. "Better" in this
-    // case is determined by |delta|, a measure of the difference in size
-    // between the entry we've found and the desired size. We will choose the
-    // smallest resource that is greater than or equal to the desired size (i.e.
-    // we assume it's better to downscale a larger icon than to upscale a
-    // smaller one).
-    int32_t delta = std::min(entrySize.width - desiredSize->width,
-                             entrySize.height - desiredSize->height);
-    if (e.mBitCount >= mBestResourceColorDepth &&
-        ((mBestResourceDelta < 0 && delta >= mBestResourceDelta) ||
-         (delta >= 0 && delta <= mBestResourceDelta))) {
-      mBestResourceDelta = delta;
-      mBestResourceColorDepth = e.mBitCount;
-      mDirEntry = e;
+    if (desiredSize) {
+      // Calculate the delta between this resource's size and the desired size, so
+      // we can see if it is better than our current-best option.  In the case of
+      // several equally-good resources, we use the last one. "Better" in this
+      // case is determined by |delta|, a measure of the difference in size
+      // between the entry we've found and the desired size. We will choose the
+      // smallest resource that is greater than or equal to the desired size (i.e.
+      // we assume it's better to downscale a larger icon than to upscale a
+      // smaller one).
+      int32_t delta = std::min(entrySize.width - desiredSize->width,
+                               entrySize.height - desiredSize->height);
+      if (e.mBitCount >= mBestResourceColorDepth &&
+          ((mBestResourceDelta < 0 && delta >= mBestResourceDelta) ||
+           (delta >= 0 && delta <= mBestResourceDelta))) {
+        mBestResourceDelta = delta;
+        mBestResourceColorDepth = e.mBitCount;
+        mDirEntry = e;
+      }
     }
   }
 

@@ -597,44 +597,6 @@ private:
   uint8_t  mPixelSize;      /// How large each pixel in the surface is, in bytes.
 };
 
-class NullSurfaceSink;
-
-/// A trivial configuration struct for NullSurfaceSink.
-struct NullSurfaceConfig
-{
-  using Filter = NullSurfaceSink;
-};
-
-/**
- * NullSurfaceSink is a trivial SurfaceFilter implementation that behaves as if
- * it were a zero-size SurfaceSink. It's used as the default filter chain for an
- * uninitialized SurfacePipe.
- *
- * To avoid unnecessary allocations when creating SurfacePipe objects,
- * NullSurfaceSink is a singleton. (This implies that the implementation must be
- * stateless.)
- */
-class NullSurfaceSink final : public SurfaceFilter
-{
-public:
-  /// Returns the singleton instance of NullSurfaceSink.
-  static NullSurfaceSink* Singleton();
-
-  virtual ~NullSurfaceSink() { }
-
-  nsresult Configure(const NullSurfaceConfig& aConfig);
-
-  Maybe<SurfaceInvalidRect> TakeInvalidRect() override { return Nothing(); }
-
-protected:
-  uint8_t* DoResetToFirstRow() override { return nullptr; }
-  uint8_t* DoAdvanceRow() override { return nullptr; }
-
-private:
-  static UniquePtr<NullSurfaceSink> sSingleton;  /// The singleton instance.
-};
-
-
 /**
  * SurfacePipe is the public API that decoders should use to interact with a
  * SurfaceFilter pipeline.
@@ -642,11 +604,7 @@ private:
 class SurfacePipe
 {
 public:
-  /// Initialize global state used by all SurfacePipes.
-  static void Initialize() { NullSurfaceSink::Singleton(); }
-
   SurfacePipe()
-    : mHead(NullSurfaceSink::Singleton())
   { }
 
   SurfacePipe(SurfacePipe&& aOther)
@@ -654,28 +612,23 @@ public:
   { }
 
   ~SurfacePipe()
-  {
-    // Ensure that we don't free the NullSurfaceSink singleton.
-    if (mHead.get() == NullSurfaceSink::Singleton()) {
-      Unused << mHead.release();
-    }
-  }
+  { }
 
   SurfacePipe& operator=(SurfacePipe&& aOther)
   {
     MOZ_ASSERT(this != &aOther);
-
-    // Ensure that we don't free the NullSurfaceSink singleton.
-    if (mHead.get() == NullSurfaceSink::Singleton()) {
-      Unused << mHead.release();
-    }
-
     mHead = Move(aOther.mHead);
     return *this;
   }
 
   /// Begins a new pass, seeking to the first row of the surface.
-  void ResetToFirstRow() { mHead->ResetToFirstRow(); }
+  void ResetToFirstRow()
+  {
+    MOZ_ASSERT(mHead, "Use before configured!");
+    if (mHead) {
+      mHead->ResetToFirstRow();
+    }
+  }
 
   /**
    * Write pixels to the surface one at a time by repeatedly calling a lambda
@@ -686,6 +639,10 @@ public:
   template <typename PixelType, typename Func>
   WriteState WritePixels(Func aFunc)
   {
+    MOZ_ASSERT(mHead, "Use before configured!");
+    if (!mHead) {
+      return WriteState::FINISHED;
+    }
     return mHead->WritePixels<PixelType>(Forward<Func>(aFunc));
   }
 
@@ -700,6 +657,9 @@ public:
   WriteState WritePixelBlocks(Func aFunc)
   {
     MOZ_ASSERT(mHead, "Use before configured!");
+    if (!mHead) {
+      return WriteState::FINISHED;
+    }
     return mHead->WritePixelBlocks<PixelType>(Forward<Func>(aFunc));
   }
 
@@ -713,6 +673,10 @@ public:
   template <typename PixelType, typename Func>
   WriteState WritePixelsToRow(Func aFunc)
   {
+    MOZ_ASSERT(mHead, "Use before configured!");
+    if (!mHead) {
+      return WriteState::FINISHED;
+    }
     return mHead->WritePixelsToRow<PixelType>(Forward<Func>(aFunc));
   }
 
@@ -728,6 +692,10 @@ public:
   template <typename PixelType>
   WriteState WriteBuffer(const PixelType* aSource)
   {
+    MOZ_ASSERT(mHead, "Use before configured!");
+    if (!mHead) {
+      return WriteState::FINISHED;
+    }
     return mHead->WriteBuffer<PixelType>(aSource);
   }
 
@@ -746,6 +714,10 @@ public:
                          const size_t aStartColumn,
                          const size_t aLength)
   {
+    MOZ_ASSERT(mHead, "Use before configured!");
+    if (!mHead) {
+      return WriteState::FINISHED;
+    }
     return mHead->WriteBuffer<PixelType>(aSource, aStartColumn, aLength);
   }
 
@@ -757,15 +729,27 @@ public:
    */
   WriteState WriteEmptyRow()
   {
+    MOZ_ASSERT(mHead, "Use before configured!");
+    if (!mHead) {
+      return WriteState::FINISHED;
+    }
     return mHead->WriteEmptyRow();
   }
 
   /// @return true if we've finished writing to the surface.
-  bool IsSurfaceFinished() const { return mHead->IsSurfaceFinished(); }
+  bool IsSurfaceFinished() const
+  {
+    MOZ_ASSERT(mHead, "Use before configured!");
+    return !mHead || mHead->IsSurfaceFinished();
+  }
 
   /// @see SurfaceFilter::TakeInvalidRect() for the canonical documentation.
   Maybe<SurfaceInvalidRect> TakeInvalidRect() const
   {
+    MOZ_ASSERT(mHead, "Use before configured!");
+    if (!mHead) {
+      return Nothing();
+    }
     return mHead->TakeInvalidRect();
   }
 

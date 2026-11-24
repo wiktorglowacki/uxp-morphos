@@ -835,9 +835,24 @@ VectorImage::Draw(gfxContext* aContext,
     return DrawResult::TEMPORARY_ERROR;
   }
 
+  // An SVG image can draw another SVG image (data: and blob: URLs load in
+  // image documents), and every level is a complete document render on this
+  // stack.  mIsDrawing only catches an image that draws itself, so limit the
+  // nesting to the chain length that AutoReferenceChainGuard allows for SVG
+  // references.
+  static const uint8_t sMaxDrawDepth = 10;
+  static uint8_t sDrawDepth = 0;
+  if (sDrawDepth >= sMaxDrawDepth) {
+    NS_WARNING("Refusing to nest VectorImage::Draw any deeper");
+    return DrawResult::TEMPORARY_ERROR;
+  }
+
   if (mAnimationConsumers == 0 && mProgressTracker) {
     mProgressTracker->OnUnlockedDraw();
   }
+
+  AutoRestore<uint8_t> autoRestoreDrawDepth(sDrawDepth);
+  ++sDrawDepth;
 
   AutoRestore<bool> autoRestoreIsDrawing(mIsDrawing);
   mIsDrawing = true;
