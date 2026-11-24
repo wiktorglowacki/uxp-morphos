@@ -17,6 +17,19 @@
         '<(DEPTH)/exports.gyp:nss_exports',
         '<(DEPTH)/lib/softoken/softoken.gyp:softokn_static',
       ],
+      'conditions': [
+        [ 'morphos==1', {
+          # The built-in roots module is linked statically too; NSS_STATIC_CKBI
+          # makes pk11load.c use its entry point directly instead of
+          # dlopen()ing libnssckbi.so.
+          'defines': [
+            'NSS_STATIC_CKBI',
+          ],
+          'dependencies': [
+            '<(DEPTH)/lib/ckfw/builtins/builtins.gyp:nssckbi_static',
+          ],
+        }],
+      ],
     },
     {
       'target_name': 'pk11wrap',

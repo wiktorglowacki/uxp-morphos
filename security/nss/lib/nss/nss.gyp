@@ -35,6 +35,19 @@
         '<(DEPTH)/lib/base/base.gyp:nssb',
         '<(DEPTH)/lib/libpkix/libpkix.gyp:libpkix',
       ],
+      'conditions': [
+        [ 'morphos==1', {
+          # MorphOS: softoken and freebl are folded into the binary
+          # (NSS_STATIC_SOFTOKEN) instead of being loaded from
+          # libsoftokn3.so/libfreebl3.so at runtime.
+          'dependencies!': [
+            '<(DEPTH)/lib/pk11wrap/pk11wrap.gyp:pk11wrap',
+          ],
+          'dependencies': [
+            '<(DEPTH)/lib/pk11wrap/pk11wrap.gyp:pk11wrap_static',
+          ],
+        }],
+      ],
     },
     {
       'target_name': 'nss3',

@@ -10,6 +10,15 @@
       '<(DEPTH)/cmd/lib/lib.gyp:sectool',
     ],
     'conditions': [
+      ['morphos==1', {
+        # The folded NSS library is linked statically on MorphOS, so the ASN.1
+        # templates it exports (CERT_OidSeqTemplate, SECKEY_PQGParamsTemplate)
+        # must not be defined a second time in the cmd programs.
+        'defines': ['NSS_USE_STATIC_LIBS'],
+        # The cmd programs link no mfbt, so the libnix POSIX shim comes from
+        # its own static library (see mfbt/morphoscompat/moz.build).
+        'libraries': ['morphoscompat'],
+      }],
       ['moz_fold_libs==0', {
         'dependencies': [
           '<(DEPTH)/lib/util/util.gyp:nssutil3',

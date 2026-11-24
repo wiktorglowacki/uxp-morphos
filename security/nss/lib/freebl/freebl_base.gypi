@@ -192,7 +192,11 @@
         'CT_VERIF',
       ],
     }],
-    [ 'only_dev_random==1', {
+    # MorphOS gets its freebl RNG from morphos_urandom.c (sysrand.c /
+    # XP_MORPHOS), so the dev-urandom-only define is dropped for it as soon
+    # as gyp_vars['OS'] becomes 'morphos' (today it is None, so this is a
+    # no-op and the MorphOS sysrand.c branch decides).
+    [ 'only_dev_random==1 and OS!="morphos"', {
       'defines': [
         'SEED_ONLY_DEV_URANDOM',
       ]
@@ -222,6 +226,24 @@
             'NSS_USE_COMBA',
           ],
         }],
+      ],
+    }],
+    # 32-bit PowerPC (the MorphOS lane): mpi.h selects mp_digit =
+    # unsigned long long here, so mpi.c takes the MP_MUL_DxD half-digit path
+    # and emits a 54-instruction loop body per 64-bit digit for the three
+    # entry points below.  mpi_ppc32.S provides the same three with
+    # addc/adde/addze carry chains (33 per digit for mul_d_add and
+    # mul_d_add_prop, 28 for mul_d) and no data-dependent branch inside the
+    # digit loop.
+    # gyp's OS is None on this port (morphos is not in gyp_base.mozbuild's
+    # flavor table, see NSS-NOTES.md), so the lane is selected on target_arch
+    # alone; no other condition in this file matches it.
+    [ 'target_arch=="ppc"', {
+      'sources': [
+        'mpi/mpi_ppc32.S',
+      ],
+      'defines': [
+        'MP_ASSEMBLY_MULTIPLY',
       ],
     }],
   ],

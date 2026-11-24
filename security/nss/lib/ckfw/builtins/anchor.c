@@ -12,6 +12,13 @@
 
 #include "builtins.h"
 
+#ifdef NSS_STATIC_CKBI
+/* When the built-in roots module is linked into the binary (MorphOS), its
+ * unprefixed C_GetFunctionList would collide with softoken's, which is linked
+ * into the same binary.  pk11load.c resolves the renamed symbol. */
+#define C_GetFunctionList NSSCKBI_GetFunctionList
+#endif
+
 #define MODULE_NAME builtins
 #define INSTANCE_NAME (NSSCKMDInstance *)&nss_builtins_mdInstance
 #include "nssck.api"

@@ -8,7 +8,11 @@
 
 #include "seccomon.h"
 
-#if defined(XP_UNIX) && defined(SEED_ONLY_DEV_URANDOM)
+/* MorphOS uses its OS random.library service, never clock/process noise.
+ * Keep this first so only_dev_random cannot select unix_rand.c on MorphOS. */
+#if defined(XP_UNIX) && defined(XP_MORPHOS)
+#include "morphos_urandom.c"
+#elif defined(XP_UNIX) && defined(SEED_ONLY_DEV_URANDOM)
 #include "unix_urandom.c"
 #elif defined(XP_UNIX)
 #include "unix_rand.c"

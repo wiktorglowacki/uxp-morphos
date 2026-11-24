@@ -31,6 +31,7 @@
     rv = SECFailure; \
     break;
 
+#ifndef NSS_USE_STATIC_LIBS
 const SEC_ASN1Template SECKEY_PQGParamsTemplate[] = {
     { SEC_ASN1_SEQUENCE, 0, NULL, sizeof(SECKEYPQGParams) },
     { SEC_ASN1_INTEGER, offsetof(SECKEYPQGParams, prime) },
@@ -38,6 +39,10 @@ const SEC_ASN1Template SECKEY_PQGParamsTemplate[] = {
     { SEC_ASN1_INTEGER, offsetof(SECKEYPQGParams, base) },
     { 0 }
 };
+#endif /* !NSS_USE_STATIC_LIBS */
+/* With a statically linked NSS (MorphOS) the template comes from
+ * lib/cryptohi/seckey.c, which declares it in keythi.h.  See
+ * cmd/platlibs.gypi. */
 
 /* returns 0 for success, -1 for failure (EOF encountered) */
 static int

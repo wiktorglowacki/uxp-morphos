@@ -50,9 +50,58 @@
         'mapfile': 'nssckbi.def',
         'certdata_c': '<(INTERMEDIATE_DIR)/certdata.c',
       }
-    }
-  ],
-  'target_defaults': {
+    },
+    {
+      # MorphOS: same module, linked statically instead of dlopen()ed.  This
+      # is only consumed through pk11wrap_static (see the morphos==1 condition
+      # there); no other platform references it.
+      'target_name': 'nssckbi_static',
+      'type': 'static_library',
+      'defines': [
+        'NSS_STATIC_CKBI',
+      ],
+      'sources': [
+        'anchor.c',
+        'bfind.c',
+        'binst.c',
+        'bobject.c',
+        'bsession.c',
+        'bslot.c',
+        'btoken.c',
+        'ckbiver.c',
+        'constants.c',
+        '<(certdata_c)',
+      ],
+      'dependencies': [
+        '<(DEPTH)/exports.gyp:nss_exports',
+        '<(DEPTH)/lib/ckfw/ckfw.gyp:nssckfw',
+        '<(DEPTH)/lib/base/base.gyp:nssb'
+      ],
+      'actions': [
+        {
+          'msvs_cygwin_shell': 0,
+          'action': [
+            '<(python)',
+            'certdata.py',
+            'certdata.txt',
+            '<@(_outputs)',
+          ],
+          'inputs': [
+            'certdata.py',
+            'certdata.perl',
+            'certdata.txt'
+          ],
+          'outputs': [
+            '<(certdata_c)'
+          ],
+          'action_name': 'generate_certdata_c'
+        }
+      ],
+      'variables': {
+        'certdata_c': '<(INTERMEDIATE_DIR)/certdata.c',
+      }
+    },
+  ],  'target_defaults': {
     'include_dirs': [
       '.'
     ]

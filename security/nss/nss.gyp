@@ -54,6 +54,17 @@
                 'lib/ckfw/builtins/builtins.gyp:nssckbi',
               ],
             }],
+            [ 'morphos==1', {
+              # MorphOS has no usable dynamic loader for NSS modules, so
+              # none of these shared modules is built.  softoken, freebl
+              # and the built-in roots are linked statically instead (see
+              # lib/nss/nss.gyp:nss3_deps and lib/pk11wrap/pk11wrap.gyp).
+              'dependencies!': [
+                'lib/softoken/softoken.gyp:softokn3',
+                'lib/freebl/freebl.gyp:freebl3',
+                'lib/ckfw/builtins/builtins.gyp:nssckbi',
+              ],
+            }],
           ],
         },
         {

@@ -18,6 +18,15 @@
         '<(DEPTH)/lib/freebl/freebl.gyp:freebl_static',
       ],
       'conditions': [
+        [ 'morphos==1', {
+          # gyp's link_settings are not merged into a static_library target
+          # (the mozbuild generator only keeps them for linkable targets),
+          # and on MorphOS this static softoken is what ends up in the
+          # binary; link the in-tree sqlite explicitly.
+          'libraries': [
+            '<(sqlite_libs)',
+          ],
+        }],
         [ 'use_system_sqlite==1', {
           'dependencies': [
             '<(DEPTH)/lib/sqlite/sqlite.gyp:sqlite3',

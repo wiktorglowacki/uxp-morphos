@@ -2826,9 +2826,11 @@ ssl3_HandleNoCertificate(sslSocket *ss)
 
         lower = ss->fd->lower;
 #ifdef _WIN32
-        lower->methods->shutdown(lower, PR_SHUTDOWN_SEND);
+        /* Parenthesized to keep the MorphOS SDK's shutdown() socket macro
+         * from clashing with this method name. */
+        (lower->methods->shutdown)(lower, PR_SHUTDOWN_SEND);
 #else
-        lower->methods->shutdown(lower, PR_SHUTDOWN_BOTH);
+        (lower->methods->shutdown)(lower, PR_SHUTDOWN_BOTH);
 #endif
         PORT_SetError(SSL_ERROR_NO_CERTIFICATE);
         return SECFailure;

@@ -392,6 +392,20 @@ CK_RV NSC_GetInterface(CK_UTF8CHAR_PTR pInterfaceName,
 char **NSC_ModuleDBFunc(unsigned long function, char *parameters, void *args);
 #endif
 
+#ifdef NSS_STATIC_CKBI
+/* MorphOS: the built-in roots module (nssckbi) is linked into the binary
+ * instead of being dlopen()ed.  Its entry point is renamed in
+ * lib/ckfw/builtins/anchor.c so that it does not collide with softoken's
+ * C_GetFunctionList, which is in the same binary. */
+extern CK_RV NSSCKBI_GetFunctionList(CK_FUNCTION_LIST_PTR_PTR pFunctionList);
+
+static PRBool
+secmod_IsStaticBuiltins(const char *dllName)
+{
+    return dllName && (strstr(dllName, "nssckbi") != NULL);
+}
+#endif
+
 /*
  * load a new module into our address space and initialize it.
  */
@@ -490,9 +504,8 @@ secmod_LoadPKCS11Module(SECMODModule *mod, SECMODModule **oldModule)
                 const char *errorName = PR_ErrorToName(error);
                 fprintf(stderr,
                         "PowerFox NSS softoken: missing NSC_ModuleDBFunc "
-                        "handle=%p error=%d(%s) osError=%d\n",
-                        (void *)softokenLib, error,
-                        errorName ? errorName : "unknown", PR_GetOSError());
+                        "error=%d(%s) osError=%d\n",
+                        error, errorName ? errorName : "unknown", PR_GetOSError());
             }
         }
 
@@ -505,6 +518,17 @@ secmod_LoadPKCS11Module(SECMODModule *mod, SECMODModule **oldModule)
         if (mod->dllName == NULL) {
             return SECFailure;
         }
+
+#ifdef NSS_STATIC_CKBI
+        if (secmod_IsStaticBuiltins(mod->dllName)) {
+            /* MorphOS: the built-in roots module is folded into the
+             * binary; there is no shared library to load. */
+            if (!mod->moduleDBOnly) {
+                fentry = (CK_C_GetFunctionList)NSSCKBI_GetFunctionList;
+            }
+            goto static_module;
+        }
+#endif
 
 /* load the library. If this succeeds, then we have to remember to
          * unload the library if anything goes wrong from here on out...
@@ -559,6 +583,10 @@ secmod_LoadPKCS11Module(SECMODModule *mod, SECMODModule **oldModule)
             PR_UnloadLibrary(library);
             return SECFailure;
         }
+#ifdef NSS_STATIC_CKBI
+    static_module:
+#endif
+        ;
     }
 
     /*

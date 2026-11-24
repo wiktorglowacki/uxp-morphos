@@ -463,10 +463,17 @@ AddOidToSequence(CERTOidSequence *os, SECOidTag oidTag)
 
 SEC_ASN1_MKSUB(SEC_ObjectIDTemplate)
 
+#ifndef NSS_USE_STATIC_LIBS
 const SEC_ASN1Template CERT_OidSeqTemplate[] = {
     { SEC_ASN1_SEQUENCE_OF | SEC_ASN1_XTRN, offsetof(CERTOidSequence, oids),
       SEC_ASN1_SUB(SEC_ObjectIDTemplate) }
 };
+#else
+/* With a statically linked NSS (MorphOS), the template defined in
+ * lib/certdb/polcyxtn.c is linked into the program; a second copy here would
+ * be a duplicate definition.  See cmd/platlibs.gypi. */
+extern const SEC_ASN1Template CERT_OidSeqTemplate[];
+#endif
 
 static SECItem *
 EncodeOidSequence(CERTOidSequence *os)
