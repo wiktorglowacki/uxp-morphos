@@ -609,6 +609,11 @@ nsWindow::nsWindow()
   , mOverlayUnavailable(false)
   , mSizeModeBeforeFullscreen(nsSizeMode_Normal)
   , mHasFullscreenGeometry(false)
+  , mOriginalOuterX(0)
+  , mOriginalOuterY(0)
+  , mOriginalClientW(0)
+  , mOriginalClientH(0)
+  , mFullscreenBorderless(false)
   , mIsDestroyed(false)
   , mCreated(false)
   , mIsShown(false)
@@ -728,6 +733,12 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
                aRect.width, aRect.height, aRect.x, aRect.y);
   mParent = aParent;
   mNativeParent = static_cast<struct Window*>(aNativeParent);
+  if (!mParent && mNativeParent) {
+    if (nsWindow* owner = FindWindow(mNativeParent)) {
+      mParent = owner;
+      mNativeParent = nullptr;
+    }
+  }
   mBounds = aRect;
 
   if (!aParent && !aNativeParent && mWindowType == eWindowType_child) {
@@ -882,6 +893,36 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
 }
 
 void
+nsWindow::CloseNativeWindow(struct Window* aWin)
+{
+  if (!aWin) {
+    return;
+  }
+  if (mAppShell) {
+    // Stop delivery before CloseWindow frees the window's message pool.
+    struct MsgPort* port = mAppShell->GetMsgPort();
+    if (port) {
+      Forbid();
+      struct Node* node = port->mp_MsgList.lh_Head;
+      while (node->ln_Succ) {
+        struct Node* next = node->ln_Succ;
+        struct IntuiMessage* intuiMessage =
+          reinterpret_cast<struct IntuiMessage*>(node);
+        if (intuiMessage->IDCMPWindow == aWin) {
+          Remove(node);
+          ReplyMsg(&intuiMessage->ExecMessage);
+        }
+        node = next;
+      }
+      aWin->UserPort = nullptr;
+      ModifyIDCMP(aWin, 0);
+      Permit();
+    }
+  }
+  CloseWindow(aWin);
+}
+
+void
 nsWindow::Destroy()
 {
   if (mIsDestroyed || !mCreated) {
@@ -901,26 +942,7 @@ nsWindow::Destroy()
   }
   mLayerManager = nullptr;
 
-  if (mAppShell && mWindow) {
-    // Stop delivery before CloseWindow frees the window's message pool.
-    struct MsgPort* port = mAppShell->GetMsgPort();
-    Forbid();
-    struct Node* node = port->mp_MsgList.lh_Head;
-    while (node->ln_Succ) {
-      struct Node* next = node->ln_Succ;
-      struct IntuiMessage* intuiMessage =
-        reinterpret_cast<struct IntuiMessage*>(node);
-      if (intuiMessage->IDCMPWindow == mWindow) {
-        Remove(node);
-        ReplyMsg(&intuiMessage->ExecMessage);
-      }
-      node = next;
-    }
-    mWindow->UserPort = nullptr;
-    ModifyIDCMP(mWindow, 0);
-    Permit();
-  }
-
+  struct Window* win = mWindow;
   UnregisterWindow();
 
   // The plane is a screen resource that outlives the window's layers: detach
@@ -928,9 +950,10 @@ nsWindow::Destroy()
   // CloseWindow frees the window the layer was attached to.
   OverlayDetach(true);
 
-  if (mWindow) {
-    CloseWindow(mWindow);
+  if (win) {
     mWindow = nullptr;
+    mFullscreenBorderless = false;
+    CloseNativeWindow(win);
   }
 
   mSurface.Free();
@@ -1243,17 +1266,115 @@ nsWindow::MakeFullScreen(bool aFullScreen, nsIScreen* aScreen)
   return NS_OK;
 }
 
-// Desktop fullscreen on the screen the window already lives on: the window
-// keeps its frame (there is no borderless toggle without reopening it), so the
-// client covers the work area - the screen minus the skin-dependent screen
-// titlebar and the window's own borders.  Never a second screen: a same-mode
-// CustomScreen would shear Workbench until the next mode change.
+bool
+nsWindow::SwapFullscreenWindow(struct Window* aNewWin, bool aFullScreen,
+                               int32_t* aRequestedWidth,
+                               int32_t* aRequestedHeight)
+{
+  if (!aNewWin) {
+    return false;
+  }
+
+  const int32_t newW = std::max<int32_t>(
+    aNewWin->Width - aNewWin->BorderLeft - aNewWin->BorderRight, 0);
+  const int32_t newH = std::max<int32_t>(
+    aNewWin->Height - aNewWin->BorderTop - aNewWin->BorderBottom, 0);
+  if (aRequestedWidth) {
+    *aRequestedWidth = newW;
+  }
+  if (aRequestedHeight) {
+    *aRequestedHeight = newH;
+  }
+  if (newW <= 0 || newH <= 0) {
+    CloseNativeWindow(aNewWin);
+    return false;
+  }
+
+  const LayoutDeviceIntRect newBounds(
+    aNewWin->LeftEdge + aNewWin->BorderLeft,
+    aNewWin->TopEdge + aNewWin->BorderTop,
+    newW, newH);
+
+  // Allocate the replacement surface before detaching the overlay or swapping
+  // mWindow so OOM leaves the live window and overlay untouched.
+  WindowSurfaceMorphOS prepared;
+  const bool needAlloc = !mSurface.IsValid() ||
+    mSurface.Width() != newW || mSurface.Height() != newH;
+  if (needAlloc && !prepared.Allocate(mScreen, newW, newH, GpuOwner())) {
+    MorphOSTrace("fullscreen: surface alloc failed %dx%d keep %dx%d largest=%lu",
+                 (int)newW, (int)newH, (int)mSurface.Width(),
+                 (int)mSurface.Height(), (unsigned long)AvailMem(MEMF_LARGEST));
+    CloseNativeWindow(aNewWin);
+    return false;
+  }
+
+  struct Window* oldWin = mWindow;
+  const LayoutDeviceIntRect oldBounds = mBounds;
+
+  // Detach and delete the VLayer handle while oldWin is still open.
+  OverlayDetach(true);
+
+  UnregisterWindow();
+  mWindow = aNewWin;
+  RegisterWindow();
+
+  mBounds = newBounds;
+  const bool surfOk = ReallocateSurface(needAlloc ? &prepared : nullptr);
+  if (!surfOk || !mSurface.IsValid() ||
+      mSurface.Width() != newW || mSurface.Height() != newH) {
+    UnregisterWindow();
+    mWindow = oldWin;
+    RegisterWindow();
+    CloseNativeWindow(aNewWin);
+    mBounds = oldBounds;
+    ReallocateSurface();
+    return false;
+  }
+
+  mFullscreenBorderless = aFullScreen;
+  InvalidateNativeSnapshot();
+  mDirtyRegion.SetEmpty();
+  UpdateNativeSizeConstraints();
+  if (mIsShown) {
+    WindowToFront(mWindow);
+    ActivateWindow(mWindow);
+  } else {
+    WindowAction(mWindow, WAC_HIDEWINDOW, nullptr);
+  }
+  CloseNativeWindow(oldWin);
+
+  if (mWidgetListener &&
+      (oldBounds.x != mBounds.x || oldBounds.y != mBounds.y)) {
+    mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
+  }
+  if (!mIsDestroyed && mWidgetListener) {
+    mWidgetListener->WindowResized(this, mBounds.width, mBounds.height);
+  }
+  if (!mIsDestroyed) {
+    Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+  }
+  return true;
+}
+
+// Desktop fullscreen on the screen the window already lives on: reopen a
+// borderless Intuition window covering (0,0,Screen->Width,Screen->Height)
+// so fullscreen playback is edge-to-edge without screen titlebar or borders,
+// and reopen the framed window on exit.  Never a second screen: a same-mode
+// CustomScreen would shear Workbench until the next mode change.  Falls back
+// to the framed work-area resize if borderless OpenWindowTags fails.
 bool
 nsWindow::ApplyFullscreenGeometry(bool aFullScreen)
 {
   nsresult rv = NS_OK;
   int32_t requestedWidth = mBounds.width;
   int32_t requestedHeight = mBounds.height;
+  bool backBuffer = false;
+  bool handledByReopen = false;
+
+  const bool canReopenBase = mWindow && mScreen && mAppShell &&
+    mAppShell->GetMsgPort() &&
+    mWindowType != eWindowType_popup &&
+    mWindowType != eWindowType_invisible;
 
   if (aFullScreen) {
     if (!mOriginalBounds) {
@@ -1262,27 +1383,104 @@ nsWindow::ApplyFullscreenGeometry(bool aFullScreen)
     if (mOriginalBounds) {
       *mOriginalBounds = GetScreenBounds();
     }
+    if (mWindow) {
+      mOriginalOuterX = mWindow->LeftEdge;
+      mOriginalOuterY = mWindow->TopEdge;
+    }
+    mOriginalClientW = std::max<int32_t>(mBounds.width, 1);
+    mOriginalClientH = std::max<int32_t>(mBounds.height, 1);
 
-    int32_t bar = ScreenTitlebarHeight(mScreen);
-    int32_t left = mWindow->BorderLeft;
-    int32_t top = bar + mWindow->BorderTop;
-    int32_t width = std::max<int32_t>(
-      mScreen->Width - mWindow->BorderLeft - mWindow->BorderRight, 0);
-    int32_t height = std::max<int32_t>(
-      mScreen->Height - bar - mWindow->BorderTop - mWindow->BorderBottom, 0);
-    requestedWidth = width;
-    requestedHeight = height;
-    rv = Resize(left, top, width, height, true);
-  } else if (mOriginalBounds) {
-    LayoutDeviceIntRect bounds = *mOriginalBounds;
-    requestedWidth = bounds.width;
-    requestedHeight = bounds.height;
-    rv = Resize(bounds.x, bounds.y, bounds.width, bounds.height, true);
+    if (canReopenBase && mIsShown) {
+      const ULONG fsFlags =
+        WFLG_BORDERLESS | WFLG_SIMPLE_REFRESH | WFLG_REPORTMOUSE | WFLG_RMBTRAP;
+      struct Window* newWin = OpenWindowTags(
+        nullptr,
+        WA_PubScreen, reinterpret_cast<ULONG>(mScreen),
+        WA_Left, 0,
+        WA_Top, 0,
+        WA_Width, mScreen->Width,
+        WA_Height, mScreen->Height,
+        WA_MinWidth, 1,
+        WA_MinHeight, 1,
+        WA_MaxWidth, 0xffff,
+        WA_MaxHeight, 0xffff,
+        WA_Title, static_cast<ULONG>(0),
+        WA_SkinInfo, static_cast<ULONG>(0),
+        WA_UserPort, reinterpret_cast<ULONG>(mAppShell->GetMsgPort()),
+        WA_IDCMP, kIDCMPFlags,
+        WA_Flags, fsFlags,
+        WA_HasAlpha, FALSE,
+        WA_Activate, FALSE,
+        TAG_DONE);
+      if (newWin) {
+        handledByReopen = true;
+        backBuffer = SwapFullscreenWindow(newWin, true,
+                                          &requestedWidth, &requestedHeight);
+      } else {
+        MorphOSTrace("fullscreen: borderless OpenWindowTags failed, "
+                     "falling back to framed resize");
+      }
+    }
+
+    if (!handledByReopen) {
+      int32_t bar = ScreenTitlebarHeight(mScreen);
+      int32_t left = mWindow->BorderLeft;
+      int32_t top = bar + mWindow->BorderTop;
+      int32_t width = std::max<int32_t>(
+        mScreen->Width - mWindow->BorderLeft - mWindow->BorderRight, 0);
+      int32_t height = std::max<int32_t>(
+        mScreen->Height - bar - mWindow->BorderTop - mWindow->BorderBottom, 0);
+      requestedWidth = width;
+      requestedHeight = height;
+      rv = Resize(left, top, width, height, true);
+    }
+  } else {
+    if (canReopenBase && mFullscreenBorderless &&
+        mOriginalClientW > 0 && mOriginalClientH > 0) {
+      const ULONG framedFlags =
+        NativeFlagsForBorderStyle(mBorderStyle, mWindowType) & ~WFLG_ACTIVATE;
+      struct Window* newWin = OpenWindowTags(
+        nullptr,
+        WA_PubScreen, reinterpret_cast<ULONG>(mScreen),
+        WA_Left, mOriginalOuterX,
+        WA_Top, mOriginalOuterY,
+        WA_InnerWidth, mOriginalClientW,
+        WA_InnerHeight, mOriginalClientH,
+        WA_MinWidth, 1,
+        WA_MinHeight, 1,
+        WA_MaxWidth, 0xffff,
+        WA_MaxHeight, 0xffff,
+        WA_Title, reinterpret_cast<ULONG>(mTitle.get()),
+        WA_SkinInfo, static_cast<ULONG>(0),
+        WA_UserPort, reinterpret_cast<ULONG>(mAppShell->GetMsgPort()),
+        WA_IDCMP, kIDCMPFlags,
+        WA_Flags, framedFlags,
+        WA_HasAlpha, FALSE,
+        WA_Activate, FALSE,
+        TAG_DONE);
+      if (newWin) {
+        handledByReopen = true;
+        backBuffer = SwapFullscreenWindow(newWin, false,
+                                          &requestedWidth, &requestedHeight);
+      } else {
+        MorphOSTrace("fullscreen: framed restore OpenWindowTags failed, "
+                     "falling back to resize");
+      }
+    }
+
+    if (!handledByReopen && mOriginalBounds) {
+      LayoutDeviceIntRect bounds = *mOriginalBounds;
+      requestedWidth = bounds.width;
+      requestedHeight = bounds.height;
+      rv = Resize(bounds.x, bounds.y, bounds.width, bounds.height, true);
+    }
   }
 
-  const bool backBuffer = NS_SUCCEEDED(rv) && mSurface.IsValid() &&
-    mSurface.Width() == requestedWidth &&
-    mSurface.Height() == requestedHeight;
+  if (!handledByReopen) {
+    backBuffer = NS_SUCCEEDED(rv) && mSurface.IsValid() &&
+      mSurface.Width() == requestedWidth &&
+      mSurface.Height() == requestedHeight;
+  }
 
   /* One line that separates the three explanations of "F11 -> black":
    *   surf=fail        the full-screen buffers could not be allocated.
@@ -1473,9 +1671,11 @@ nsWindow::SetTitle(const nsAString& aTitle)
   NS_MorphOSUTF8ToSystem(NS_ConvertUTF16toUTF8(aTitle), system);
   char* title = ToNewCString(system);
 
-  if (mWindow) {
+  if (mWindow && !mFullscreenBorderless) {
     // Intuition does not copy the title: it keeps reading the old mTitle
     // until this call, and the new buffer until the next SetTitle().
+    // Skip while borderless fullscreen (WA_Title is 0) so Intuition never
+    // tries to draw a titlebar; mTitle is still updated for framed restore.
     SetWindowTitles(mWindow, reinterpret_cast<CONST_STRPTR>(title), nullptr);
   }
   // Only now release the old buffer; Adopt keeps the pointer Intuition has.

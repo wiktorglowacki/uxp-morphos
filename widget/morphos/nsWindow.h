@@ -201,6 +201,10 @@ private:
   void Paint(const LayoutDeviceIntRegion& aRegion);
   void RegisterWindow();
   void UnregisterWindow();
+  void CloseNativeWindow(struct Window* aWin);
+  bool SwapFullscreenWindow(struct Window* aNewWin, bool aFullScreen,
+                            int32_t* aRequestedWidth,
+                            int32_t* aRequestedHeight);
   // Leave the plane; the next eligible frame reattaches. aDelete also frees the
   // handle, which is only safe after the layers that used it are gone.
   void OverlayDetach(bool aDelete = false);
@@ -289,6 +293,11 @@ private:
   mozilla::TimeStamp mOverlayCreateAfter;
   nsSizeMode mSizeModeBeforeFullscreen;
   bool mHasFullscreenGeometry;
+  int32_t mOriginalOuterX;
+  int32_t mOriginalOuterY;
+  int32_t mOriginalClientW;
+  int32_t mOriginalClientH;
+  bool mFullscreenBorderless;
 
   bool mIsDestroyed;
   bool mCreated;
