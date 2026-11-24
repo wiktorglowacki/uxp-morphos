@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>File input FileList assignment preserves aliased lists</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script>
+let input = document.createElement("input");
+input.type = "file";
+input.multiple = true;
+let transfer = new DataTransfer();
+let first = new File(["first"], "first.txt");
+transfer.items.add(first);
+input.files = transfer.files;
+is(input.files, transfer.files, "The setter adopts the supplied FileList");
+is(input.files.length, 1, "Initial selection has one file");
+input.files = input.files;
+is(input.files, transfer.files, "Self-assignment preserves FileList identity");
+is(input.files.length, 1, "Self-assignment preserves selected files");
+is(transfer.files.length, 1, "Self-assignment does not clear the caller's list");
+is(input.files[0], first, "Self-assignment preserves the File");
+
+let second = new File(["second"], "second.txt");
+transfer.items.add(second);
+input.files = transfer.files;
+is(input.files.length, 2, "Reassigning a grown aliased list retains both files");
+is(transfer.files.length, 2, "Reassignment does not clear the DataTransfer");
+is(input.files[0], first, "Reassignment preserves first file order");
+is(input.files[1], second, "Reassignment preserves second file order");
+
+let oldList = input.files;
+let other = document.createElement("input");
+other.type = "file";
+other.multiple = true;
+other.files = oldList;
+let replacement = new DataTransfer();
+let third = new File(["third"], "third.txt");
+replacement.items.add(third);
+input.files = replacement.files;
+is(input.files, replacement.files, "Replacement adopts the new list");
+is(input.files.length, 1, "Replacement changes the selected files");
+is(input.files[0], third, "Replacement selects its actual File");
+is(oldList.length, 2, "Replacement preserves the previous externally held list");
+is(oldList[0], first, "Replacement preserves the previous list's first File");
+is(oldList[1], second, "Replacement preserves the previous list's second File");
+is(transfer.files.length, 2, "Replacement preserves the original DataTransfer");
+is(other.files, oldList, "Replacement preserves another input's shared list identity");
+is(other.files.length, 2, "Replacement preserves another input's selected files");
+</script>

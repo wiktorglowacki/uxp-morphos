@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>File input fake path (Mozilla bug 1274596)</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script>
+let input = document.createElement("input");
+input.type = "file";
+is(input.value, "", "An empty file selection has no fake path");
+let transfer = new DataTransfer();
+let first = new File(["first"], "żółć.txt", {type: "text/plain"});
+transfer.items.add(first);
+input.files = transfer.files;
+is(input.files.length, 1, "File selection was populated");
+is(input.value, "C:\\fakepath\\żółć.txt", "Content receives a fake path on every OS");
+is(input.files[0].name, "żółć.txt", "File.name retains only the filename");
+input.multiple = true;
+transfer.items.add(new File(["second"], "second.txt"));
+input.files = transfer.files;
+is(input.files.length, 2, "Multiple file selection was populated");
+is(input.value, "C:\\fakepath\\żółć.txt", "Value uses the first selected filename");
+let rejected = false;
+try { input.value = "C:\\fakepath\\forged.txt"; } catch (error) {
+  rejected = error.name === "SecurityError";
+}
+ok(rejected, "The fake path cannot be used to select a file (legacy SecurityError)");
+is(input.files.length, 2, "A rejected value assignment leaves the selection intact");
+is(input.value, "C:\\fakepath\\żółć.txt", "A rejected value assignment leaves the fake path intact");
+input.value = "";
+is(input.value, "", "Clearing selection removes the fake path");
+is(input.files.length, 0, "Clearing selection removes its files");
+</script>

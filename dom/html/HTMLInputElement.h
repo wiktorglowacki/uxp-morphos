@@ -119,6 +119,7 @@ public:
   using nsIConstraintValidation::WillValidate;
   using nsIConstraintValidation::Validity;
   using nsGenericHTMLFormElementWithState::GetForm;
+  using nsGenericHTMLFormElementWithState::GetFormAction;
 
   enum class FromClone { no, yes };
 
@@ -233,7 +234,7 @@ public:
   NS_IMETHOD BindToFrame(nsTextControlFrame* aFrame) override;
   NS_IMETHOD_(void) UnbindFromFrame(nsTextControlFrame* aFrame) override;
   NS_IMETHOD CreateEditor() override;
-  NS_IMETHOD_(nsIContent*) GetRootEditorNode() override;
+  NS_IMETHOD_(Element*) GetRootEditorNode() override;
   NS_IMETHOD_(Element*) CreatePlaceholderNode() override;
   NS_IMETHOD_(Element*) GetPlaceholderNode() override;
   NS_IMETHOD_(void) UpdatePlaceholderVisibility(bool aNotify) override;
@@ -479,7 +480,8 @@ public:
   FileList* GetFiles();
   void SetFiles(FileList* aFiles);
 
-  // XPCOM GetFormAction() is OK
+  // GetFormAction(nsString&) comes from nsGenericHTMLFormElement (see the
+  // using-declaration above); the binding uses it, not the XPCOM getter.
   void SetFormAction(const nsAString& aValue, ErrorResult& aRv)
   {
     SetHTMLAttr(nsGkAtoms::formaction, aValue, aRv);
@@ -673,7 +675,7 @@ public:
 
   Nullable<Date> GetValueAsDate(ErrorResult& aRv);
 
-  void SetValueAsDate(Nullable<Date>, ErrorResult& aRv);
+  void SetValueAsDate(const Nullable<Date>& aDate, ErrorResult& aRv);
 
   double ValueAsNumber() const
   {
@@ -803,6 +805,12 @@ public:
   void OpenDateTimePicker(const DateTimeValue& aInitialValue);
   void UpdateDateTimePicker(const DateTimeValue& aValue);
   void CloseDateTimePicker();
+
+  /*
+   * Called from datetime input box binding when the user entered value
+   * becomes valid/invalid. Only exposed with dom.forms.datetime.bad-input.
+   */
+  void UpdateValidityState();
 
   /*
    * The following are called from datetime input box binding to get the
@@ -970,6 +978,10 @@ protected:
                                 bool aShouldInvalidate);
 
   nsresult GetSelectionRange(int32_t* aSelectionStart, int32_t* aSelectionEnd);
+
+  virtual void BeforeSetForm(bool aBindToTree) override;
+
+  virtual void AfterClearForm(bool aUnbindOrDelete) override;
 
   /**
    * Called when an attribute is about to be changed
@@ -1623,6 +1635,7 @@ protected:
    */
   uint8_t                  mType;
   nsContentUtils::AutocompleteAttrState mAutocompleteAttrState;
+  nsContentUtils::AutocompleteAttrState mAutocompleteInfoState;
   bool                     mDisabledChanged     : 1;
   bool                     mValueChanged        : 1;
   bool                     mLastValueChangeWasInteractive : 1;
@@ -1719,6 +1732,14 @@ private:
    */
   static bool
   IsInputDateTimeEnabled();
+
+  /**
+   * Checks preference "dom.forms.datetime.bad-input": a complete but invalid
+   * date typed into the date box empties .value and sets validity.badInput
+   * (bug 1372369).
+   */
+  static bool
+  IsDateTimeBadInputEnabled();
 
   /**
    * Checks preference "dom.forms.datetime.others" to determine if input week,

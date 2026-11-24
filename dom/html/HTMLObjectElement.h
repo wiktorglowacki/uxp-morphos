@@ -92,7 +92,8 @@ public:
 
   nsresult CopyInnerTo(Element* aDest);
 
-  void StartObjectLoad() { StartObjectLoad(true); }
+  void StartObjectLoad() { StartObjectLoad(true, false); }
+  void StartObjectLoad(bool aNotify, bool aForceLoad);
 
   NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(HTMLObjectElement,
                                            nsGenericHTMLFormElement)
@@ -252,11 +253,6 @@ public:
                                           bool aNotify) override;
 
 private:
-  /**
-   * Calls LoadObject with the correct arguments to start the plugin load.
-   */
-  void StartObjectLoad(bool aNotify);
-
   /**
    * Returns if the element is currently focusable regardless of it's tabindex
    * value. This is used to know the default tabindex value.

@@ -757,8 +757,8 @@ HTMLInputElement::IsPopupBlocked() const
     return true;
   }
 
-  // Check if page is allowed to open the popup
-  if (win->GetPopupControlState() <= openControlled) {
+  // Check if page can open a popup without abuse regardless of allowed events
+  if (win->GetPopupControlState() <= openBlocked) {
     return false;
   }
 
@@ -1044,6 +1044,7 @@ HTMLInputElement::HTMLInputElement(already_AddRefed<mozilla::dom::NodeInfo>& aNo
   : nsGenericHTMLFormElementWithState(aNodeInfo)
   , mType(kInputDefaultType->value)
   , mAutocompleteAttrState(nsContentUtils::eAutocompleteAttrState_Unknown)
+  , mAutocompleteInfoState(nsContentUtils::eAutocompleteAttrState_Unknown)
   , mDisabledChanged(false)
   , mValueChanged(false)
   , mLastValueChangeWasInteractive(false)
@@ -1328,8 +1329,7 @@ HTMLInputElement::AfterSetAttr(int32_t aNameSpaceID, nsIAtom* aName,
       if (!mDoneCreating) {
         mShouldInitChecked = true;
       } else {
-        DoSetChecked(DefaultChecked(), true, true);
-        SetCheckedChanged(false);
+        DoSetChecked(DefaultChecked(), true, false);
       }
     }
 
@@ -1438,8 +1438,9 @@ HTMLInputElement::AfterSetAttr(int32_t aNameSpaceID, nsIAtom* aName,
         }
       }
     } else if (aName == nsGkAtoms::autocomplete) {
-      // Clear the cached @autocomplete attribute state.
+      // Clear the cached @autocomplete attribute and autocompleteInfo state.
       mAutocompleteAttrState = nsContentUtils::eAutocompleteAttrState_Unknown;
+      mAutocompleteInfoState = nsContentUtils::eAutocompleteAttrState_Unknown;
     }
   }
 
@@ -1447,6 +1448,27 @@ HTMLInputElement::AfterSetAttr(int32_t aNameSpaceID, nsIAtom* aName,
                                                          aValue, aOldValue,
                                                          aSubjectPrincipal,
                                                          aNotify);
+}
+
+void
+HTMLInputElement::BeforeSetForm(bool aBindToTree)
+{
+  // No need to remove from radio group if we are just binding to tree.
+  if (mType == NS_FORM_INPUT_RADIO && !aBindToTree) {
+    WillRemoveFromRadioGroup();
+  }
+}
+
+void
+HTMLInputElement::AfterClearForm(bool aUnbindOrDelete)
+{
+  MOZ_ASSERT(!mForm);
+
+  // Do not add back to radio group if we are releasing or unbinding from tree.
+  if (mType == NS_FORM_INPUT_RADIO && !aUnbindOrDelete) {
+    AddedToRadioGroup();
+    UpdateValueMissingValidityStateForRadio(false);
+  }
 }
 
 // nsIDOMHTMLInputElement
@@ -1519,7 +1541,7 @@ HTMLInputElement::GetAutocomplete(nsAString& aValue)
     return NS_OK;
   }
 
-  aValue.Truncate(0);
+  aValue.Truncate();
   const nsAttrValue* attributeVal = GetParsedAttr(nsGkAtoms::autocomplete);
 
   mAutocompleteAttrState =
@@ -1543,9 +1565,10 @@ HTMLInputElement::GetAutocompleteInfo(Nullable<AutocompleteInfo>& aInfo)
   }
 
   const nsAttrValue* attributeVal = GetParsedAttr(nsGkAtoms::autocomplete);
-  mAutocompleteAttrState =
+  mAutocompleteInfoState =
     nsContentUtils::SerializeAutocompleteAttribute(attributeVal, aInfo.SetValue(),
-                                                   mAutocompleteAttrState);
+                                                   mAutocompleteInfoState,
+                                                   true);
 }
 
 int32_t
@@ -1665,11 +1688,12 @@ HTMLInputElement::GetValueInternal(nsAString& aValue) const
       if (nsContentUtils::LegacyIsCallerChromeOrNativeCode()) {
         aValue.Assign(mFirstFilePath);
       } else {
-        // Just return the leaf name
+        // Content sees the standard fake path; privileged callers keep the real path.
         if (mFilesOrDirectories.IsEmpty()) {
           aValue.Truncate();
         } else {
           GetDOMFileOrDirectoryName(mFilesOrDirectories[0], aValue);
+          aValue.Insert(NS_LITERAL_STRING("C:\\fakepath\\"), 0);
         }
       }
 
@@ -2215,7 +2239,7 @@ HTMLInputElement::GetValueAsDate(ErrorResult& aRv)
 }
 
 void
-HTMLInputElement::SetValueAsDate(Nullable<Date> aDate, ErrorResult& aRv)
+HTMLInputElement::SetValueAsDate(const Nullable<Date>& aDate, ErrorResult& aRv)
 {
   if (!IsDateTimeInputType(mType)) {
     aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
@@ -2911,7 +2935,7 @@ HTMLInputElement::CreateEditor()
   return NS_ERROR_FAILURE;
 }
 
-NS_IMETHODIMP_(nsIContent*)
+NS_IMETHODIMP_(Element*)
 HTMLInputElement::GetRootEditorNode()
 {
   nsTextEditorState* state = GetEditorState();
@@ -3156,11 +3180,9 @@ HTMLInputElement::SetFiles(FileList* aFiles)
     return;
   }
 
-  // Clear |mFileList| to omit |UpdateFileList|
-  if (mFileList) {
-    mFileList->Clear();
-    mFileList = nullptr;
-  }
+  // Detach the old list to omit |UpdateFileList|. It may alias |aFiles|
+  // or a FileList still held by content, so do not clear its files.
+  mFileList = nullptr;
 
   // Update |mFilesOrDirectories|
   SetFiles(aFiles, true);
@@ -3258,7 +3280,12 @@ HTMLInputElement::SetValueInternal(const nsAString& aValue, uint32_t aFlags)
           }
         } else if ((mType == NS_FORM_INPUT_TIME ||
                     mType == NS_FORM_INPUT_DATE) &&
-                   !IsExperimentalMobileType(mType)) {
+                   !IsExperimentalMobileType(mType) &&
+                   !(IsDateTimeBadInputEnabled() &&
+                     (aFlags & nsTextEditorState::eSetValue_BySetUserInput))) {
+          // With bad-input handling the box sets the value from its fields
+          // and a sanitized (emptied) value must not clear what the user is
+          // typing.
           nsDateTimeControlFrame* frame = do_QueryFrame(GetPrimaryFrame());
           if (frame) {
             frame->UpdateInputBoxValue();
@@ -5876,6 +5903,34 @@ HTMLInputElement::IsInputDateTimeEnabled()
 }
 
 /* static */ bool
+HTMLInputElement::IsDateTimeBadInputEnabled()
+{
+  static bool sBadInputEnabled = false;
+  static bool sBadInputPrefCached = false;
+  if (!sBadInputPrefCached) {
+    sBadInputPrefCached = true;
+    Preferences::AddBoolVarCache(&sBadInputEnabled,
+                                 "dom.forms.datetime.bad-input", false);
+  }
+
+  return sBadInputEnabled;
+}
+
+void
+HTMLInputElement::UpdateValidityState()
+{
+  if (NS_WARN_IF(mType != NS_FORM_INPUT_DATE && mType != NS_FORM_INPUT_TIME)) {
+    return;
+  }
+
+  // The datetime input box calls this only when the entered value may have
+  // become valid/invalid. The other validity states are updated when .value
+  // actually changes.
+  UpdateBadInputValidityState();
+  UpdateState(true);
+}
+
+/* static */ bool
 HTMLInputElement::IsInputDateTimeOthersEnabled()
 {
   static bool sDateTimeOthersEnabled = false;
@@ -6358,7 +6413,8 @@ HTMLInputElement::SetRangeText(const nsAString& aReplacement, uint32_t aStart,
   if (aStart <= aEnd) {
     value.Replace(aStart, aEnd - aStart, aReplacement);
     nsresult rv =
-      SetValueInternal(value, nsTextEditorState::eSetValue_ByContent);
+      SetValueInternal(value, nsTextEditorState::eSetValue_ByContent |
+                              nsTextEditorState::eSetValue_Notify);
     if (NS_FAILED(rv)) {
       aRv.Throw(rv);
       return;
@@ -6983,8 +7039,7 @@ HTMLInputElement::DoneCreatingElement()
   // property.
   //
   if (!restoredCheckedState && mShouldInitChecked) {
-    DoSetChecked(DefaultChecked(), false, true);
-    DoSetCheckedChanged(false, false);
+    DoSetChecked(DefaultChecked(), false, false);
   }
 
   // Sanitize the value.
@@ -7939,6 +7994,11 @@ HTMLInputElement::HasBadInput() const
     }
     return false;
   }
+  if ((mType == NS_FORM_INPUT_DATE || mType == NS_FORM_INPUT_TIME) &&
+      IsDateTimeBadInputEnabled() && !IsExperimentalMobileType(mType)) {
+    nsDateTimeControlFrame* frame = do_QueryFrame(GetPrimaryFrame());
+    return frame && frame->HasBadInput();
+  }
   if (mType == NS_FORM_INPUT_EMAIL) {
     // With regards to suffering from bad input the spec says that only the
     // punycode conversion works, so we don't care whether the email address is
@@ -8340,6 +8400,11 @@ HTMLInputElement::GetValidationMessage(nsAString& aValidationMessage,
         key.AssignLiteral("FormValidationBadInputNumber");
       } else if (mType == NS_FORM_INPUT_EMAIL) {
         key.AssignLiteral("FormValidationInvalidEmail");
+      } else if (mType == NS_FORM_INPUT_DATE && IsInputDateTimeEnabled()) {
+        // Of date and time only date can hold an invalid value: the time box
+        // forbids or corrects values outside the valid range as they are
+        // typed.
+        key.AssignLiteral("FormValidationInvalidDate");
       } else {
         return NS_ERROR_UNEXPECTED;
       }

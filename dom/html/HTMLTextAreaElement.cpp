@@ -286,7 +286,7 @@ HTMLTextAreaElement::CreateEditor()
   return mState.PrepareEditor();
 }
 
-NS_IMETHODIMP_(nsIContent*)
+NS_IMETHODIMP_(Element*)
 HTMLTextAreaElement::GetRootEditorNode()
 {
   return mState.GetRootNode();
@@ -1073,7 +1073,8 @@ HTMLTextAreaElement::SetRangeText(const nsAString& aReplacement,
   if (aStart <= aEnd) {
     value.Replace(aStart, aEnd - aStart, aReplacement);
     nsresult rv =
-      SetValueInternal(value, nsTextEditorState::eSetValue_ByContent);
+      SetValueInternal(value, nsTextEditorState::eSetValue_ByContent |
+                              nsTextEditorState::eSetValue_Notify);
     if (NS_FAILED(rv)) {
       aRv.Throw(rv);
       return;

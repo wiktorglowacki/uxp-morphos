@@ -600,6 +600,11 @@ public:
 
   void SetVisible(bool aVisible);
 
+  // Mark the element as used as a source of frames (canvas drawing, stream
+  // capture): from now on its video decoding is not suspended while it is
+  // hidden.
+  void MarkAsTainted();
+
   already_AddRefed<DOMMediaStream> GetSrcObject() const;
   void SetSrcObject(DOMMediaStream& aValue);
   void SetSrcObject(DOMMediaStream* aValue);
@@ -1660,6 +1665,10 @@ private:
 
   // True if the audio track is not silent.
   bool mIsAudioTrackAudible;
+
+  // True if media element has been marked as 'tainted' and can't
+  // participate in video decoder suspending.
+  bool mHasSuspendTaint = false;
 
   // Indicate whether media element is audible for users.
   AudibleState mAudible;

@@ -86,7 +86,7 @@ public:
 
   nsresult CopyInnerTo(Element* aDest);
 
-  void MaybeLoadImage();
+  void MaybeLoadImage(bool aAlwaysForceLoad);
 
   bool IsMap()
   {

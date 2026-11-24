@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Table and select methods create children without an inherited prefix</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+const ns = "http://www.w3.org/1999/xhtml";
+for (const doc of [document, document.implementation.createDocument(ns, "root", null)]) {
+  for (const prefix of ["", "p:"]) {
+    const parents = [], children = [];
+    function parent(name) {
+      const element = doc.createElementNS(ns, prefix + name);
+      parents.push(element);
+      return element;
+    }
+    const select = parent("select");
+    select.length = 1;
+    children.push([select.options[0], "option"]);
+    const table = parent("table");
+    children.push([table.createTHead(), "thead"], [table.createTFoot(), "tfoot"],
+                  [table.createCaption(), "caption"]);
+    const populated = parent("table");
+    const body = doc.createElementNS(ns, prefix + "tbody");
+    const row = doc.createElementNS(ns, prefix + "tr");
+    body.appendChild(row); populated.appendChild(body);
+    children.push([populated.insertRow(0), "tr"]);
+    const empty = parent("table");
+    const inserted = empty.insertRow(0);
+    children.push([empty.tBodies[0], "tbody"], [inserted, "tr"]);
+    children.push([parent("tr").insertCell(0), "td"],
+                  [parent("tbody").insertRow(0), "tr"]);
+    for (const [child, name] of children) {
+      is(child.prefix, null, "Created " + name + " has no inherited prefix");
+      is(child.localName, name, "Created child retains the requested local name");
+      is(child.namespaceURI, ns, "Created child retains the HTML namespace");
+    }
+    for (const element of parents) {
+      is(element.prefix, prefix ? "p" : null, "Creating a child preserves its parent's prefix");
+    }
+  }
+}
+SimpleTest.finish();
+</script>

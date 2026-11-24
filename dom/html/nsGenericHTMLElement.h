@@ -848,7 +848,6 @@ public:
   ShouldExposeIdAsHTMLDocumentProperty(Element* aElement)
   {
     if (aElement->IsAnyOfHTMLElements(nsGkAtoms::applet,
-                                      nsGkAtoms::embed,
                                       nsGkAtoms::object)) {
       return true;
     }
@@ -1198,7 +1197,7 @@ public:
     return mForm;
   }
   virtual void SetForm(nsIDOMHTMLFormElement* aForm) override;
-  virtual void ClearForm(bool aRemoveFromForm) override;
+  virtual void ClearForm(bool aRemoveFromForm, bool aUnbindOrDelete) override;
 
   nsresult GetForm(nsIDOMHTMLFormElement** aForm);
 
@@ -1266,6 +1265,8 @@ public:
 
   virtual bool IsLabelable() const override;
 
+  void GetFormAction(nsString& aValue);
+
 protected:
   virtual ~nsGenericHTMLFormElement();
 
@@ -1278,6 +1279,12 @@ protected:
                                 const nsAttrValue* aOldValue,
                                 nsIPrincipal* aMaybeScriptedPrincipal,
                                 bool aNotify) override;
+
+  virtual void BeforeSetForm(bool aBindToTree) {}
+
+  virtual void AfterClearForm(bool aUnbindOrDelete) {}
+
+  void SetForm(mozilla::dom::HTMLFormElement* aForm, bool aBindToTree);
 
   /**
    * This method will update the form owner, using @form or looking to a parent.

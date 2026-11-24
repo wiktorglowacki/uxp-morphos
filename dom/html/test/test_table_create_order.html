@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Table head and caption creation order</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+const ns = "http://www.w3.org/1999/xhtml";
+for (const doc of [document, document.implementation.createDocument(ns, "root", null)]) {
+  function element(name) { return doc.createElementNS(ns, name); }
+  function table(children) {
+    const result = element("table");
+    for (const child of children) result.appendChild(child);
+    return result;
+  }
+  const comment = doc.createComment("before head");
+  const text = doc.createTextNode("before head");
+  const foreign = doc.createElementNS("urn:foreign", "thead");
+  const caption = element("caption"), columns = element("colgroup"), body = element("tbody");
+  const mixed = table([comment, text, foreign, caption, columns, body, element("tfoot")]);
+  const head = mixed.createTHead();
+  is(head.previousSibling, columns, "Head follows leading caption and column groups");
+  is(head.nextSibling, body, "Head precedes the first other HTML element");
+  is(mixed.firstChild, comment, "Leading non-HTML nodes retain their order");
+  is(mixed.createTHead(), head, "Existing head is returned without duplication");
+
+  const lastColumns = element("colgroup");
+  const trailing = table([doc.createComment("start"), doc.createElementNS("urn:foreign", "thead"),
+                          element("caption"), lastColumns]);
+  const trailingHead = trailing.createTHead();
+  is(trailing.lastChild, trailingHead, "Head appends when no other HTML element exists");
+  is(trailingHead.previousSibling, lastColumns, "Appending preserves the last column group");
+
+  const first = element("div");
+  const other = table([first, element("caption")]);
+  const firstHead = other.createTHead();
+  is(other.firstChild, firstHead, "Any other HTML element stops the head insertion search");
+  is(firstHead.nextSibling, first, "Existing later captions are not moved");
+
+  const before = doc.createComment("before caption");
+  const captionTable = table([before, doc.createTextNode("text"),
+                              doc.createElementNS("urn:foreign", "caption"), element("tbody")]);
+  const newCaption = captionTable.createCaption();
+  is(captionTable.firstChild, newCaption, "New caption precedes every existing node");
+  is(newCaption.nextSibling, before, "Existing nodes retain their order after the caption");
+  is(captionTable.createCaption(), newCaption, "Existing caption is returned without duplication");
+
+  const earlierBody = element("tbody"), existingCaption = element("caption");
+  const existing = table([earlierBody, existingCaption]);
+  is(existing.createCaption(), existingCaption, "Existing captions are reused");
+  is(existingCaption.previousSibling, earlierBody, "Reusing a caption does not reposition it");
+  const emptyHead = table([]), emptyCaption = table([]);
+  is(emptyHead.createTHead(), emptyHead.firstChild, "Head creation works on an empty table");
+  is(emptyCaption.createCaption(), emptyCaption.firstChild, "Caption creation works on an empty table");
+}
+SimpleTest.finish();
+</script>
