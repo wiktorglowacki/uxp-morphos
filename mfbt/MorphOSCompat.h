@@ -494,6 +494,7 @@ int MorphOSPathIsSafe(const char* aPath, const char* aWhat);
  * volume name when IoErr() is ERROR_DEVICE_NOT_MOUNTED (10 per run). */
 void MorphOSPathFailed(const char* aPath, const char* aWhat);
 /* 1 when MOZ_MORPHOS_PATH_GUARD=1 was set at start. */
+extern volatile int gMorphOSPathGuardOn;
 int MorphOSPathGuardEnabled(void);
 /* 0 (errno ENOENT, one "refused" line) for an environment variable name that
  * contains a ':' and would therefore be opened as a path. */
@@ -510,6 +511,10 @@ void MorphOSRestoreDosRequesters(void);
  * volume state in InfoData.id_DiskState and the drawer's FIBF_WRITE.
  * Returns 1 writable, 0 not writable, -1 if the path cannot be examined. */
 int MorphOSPathIsWritable(const char* path);
+
+/* True when dos.library can Lock(ACCESS_READ) this path (avoids libnix
+ * access(F_OK)'s AllocDosObject + Examine + FreeDosObject overhead). */
+int MorphOSPathExists(const char* path);
 
 /* True when dos.library sees this path as an existing directory.  mkdir()
  * cannot distinguish "already there" from "refused" on a write-protected

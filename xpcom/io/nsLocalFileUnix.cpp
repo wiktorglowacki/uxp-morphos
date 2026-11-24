@@ -412,12 +412,12 @@ nsLocalFile::InitWithNativePath(const nsACString& aFilePath)
   }
 
 #ifdef XP_MORPHOS
-  {
+  if (MorphOSPathGuardEnabled()) {
     int32_t colon = mPath.FindChar(':');
     ReportSuspectPath(aFilePath, mPath, colon, __builtin_return_address(0));
     /* The bytes before the first ':' are what DOS asks the user to insert.  A
      * byte below 0x20, 0x7f or a '/' there is not a volume name: this is not a path. */
-    if (MorphOSPathGuardEnabled() && VolumePartIsMalformed(mPath, colon)) {
+    if (VolumePartIsMalformed(mPath, colon)) {
       mPath.Truncate();
       return NS_ERROR_FILE_UNRECOGNIZED_PATH;
     }
@@ -1648,7 +1648,11 @@ nsLocalFile::Exists(bool* aResult)
     return NS_ERROR_INVALID_ARG;
   }
 
+#ifdef XP_MORPHOS
+  *aResult = (MorphOSPathExists(mPath.get()) != 0);
+#else
   *aResult = (access(mPath.get(), F_OK) == 0);
+#endif
   return NS_OK;
 }
 

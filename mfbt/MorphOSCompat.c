@@ -3394,7 +3394,7 @@ MorphOSTraceFile(const char* aFile, const char* fmt, ...)
  */
 static struct Process* sRequesterProcess;
 static APTR sRequesterWindowPtr;
-static int sPathGuardOn;
+volatile int gMorphOSPathGuardOn;
 
 /* A program started from a Shell without Run executes on the Shell's own
  * Process, and the Shell does not put pr_WindowPtr back after an external
@@ -3426,7 +3426,7 @@ MorphOSSuppressDosRequesters(void)
     me->pr_WindowPtr = (APTR)-1;
   }
   /* The path guard is a separate switch, off by default (see below). */
-  sPathGuardOn = MorphOSEnvValueIsOne(getenv("MOZ_MORPHOS_PATH_GUARD"));
+  gMorphOSPathGuardOn = MorphOSEnvValueIsOne(getenv("MOZ_MORPHOS_PATH_GUARD"));
 }
 
 /*
@@ -3460,7 +3460,7 @@ static volatile uint32_t sPathGuardUnknown[8], sPathGuardUnknownFills;
 int
 MorphOSPathGuardEnabled(void)
 {
-  return sPathGuardOn;
+  return gMorphOSPathGuardOn;
 }
 
 /* Returns 1 when the line was written, 0 when it was dropped. */
@@ -3543,7 +3543,7 @@ MorphOSPathIsSafe(const char* path, const char* what)
   size_t len = 0;
   int bad = 0;
 
-  if (!sPathGuardOn || !path) {
+  if (!gMorphOSPathGuardOn || !path) {
     return 1;
   }
   sPathGuardCalls++; /* unlocked: a count for the log, not an invariant */
@@ -3574,7 +3574,7 @@ MorphOSPathFailed(const char* path, const char* what)
   LONG error;
   int i;
 
-  if (!sPathGuardOn || !path || (error = IoErr()) != ERROR_DEVICE_NOT_MOUNTED) {
+  if (!gMorphOSPathGuardOn || !path || (error = IoErr()) != ERROR_DEVICE_NOT_MOUNTED) {
     return;
   }
   for (; path[len] && path[len] != ':'; len++) {
@@ -3600,7 +3600,7 @@ MorphOSPathFailed(const char* path, const char* what)
 int
 MorphOSEnvNameIsSafe(const char* name, const char* what)
 {
-  if (!sPathGuardOn || !name || !strchr(name, ':')) {
+  if (!gMorphOSPathGuardOn || !name || !strchr(name, ':')) {
     return 1;
   }
   sPathGuardCalls++;
@@ -4288,6 +4288,22 @@ MorphOSPathIsWritable(const char* path)
   }
   UnLock(lock);
   return writable;
+}
+
+int
+MorphOSPathExists(const char* path)
+{
+  BPTR lock;
+  if (!path || !*path || !MorphOSPathIsSafe(path, "exists")) {
+    return 0;
+  }
+  lock = Lock((CONST_STRPTR)path, ACCESS_READ);
+  if (lock) {
+    UnLock(lock);
+    return 1;
+  }
+  MorphOSPathFailed(path, "exists");
+  return 0;
 }
 
 int
