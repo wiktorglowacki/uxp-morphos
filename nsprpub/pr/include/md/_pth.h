@@ -88,13 +88,36 @@
     || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
     || defined(HPUX) || defined(FREEBSD) \
     || defined(NETBSD) || defined(OPENBSD) || defined(BSDI) \
-    || defined(NTO) || defined(DARWIN) \
+    || defined(NTO) || defined(DARWIN) || defined(MORPHOS) \
     || defined(UNIXWARE) || defined(RISCOS)
 #define _PT_PTHREAD_INVALIDATE_THR_HANDLE(t)  (t) = 0
 #define _PT_PTHREAD_THR_HANDLE_IS_INVALID(t)  (t) == 0
 #define _PT_PTHREAD_COPY_THR_HANDLE(st, dt)   (dt) = (st)
 #else
 #error "pthreads is not supported for this architecture"
+#endif
+
+/*
+ * The identity token stored in PRLock.owner and PRMonitor.owner and compared
+ * on every lock, unlock, monitor entry and condvar wait.  It only has to be
+ * unique per running thread and cheap to obtain.
+ *
+ * On MorphOS pthread_self() is libnix's FindTask() plus a semaphore-protected
+ * scan of the task-attribute table, and pthread_equal() is a call; NSPR takes
+ * the token on both sides of every PR_Lock/PR_Unlock pair.  A libnix pthread
+ * is exactly one Exec task and pthread_t is an unsigned int there, so the
+ * Task pointer is the same 1:1 identity for one Exec call (FindTask(NULL) is
+ * a single ExecBase->ThisTask load behind its LVO) and a word compare.  Do not use _PT_PTHREAD_SELF() where a handle is
+ * passed to a pthread function (pthread_create ids, PR_GetThreadID); it is an
+ * owner token, not a pthread_t for the pthread API.
+ */
+#if defined(MORPHOS)
+#include <proto/exec.h>
+#define _PT_PTHREAD_SELF()            ((pthread_t) (IPTR) FindTask(NULL))
+#define _PT_PTHREAD_SELF_EQUAL(a, b)  ((a) == (b))
+#else
+#define _PT_PTHREAD_SELF()            pthread_self()
+#define _PT_PTHREAD_SELF_EQUAL(a, b)  pthread_equal((a), (b))
 #endif
 
 #if defined(_PR_PTHREADS)
@@ -115,7 +138,7 @@
 #if (defined(AIX) && !defined(AIX4_3_PLUS)) \
     || defined(LINUX) || defined(__GNU__)|| defined(__GLIBC__) \
     || defined(FREEBSD) || defined(NETBSD) || defined(OPENBSD) \
-    || defined(BSDI) || defined(UNIXWARE) \
+    || defined(BSDI) || defined(UNIXWARE) || defined(MORPHOS) \
     || defined(DARWIN)
 #define PT_NO_SIGTIMEDWAIT
 #endif
@@ -133,7 +156,7 @@
 #define PT_PRIO_MIN            sched_get_priority_min(SCHED_OTHER)
 #define PT_PRIO_MAX            sched_get_priority_max(SCHED_OTHER)
 #elif defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
-    || defined(FREEBSD)
+    || defined(FREEBSD) || defined(MORPHOS)
 #define PT_PRIO_MIN            sched_get_priority_min(SCHED_OTHER)
 #define PT_PRIO_MAX            sched_get_priority_max(SCHED_OTHER)
 #elif defined(NTO)
@@ -177,7 +200,7 @@ extern int (*_PT_aix_yield_fcn)();
     || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
     || defined(FREEBSD) || defined(NETBSD) || defined(OPENBSD) \
     || defined(BSDI) || defined(NTO) || defined(DARWIN) \
-    || defined(UNIXWARE) || defined(RISCOS)
+    || defined(UNIXWARE) || defined(RISCOS) || defined(MORPHOS)
 #define _PT_PTHREAD_YIELD()             sched_yield()
 #else
 #error "Need to define _PT_PTHREAD_YIELD for this platform"

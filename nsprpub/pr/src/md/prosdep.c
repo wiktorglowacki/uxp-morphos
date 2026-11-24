@@ -30,6 +30,10 @@ static void GetPageSize(void)
         || defined FREEBSD || defined NETBSD || defined OPENBSD \
         || defined DARWIN
     _pr_pageSize = getpagesize();
+#elif defined(MORPHOS)
+    /* libnix has neither getpagesize() nor sysconf(_SC_PAGESIZE);
+     * MorphOS uses 4K pages. */
+    _pr_pageSize = 4096;
 #elif defined(HPUX)
     /* I have no idea. Don't get me started. --Rob */
     _pr_pageSize = sysconf(_SC_PAGE_SIZE);

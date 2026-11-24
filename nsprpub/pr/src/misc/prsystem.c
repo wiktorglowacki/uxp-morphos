@@ -257,6 +257,9 @@ PR_IMPLEMENT(PRInt32) PR_GetNumberOfProcessors( void )
     if (!numCpus) {
         numCpus = sysconf( _SC_NPROCESSORS_CONF );
     }
+#elif defined(MORPHOS)
+    /* TODO: ask exec.library for the real number (SMP machines). */
+    numCpus = 1;
 #elif defined(XP_UNIX)
     numCpus = sysconf( _SC_NPROCESSORS_CONF );
 #else

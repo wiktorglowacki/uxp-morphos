@@ -47,6 +47,9 @@
     || defined(DARWIN) \
     || defined(QNX)
 #define _PRSockLen_t int
+#elif defined(MORPHOS)
+/* libnix prototypes the socket length arguments as LONG *. */
+#define _PRSockLen_t LONG
 #elif (defined(AIX) && !defined(AIX4_1)) || defined(FREEBSD) \
     || defined(NETBSD) || defined(OPENBSD) || defined(UNIXWARE) \
     || defined(NTO) || defined(RISCOS)
@@ -2461,6 +2464,44 @@ static void _MD_set_fileinfo64_times(
     LL_ADD(info->creationTime, info->creationTime, us);
 }
 #endif /* _PR_TIMESPEC_HAS_TS_SEC */
+#elif defined(_PR_STAT_HAS_ST_MTIMENSEC)
+/*
+** libnix: struct stat has st_atime, st_mtime, st_ctime (seconds) plus
+** separate st_*timensec nanosecond fields, not a POSIX st_*tim timespec.
+*/
+static void _MD_set_fileinfo_times(
+    const struct stat *sb,
+    PRFileInfo *info)
+{
+    PRInt64 us, s2us;
+
+    LL_I2L(s2us, PR_USEC_PER_SEC);
+    LL_I2L(info->modifyTime, sb->st_mtime);
+    LL_MUL(info->modifyTime, info->modifyTime, s2us);
+    LL_I2L(us, sb->st_mtimensec / 1000);
+    LL_ADD(info->modifyTime, info->modifyTime, us);
+    LL_I2L(info->creationTime, sb->st_ctime);
+    LL_MUL(info->creationTime, info->creationTime, s2us);
+    LL_I2L(us, sb->st_ctimensec / 1000);
+    LL_ADD(info->creationTime, info->creationTime, us);
+}
+
+static void _MD_set_fileinfo64_times(
+    const _MDStat64 *sb,
+    PRFileInfo64 *info)
+{
+    PRInt64 us, s2us;
+
+    LL_I2L(s2us, PR_USEC_PER_SEC);
+    LL_I2L(info->modifyTime, sb->st_mtime);
+    LL_MUL(info->modifyTime, info->modifyTime, s2us);
+    LL_I2L(us, sb->st_mtimensec / 1000);
+    LL_ADD(info->modifyTime, info->modifyTime, us);
+    LL_I2L(info->creationTime, sb->st_ctime);
+    LL_MUL(info->creationTime, info->creationTime, s2us);
+    LL_I2L(us, sb->st_ctimensec / 1000);
+    LL_ADD(info->creationTime, info->creationTime, us);
+}
 #elif defined(_PR_STAT_HAS_ONLY_ST_ATIME)
 /*
 ** struct stat only has st_atime, st_mtime, and st_ctime fields
@@ -2764,7 +2805,13 @@ static void _PR_InitIOV(void)
     _md_iovector._lseek64 = lseek64;
 #elif defined(_PR_HAVE_LARGE_OFF_T)
     _md_iovector._open64 = open;
+#if defined(MORPHOS)
+    /* libnix declares mmap() with caddr_t; the io vector wants void *. */
+    _md_iovector._mmap64 =
+        (void* (*)(void*, PRSize, PRIntn, PRIntn, PRIntn, _MDOff64_t))mmap;
+#else
     _md_iovector._mmap64 = mmap;
+#endif
     _md_iovector._fstat64 = fstat;
     _md_iovector._stat64 = stat;
     _md_iovector._lseek64 = lseek;
@@ -3596,7 +3643,12 @@ PRStatus _MD_SyncMemMap(
 {
     /* msync(..., MS_SYNC) alone is sufficient to flush modified data to disk
      * synchronously. It is not necessary to call fsync. */
+#if defined(MORPHOS)
+    /* libnix msync() takes no flags argument. */
+    if (msync((char *)addr, len) == 0) {
+#else
     if (msync(addr, len, MS_SYNC) == 0) {
+#endif
         return PR_SUCCESS;
     }
     _PR_MD_MAP_DEFAULT_ERROR(errno);
@@ -3730,7 +3782,14 @@ int poll(struct pollfd *filedes, unsigned long nfds, int timeout)
             if (filedes[i].fd < 0) {
                 continue;
             }
+#if defined(MORPHOS)
+            /* WaitSelect uses bsdsocket's descriptor table, not libnix's. */
+            int type;
+            _PRSockLen_t length = sizeof(type);
+            if (getsockopt(filedes[i].fd, SOL_SOCKET, SO_TYPE, &type, &length) == -1) {
+#else
             if (fcntl(filedes[i].fd, F_GETFL, 0) == -1) {
+#endif
                 filedes[i].revents = POLLNVAL;
                 rv++;
             }

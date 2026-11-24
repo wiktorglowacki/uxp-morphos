@@ -117,6 +117,18 @@ GetHighResClock(void *buf, size_t maxbytes)
     ticks=times(&buffer);
     return _pr_CopyLowBits(buf, maxbytes, &ticks, sizeof(ticks));
 }
+#elif defined(MORPHOS)
+#include <time.h>
+
+static size_t
+GetHighResClock(void *buf, size_t maxbytes)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return _pr_CopyLowBits(buf, maxbytes, &ts.tv_nsec, sizeof(ts.tv_nsec));
+}
 #else
 #error! Platform undefined
 #endif /* defined(SOLARIS) */

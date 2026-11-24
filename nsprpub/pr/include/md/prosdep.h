@@ -58,6 +58,9 @@ PR_BEGIN_EXTERN_C
 #elif defined(SOLARIS)
 #include "md/_solaris.h"
 
+#elif defined(MORPHOS) || defined(__MORPHOS__)
+#include "md/_morphos.h"
+
 #elif defined(SCO)
 #include "md/_scoos.h"
 

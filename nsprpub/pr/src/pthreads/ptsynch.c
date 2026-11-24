@@ -182,7 +182,7 @@ PR_IMPLEMENT(void) PR_Lock(PRLock *lock)
      * the correctness of PR_AssertCurrentThreadOwnsLock(), but
      * this particular order makes the assertion more likely to
      * catch errors. */
-    lock->owner = pthread_self();
+    lock->owner = _PT_PTHREAD_SELF();
     lock->locked = PR_TRUE;
 #if defined(DEBUG)
     pt_debug.locks_acquired += 1;
@@ -191,15 +191,15 @@ PR_IMPLEMENT(void) PR_Lock(PRLock *lock)
 
 PR_IMPLEMENT(PRStatus) PR_Unlock(PRLock *lock)
 {
-    pthread_t self = pthread_self();
+    pthread_t self = _PT_PTHREAD_SELF();
     PRIntn rv;
 
     PR_ASSERT(lock != NULL);
     PR_ASSERT(_PT_PTHREAD_MUTEX_IS_LOCKED(lock->mutex));
     PR_ASSERT(PR_TRUE == lock->locked);
-    PR_ASSERT(pthread_equal(lock->owner, self));
+    PR_ASSERT(_PT_PTHREAD_SELF_EQUAL(lock->owner, self));
 
-    if (!lock->locked || !pthread_equal(lock->owner, self)) {
+    if (!lock->locked || !_PT_PTHREAD_SELF_EQUAL(lock->owner, self)) {
         return PR_FAILURE;
     }
 
@@ -225,7 +225,7 @@ PR_IMPLEMENT(void) PR_AssertCurrentThreadOwnsLock(PRLock *lock)
      * to the correctness of PR_AssertCurrentThreadOwnsLock(), but
      * this particular order makes the assertion more likely to
      * catch errors. */
-    PR_ASSERT(lock->locked && pthread_equal(lock->owner, pthread_self()));
+    PR_ASSERT(lock->locked && _PT_PTHREAD_SELF_EQUAL(lock->owner, _PT_PTHREAD_SELF()));
 }
 
 /**************************************************************/
@@ -281,7 +281,7 @@ static void pt_PostNotifyToCvar(PRCondVar *cvar, PRBool broadcast)
     _PT_Notified *notified = &cvar->lock->notified;
 
     PR_ASSERT(PR_TRUE == cvar->lock->locked);
-    PR_ASSERT(pthread_equal(cvar->lock->owner, pthread_self()));
+    PR_ASSERT(_PT_PTHREAD_SELF_EQUAL(cvar->lock->owner, _PT_PTHREAD_SELF()));
     PR_ASSERT(_PT_PTHREAD_MUTEX_IS_LOCKED(cvar->lock->mutex));
 
     while (1)
@@ -369,7 +369,7 @@ PR_IMPLEMENT(PRStatus) PR_WaitCondVar(PRCondVar *cvar, PRIntervalTime timeout)
     PR_ASSERT(_PT_PTHREAD_MUTEX_IS_LOCKED(cvar->lock->mutex));
     PR_ASSERT(PR_TRUE == cvar->lock->locked);
     /* and it better be by us */
-    PR_ASSERT(pthread_equal(cvar->lock->owner, pthread_self()));
+    PR_ASSERT(_PT_PTHREAD_SELF_EQUAL(cvar->lock->owner, _PT_PTHREAD_SELF()));
 
     if (_PT_THREAD_INTERRUPTED(thred)) {
         goto aborted;
@@ -407,7 +407,7 @@ PR_IMPLEMENT(PRStatus) PR_WaitCondVar(PRCondVar *cvar, PRIntervalTime timeout)
     /* We just got the lock back - this better be empty */
     PR_ASSERT(PR_FALSE == cvar->lock->locked);
     cvar->lock->locked = PR_TRUE;
-    cvar->lock->owner = pthread_self();
+    cvar->lock->owner = _PT_PTHREAD_SELF();
 
     PR_ASSERT(0 == cvar->lock->notified.length);
     thred->waiting = NULL;  /* and now we're not */
@@ -576,13 +576,13 @@ PR_IMPLEMENT(void) PR_DestroyMonitor(PRMonitor *mon)
  */
 PR_IMPLEMENT(PRIntn) PR_GetMonitorEntryCount(PRMonitor *mon)
 {
-    pthread_t self = pthread_self();
+    pthread_t self = _PT_PTHREAD_SELF();
     PRIntn rv;
     PRIntn count = 0;
 
     rv = pthread_mutex_lock(&mon->lock);
     PR_ASSERT(0 == rv);
-    if (pthread_equal(mon->owner, self)) {
+    if (_PT_PTHREAD_SELF_EQUAL(mon->owner, self)) {
         count = mon->entryCount;
     }
     rv = pthread_mutex_unlock(&mon->lock);
@@ -598,7 +598,7 @@ PR_IMPLEMENT(void) PR_AssertCurrentThreadInMonitor(PRMonitor *mon)
     rv = pthread_mutex_lock(&mon->lock);
     PR_ASSERT(0 == rv);
     PR_ASSERT(mon->entryCount != 0 &&
-              pthread_equal(mon->owner, pthread_self()));
+              _PT_PTHREAD_SELF_EQUAL(mon->owner, _PT_PTHREAD_SELF()));
     rv = pthread_mutex_unlock(&mon->lock);
     PR_ASSERT(0 == rv);
 #endif
@@ -606,7 +606,7 @@ PR_IMPLEMENT(void) PR_AssertCurrentThreadInMonitor(PRMonitor *mon)
 
 PR_IMPLEMENT(void) PR_EnterMonitor(PRMonitor *mon)
 {
-    pthread_t self = pthread_self();
+    pthread_t self = _PT_PTHREAD_SELF();
     PRIntn rv;
 
     PR_ASSERT(mon != NULL);
@@ -614,7 +614,7 @@ PR_IMPLEMENT(void) PR_EnterMonitor(PRMonitor *mon)
     PR_ASSERT(0 == rv);
     if (mon->entryCount != 0)
     {
-        if (pthread_equal(mon->owner, self)) {
+        if (_PT_PTHREAD_SELF_EQUAL(mon->owner, self)) {
             goto done;
         }
         while (mon->entryCount != 0)
@@ -636,7 +636,7 @@ done:
 
 PR_IMPLEMENT(PRStatus) PR_ExitMonitor(PRMonitor *mon)
 {
-    pthread_t self = pthread_self();
+    pthread_t self = _PT_PTHREAD_SELF();
     PRIntn rv;
     PRBool notifyEntryWaiter = PR_FALSE;
     PRIntn notifyTimes = 0;
@@ -646,8 +646,8 @@ PR_IMPLEMENT(PRStatus) PR_ExitMonitor(PRMonitor *mon)
     PR_ASSERT(0 == rv);
     /* the entries should be > 0 and we'd better be the owner */
     PR_ASSERT(mon->entryCount > 0);
-    PR_ASSERT(pthread_equal(mon->owner, self));
-    if (mon->entryCount == 0 || !pthread_equal(mon->owner, self))
+    PR_ASSERT(_PT_PTHREAD_SELF_EQUAL(mon->owner, self));
+    if (mon->entryCount == 0 || !_PT_PTHREAD_SELF_EQUAL(mon->owner, self))
     {
         rv = pthread_mutex_unlock(&mon->lock);
         PR_ASSERT(0 == rv);
@@ -695,7 +695,7 @@ PR_IMPLEMENT(PRStatus) PR_Wait(PRMonitor *mon, PRIntervalTime timeout)
     /* the entries better be positive */
     PR_ASSERT(mon->entryCount > 0);
     /* and it better be owned by us */
-    PR_ASSERT(pthread_equal(mon->owner, pthread_self()));
+    PR_ASSERT(_PT_PTHREAD_SELF_EQUAL(mon->owner, _PT_PTHREAD_SELF()));
 
     /* tuck these away 'till later */
     saved_entries = mon->entryCount;
@@ -1208,7 +1208,7 @@ PR_IMPLEMENT(PRStatus) PRP_TryLock(PRLock *lock)
     {
         PR_ASSERT(PR_FALSE == lock->locked);
         lock->locked = PR_TRUE;
-        lock->owner = pthread_self();
+        lock->owner = _PT_PTHREAD_SELF();
     }
     /* XXX set error code? */
     return (0 == rv) ? PR_SUCCESS : PR_FAILURE;

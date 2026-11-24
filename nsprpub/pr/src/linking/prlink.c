@@ -5,6 +5,18 @@
 
 #include "primpl.h"
 
+/*
+ * MorphOS: the everything-static build has no dynamic linker to open the
+ * executable with.  _PR_InitLinker calls dlopen(0, RTLD_LAZY) for USE_DLFCN
+ * and calls abort() when it fails, which killed the engine inside
+ * NS_LogInit -> _PR_ImplicitInitialization -> _PR_InitLinker.  The platform
+ * header defines HAVE_DLL/USE_DLFCN; take the documented NO_DLOPEN_NULL
+ * path (h = NULL) instead of opening the null name.
+ */
+#if defined(XP_MORPHOS) && !defined(NO_DLOPEN_NULL)
+#define NO_DLOPEN_NULL 1
+#endif
+
 #include <string.h>
 
 #ifdef XP_UNIX

@@ -28,6 +28,9 @@
 #include <sys/uio.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#if defined(MORPHOS)
+#include <clib/socket_protos.h>  /* CloseSocket() */
+#endif
 #if defined(DARWIN)
 #include <sys/utsname.h> /* for uname */
 #endif
@@ -192,7 +195,7 @@ static PRBool _pr_ipv6_v6only_on_by_default;
     || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
     || defined(FREEBSD) || defined(NETBSD) || defined(OPENBSD) \
     || defined(BSDI) || defined(NTO) || defined(DARWIN) \
-    || defined(UNIXWARE) || defined(RISCOS)
+    || defined(UNIXWARE) || defined(RISCOS) || defined(MORPHOS)
 #define _PRSelectFdSetArg_t fd_set *
 #else
 #error "Cannot determine architecture"
@@ -289,6 +292,9 @@ static PRBool IsValidNetAddrLen(const PRNetAddr *addr, PRInt32 addr_len)
 #if defined(HAVE_SOCKLEN_T) \
     || (defined(__GLIBC__) && __GLIBC__ >= 2)
 typedef socklen_t pt_SockLen;
+#elif defined(MORPHOS)
+/* libnix prototypes the socket length arguments as LONG *. */
+typedef LONG pt_SockLen;
 #elif (defined(AIX) && !defined(AIX4_1))
 typedef PRSize pt_SockLen;
 #else
@@ -1317,7 +1323,26 @@ static PRStatus pt_Close(PRFileDesc *fd)
 
     if (_PR_FILEDESC_OPEN == fd->secret->state)
     {
+#if defined(MORPHOS)
+        /* libnix close() cannot release a bsdsocket descriptor: it resolves
+         * through libnix's own table, so it either fails with EBADF (leaking
+         * the socket) or closes an unrelated libnix file with the same
+         * number.  The pipe is a TCP pair here too. */
+        PRIntn closeRv;
+        if ((PR_GetTCPMethods() == fd->methods) ||
+            (PR_GetUDPMethods() == fd->methods) ||
+            (PR_GetPipeMethods() == fd->methods)) {
+            closeRv = CloseSocket(fd->secret->md.osfd) ? -1 : 0;
+            if (closeRv == -1) {
+                errno = (int)Errno();
+            }
+        } else {
+            closeRv = (PRIntn)close(fd->secret->md.osfd);
+        }
+        if (-1 == closeRv)
+#else
         if (-1 == close(fd->secret->md.osfd))
+#endif
         {
             pt_MapError(_PR_MD_MAP_CLOSE_ERROR, errno);
             return PR_FAILURE;
@@ -3363,8 +3388,19 @@ static PRIOMethods _pr_file_methods = {
 static PRIOMethods _pr_pipe_methods = {
     PR_DESC_PIPE,
     pt_Close,
+#if defined(MORPHOS)
+    /* pipe() is emulated with a connected loopback TCP pair
+     * (mfbt/MorphOSCompat.c, MakeLoopbackPair), so both descriptors belong to
+     * bsdsocket.library.  libnix's read()/write() only resolve descriptors
+     * through libnix's own fd table and fail with EBADF, which is why the
+     * pollable events (the PR_CreatePipe users) never worked.  Reuse the
+     * socket methods NSPR already has: they call recv()/send(). */
+    pt_SocketRead,
+    pt_SocketWrite,
+#else
     pt_Read,
     pt_Write,
+#endif
     pt_Available_s,
     pt_Available64_s,
     pt_Synch,
@@ -3524,7 +3560,8 @@ static PRIOMethods _pr_socketpollfd_methods = {
     || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
     || defined(AIX) || defined(FREEBSD) || defined(NETBSD) \
     || defined(OPENBSD) || defined(BSDI) || defined(NTO) \
-    || defined(DARWIN) || defined(UNIXWARE) || defined(RISCOS)
+    || defined(DARWIN) || defined(UNIXWARE) || defined(RISCOS) \
+    || defined(MORPHOS)
 #define _PR_FCNTL_FLAGS O_NONBLOCK
 #else
 #error "Can't determine architecture"
@@ -3536,6 +3573,16 @@ static PRIOMethods _pr_socketpollfd_methods = {
 static void pt_MakeFdNonblock(PRIntn osfd)
 {
     PRIntn flags;
+#if defined(MORPHOS)
+    /* libnix's fcntl() resolves descriptors through libnix's fd table and
+     * returns EBADF for every bsdsocket descriptor, so every NSPR socket (and
+     * the emulated pipe) stayed blocking while NSPR believed otherwise.  All
+     * descriptors this function sees on MorphOS are bsdsocket descriptors. */
+    PRIntn one = 1;
+    if (ioctl(osfd, FIONBIO, &one) == 0) {
+        return;
+    }
+#endif
     flags = fcntl(osfd, F_GETFL, 0);
     flags |= _PR_FCNTL_FLAGS;
     (void)fcntl(osfd, F_SETFL, flags);
@@ -3612,6 +3659,13 @@ static PRFileDesc *pt_SetMethods(
             case PR_DESC_PIPE:
                 fd->methods = PR_GetPipeMethods();
                 pt_MakeFdNonblock(osfd);
+#if defined(MORPHOS)
+                /* The pipe is a socket pair, just switched to non-blocking
+                 * above; NSPR must agree or PR_Read on an empty pipe blocks
+                 * instead of returning PR_WOULD_BLOCK_ERROR (which is what
+                 * PollableEvent::Clear expects). */
+                fd->secret->nonblocking = PR_TRUE;
+#endif
                 break;
             default:
                 break;
@@ -4764,10 +4818,17 @@ PR_IMPLEMENT(PRStatus) PR_NewTCPSocketPair(PRFileDesc *fds[2])
         return PR_FAILURE;
     }
 
+#if defined(MORPHOS)
+    /* bsdsocket.library has no AF_UNIX socketpair(); TCP socket pairs are unsupported here. */
+    (void)osfd;
+    PR_SetError(PR_NOT_IMPLEMENTED_ERROR, 0);
+    return PR_FAILURE;
+#else
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, osfd) == -1) {
         pt_MapError(_PR_MD_MAP_SOCKETPAIR_ERROR, errno);
         return PR_FAILURE;
     }
+#endif
 
     fds[0] = pt_SetMethods(osfd[0], PR_DESC_SOCKET_TCP, PR_FALSE, PR_FALSE);
     if (fds[0] == NULL) {

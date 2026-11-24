@@ -20,6 +20,13 @@
 #include <string.h>
 #include <signal.h>
 #include <dlfcn.h>
+#if defined(MORPHOS)
+#include <clib/socket_protos.h>  /* SetErrnoPtr() */
+#if !defined(_GNU_SOURCE)
+/* The SDK gates this matching declaration on _GNU_SOURCE. */
+extern int pthread_setname_np(pthread_t thread, const char *name);
+#endif
+#endif
 
 #if defined(OPENBSD) || defined(FREEBSD) || defined(DRAGONFLY)
 #include <pthread_np.h>
@@ -124,6 +131,13 @@ static void *_pt_root(void *arg)
     PRThread *thred = (PRThread*)arg;
     PRBool detached = (thred->state & PT_THREAD_DETACHED) ? PR_TRUE : PR_FALSE;
     pthread_t id = pthread_self();
+#if defined(MORPHOS)
+    /* bsdsocket.library keeps a per-task errno; point it at this thread's
+     * libc errno so send/recv/connect/accept/select failures are visible to
+     * NSPR's error mapping.  libnix's errno is per-thread, so every NSPR
+     * thread has to do this for itself. */
+    SetErrnoPtr(&errno, sizeof(errno));
+#endif
 #ifdef _PR_NICE_PRIORITY_SCHEDULING
     pid_t tid;
 #endif
@@ -361,6 +375,19 @@ static PRThread* _PR_CreateThread(
     /*
      * If stackSize is 0, we use the default pthread stack size.
      */
+#if defined(MORPHOS)
+    /*
+     * On MorphOS the pthread default is not a small constant: libnix
+     * pthread_attr_init() copies the creating task's PPC and 68k stack sizes,
+     * so leaving the attribute alone would give every default worker the
+     * 16 MiB of the browser main task.  Apply the platform size from
+     * md/_morphos.h instead; explicit requests pass through unchanged.
+     * pthread_attr_setstacksize() below rewrites only the PPC field, so the
+     * 68k field keeps the inherited value (16 KiB unless a launcher ran
+     * "Stack <n>").
+     */
+    stackSize = _MD_THREAD_STACK_SIZE(stackSize);
+#endif
     if (stackSize)
     {
 #ifdef _MD_MINIMUM_STACK_SIZE
@@ -915,6 +942,10 @@ static void _pt_thread_death_internal(void *arg, PRBool callDestructors)
 void _PR_InitThreads(
     PRThreadType type, PRThreadPriority priority, PRUintn maxPTDs)
 {
+#if defined(MORPHOS)
+    /* Same binding for the main/primordial thread. */
+    SetErrnoPtr(&errno, sizeof(errno));
+#endif
     int rv;
     PRThread *thred;
 
@@ -1414,7 +1445,7 @@ static void suspend_signal_handler(PRIntn sig)
     {
 #if !defined(FREEBSD) && !defined(NETBSD) && !defined(OPENBSD) \
     && !defined(BSDI) && !defined(UNIXWARE) \
-    && !defined(DARWIN) && !defined(RISCOS)
+    && !defined(DARWIN) && !defined(RISCOS) && !defined(MORPHOS)
         PRIntn rv;
         sigwait(&sigwait_set, &rv);
 #endif
@@ -1688,13 +1719,24 @@ PR_IMPLEMENT(PRStatus) PR_SetCurrentThreadName(const char *name)
     int (*dynamic_pthread_setname_np)(pthread_t, const char*);
 #endif
 
+#if defined(MORPHOS)
+    /* libnix can name its managed workers, but not registered foreign tasks. */
+    if (thread->state & (PT_THREAD_PRIMORD | PT_THREAD_FOREIGN)) {
+        return PR_SUCCESS;
+    }
+    dynamic_pthread_setname_np = pthread_setname_np;
+#else
     *(void**)(&dynamic_pthread_setname_np) =
         dlsym(RTLD_DEFAULT, "pthread_setname_np");
     if (!dynamic_pthread_setname_np) {
         return PR_SUCCESS;
     }
+#endif
 
-#if defined(DARWIN)
+#if defined(MORPHOS)
+    /* libnix owns a 64-byte task-name buffer, including the terminator. */
+#define SETNAME_LENGTH_CONSTRAINT 63
+#elif defined(DARWIN)
     /* Mac OS X has a length limit of 63 characters, but there is no API
      * exposing it.
      */
