@@ -21,6 +21,10 @@
 #define USEPIPE 1
 #endif
 
+#ifdef XP_MORPHOS
+static PRThread* sPeOwnerThread;
+#endif
+
 using namespace mozilla::net;
 
 namespace mozilla {
@@ -217,6 +221,26 @@ PollableEvent::PollableEvent()
   if (mReadFD && mWriteFD) {
     // prime the system to deal with races invovled in [dc]tor cycle
     SOCKET_LOG(("PollableEvent() ctor ok\n"));
+#ifdef XP_MORPHOS
+    sPeOwnerThread = PR_GetCurrentThread();
+    int wakeBit = MorphOSWakeInstall();
+    MorphOSTrace("pe-ctor rd=%d wr=%d owner=%p wakebit=%d",
+                 (int)PR_FileDesc2NativeHandle(mReadFD),
+                 (int)PR_FileDesc2NativeHandle(mWriteFD), (void*)sPeOwnerThread,
+                 wakeBit);
+    if (wakeBit < 0) {
+      /* Without a wakeup bit Signal() cannot reach this task.  Leave the
+       * event invalid so the transport uses its timed poll instead of
+       * blocking forever on a wake that never comes. */
+      MorphOSTrace("pe-ctor: no signal bit, dropping the event");
+      PR_Close(mWriteFD);
+      PR_Close(mReadFD);
+      mWriteFD = nullptr;
+      mReadFD = nullptr;
+    }
+#endif
+  }
+  if (mReadFD && mWriteFD) {
     mSignaled = true;
     PR_Write(mWriteFD, "I", 1);
   }
@@ -269,12 +293,23 @@ PollableEvent::Signal()
   // To wake up the poll writing once is enough, but for Windows that can cause
   // hangs so we will write for every event.
   // For non-Windows systems it is enough to write just once.
+#ifndef XP_MORPHOS
+  // MorphOS consumes the wakeup in select() (exec signal), so Clear() is not
+  // guaranteed to run and this flag cannot gate the signal.
   if (mSignaled) {
     return true;
   }
 #endif
+#endif
 
   mSignaled = true;
+#ifdef XP_MORPHOS
+  // bsdsocket descriptors belong to the task that created them, so the
+  // write end is only valid on the socket thread.  Wake that task with an
+  // exec signal instead; select() waits on it there.
+  MorphOSWakeSignal();
+  return true;
+#endif
   int32_t status = PR_Write(mWriteFD, "M", 1);
   SOCKET_LOG(("PollableEvent::Signal PR_Write %d\n", status));
   if (status != 1) {

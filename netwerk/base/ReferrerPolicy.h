@@ -20,6 +20,7 @@ enum ReferrerPolicy {
 
   /* spec tokens: default no-referrer-when-downgrade */
   RP_No_Referrer_When_Downgrade  = nsIHttpChannel::REFERRER_POLICY_NO_REFERRER_WHEN_DOWNGRADE,
+  // Legacy explicit-policy alias. Unspecified loads must use RP_Unset.
   RP_Default                     = nsIHttpChannel::REFERRER_POLICY_DEFAULT,
 
   /* spec tokens: origin-when-cross-origin */

@@ -42,6 +42,11 @@
 #include "mozilla/net/NeckoCommon.h"
 #include <algorithm>
 
+#ifdef XP_MORPHOS
+#include "prerror.h"
+#include <stdio.h>
+#endif
+
 using namespace mozilla;
 using namespace mozilla::net;
 
@@ -1132,6 +1137,11 @@ nsCacheService::Init()
     rv = NS_NewNamedThread("Cache I/O",
                            getter_AddRefs(mCacheIOThread));
     if (NS_FAILED(rv)) {
+#ifdef XP_MORPHOS
+        fprintf(stderr,
+                "MorphOS cache I/O thread creation failed: rv=0x%08x, NSPR=%ld, OS=%ld\n",
+                unsigned(rv), long(PR_GetError()), long(PR_GetOSError()));
+#endif
         NS_RUNTIMEABORT("Can't create cache IO thread");
     }
 

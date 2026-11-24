@@ -923,6 +923,25 @@ nsSocketTransportService::Run()
     psm::StopSSLServerCertVerificationThreads();
 
     SOCKET_LOG(("STS thread exit\n"));
+
+#ifdef XP_MORPHOS
+    {
+      MutexAutoLock lock(mLock);
+      // Destroy the pollable event here, on the task that created its
+      // sockets: bsdsocket descriptors are per task, so the destructor on the
+      // main thread would close unrelated numbers (or the next event's pipe).
+      // Signal() callers hold mLock, so nothing can be using it now.
+      mPollableEvent = nullptr;
+      if (mPollList) {
+        mPollList[0].fd = nullptr;
+      }
+      // Drop the wakeup target while we are still the transport task: the
+      // Task struct is freed when this thread returns, and Signal() must not
+      // be called on it afterwards.
+      MorphOSWakeUninstall();
+    }
+#endif
+
     return NS_OK;
 }
 

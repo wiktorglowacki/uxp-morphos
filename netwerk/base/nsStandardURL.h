@@ -165,7 +165,7 @@ protected:
                            const nsACString& newRef,
                            nsIURI** aClone);
     // Helper method that copies member variables from the source StandardURL
-    // if copyCached = true, it will also copy mFile and mHostA
+    // if copyCached = true, it will also copy mFile
     nsresult CopyMembers(nsStandardURL * source, RefHandlingEnum mode,
                          const nsACString& newRef,
                          bool copyCached = false);
@@ -187,7 +187,14 @@ private:
     static bool     IsValidOfBase(unsigned char c, const uint32_t base);
     static nsresult ParseIPv4Number(nsCString &input, uint32_t &number);
     static nsresult NormalizeIPv4(const nsCSubstring &host, nsCString &result);
+    static nsresult NormalizeIPv6(const nsCSubstring &host, nsCString &result);
     nsresult NormalizeIDN(const nsCSubstring &host, nsCString &result);
+    static bool EnsureIDNService();
+    // Recomputes mDisplayHost from the host in mSpec. Call after every
+    // change of the host, before the URL is handed out.
+    void     UpdateDisplayHost();
+    // The spec with the display host put in place of the ASCII host.
+    void     DisplaySpecUpTo(uint32_t aEnd, nsACString &aResult);
     void     CoalescePath(netCoalesceFlags coalesceFlag, char *path);
 
     uint32_t AppendSegmentToBuf(char *, uint32_t, const char *,
@@ -283,7 +290,12 @@ protected:
     nsCOMPtr<nsIFile>      mFile;  // cached result for nsIFileURL::GetFile
     
 private:
-    char                  *mHostA; // cached result for nsIURI::GetHostA
+    // The host in UTF-8 as nsIURI::GetDisplayHost returns it. Empty when it
+    // is the same as the host in mSpec, which is always ASCII (punycode for an
+    // internationalized name). Not a lazy cache: it is set when the host is
+    // set, so getters never write to the object (URLs are read on several
+    // threads).
+    nsCString              mDisplayHost;
 
     enum {
         eEncoding_Unknown,
@@ -291,7 +303,6 @@ private:
         eEncoding_UTF8
     };
 
-    uint32_t mHostEncoding    : 2; // eEncoding_xxx
     uint32_t mSpecEncoding    : 2; // eEncoding_xxx
     uint32_t mURLType         : 2; // nsIStandardURL::URLTYPE_xxx
     uint32_t mMutable         : 1; // nsIStandardURL::mutable
@@ -304,6 +315,7 @@ private:
     static bool                         gInitialized;
     static bool                         gEscapeUTF8;
     static bool                         gAlwaysEncodeInUTF8;
+    static bool                         gPunycodeHost;
     static bool                         gEncodeQueryInUTF8;
 
 public:

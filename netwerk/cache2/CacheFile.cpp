@@ -335,6 +335,19 @@ CacheFile::OnChunkRead(nsresult aResult, CacheFileChunk *aChunk)
   LOG(("CacheFile::OnChunkRead() [this=%p, rv=0x%08x, chunk=%p, idx=%u]",
        this, aResult, aChunk, index));
 
+  if (aChunk->mDiscardedChunk) {
+    // We discard only unused chunks, so it must still be unused when the
+    // asynchronous read finishes.
+    MOZ_ASSERT(aChunk->mRefCnt == 2);
+    aChunk->mActiveChunk = false;
+    ReleaseOutsideLock(
+      RefPtr<CacheFileChunkListener>(aChunk->mFile.forget()).forget());
+
+    DebugOnly<bool> removed = mDiscardedChunks.RemoveElement(aChunk);
+    MOZ_ASSERT(removed);
+    return NS_OK;
+  }
+
   if (NS_FAILED(aResult)) {
     SetError(aResult);
   }
@@ -367,6 +380,19 @@ CacheFile::OnChunkWritten(nsresult aResult, CacheFileChunk *aChunk)
   MOZ_ASSERT(!mMemoryOnly);
   MOZ_ASSERT(!mOpeningFile);
   MOZ_ASSERT(mHandle);
+
+  if (aChunk->mDiscardedChunk) {
+    // We discard only unused chunks, so it must still be unused when the
+    // asynchronous write finishes.
+    MOZ_ASSERT(aChunk->mRefCnt == 2);
+    aChunk->mActiveChunk = false;
+    ReleaseOutsideLock(
+      RefPtr<CacheFileChunkListener>(aChunk->mFile.forget()).forget());
+
+    DebugOnly<bool> removed = mDiscardedChunks.RemoveElement(aChunk);
+    MOZ_ASSERT(removed);
+    return NS_OK;
+  }
 
   if (NS_FAILED(aResult)) {
     SetError(aResult);
@@ -877,6 +903,12 @@ CacheFile::OpenOutputStream(CacheOutputCloseListener *aCloseListener, nsIOutputS
     return NS_ERROR_NOT_AVAILABLE;
   }
 
+  if (NS_FAILED(mStatus)) {
+    LOG(("CacheFile::OpenOutputStream() - CacheFile is in a failure state "
+         "[this=%p, status=0x%08x]", this, mStatus));
+    return mStatus;
+  }
+
   // Fail if there is any input stream opened for alternative data
   for (uint32_t i = 0; i < mInputs.Length(); ++i) {
     if (mInputs[i]->IsAlternativeData()) {
@@ -890,7 +922,7 @@ CacheFile::OpenOutputStream(CacheOutputCloseListener *aCloseListener, nsIOutputS
     if (NS_FAILED(rv)) {
       return rv;
     }
-    mMetadata->SetElement(CacheFileUtils::kAltDataKey, nullptr);
+    SetAltMetadata(nullptr);
     mAltDataOffset = -1;
   }
 
@@ -935,6 +967,12 @@ CacheFile::OpenAlternativeOutputStream(CacheOutputCloseListener *aCloseListener,
     return NS_ERROR_NOT_AVAILABLE;
   }
 
+  if (NS_FAILED(mStatus)) {
+    LOG(("CacheFile::OpenAlternativeOutputStream() - CacheFile is in a "
+         "failure state [this=%p, status=0x%08x]", this, mStatus));
+    return mStatus;
+  }
+
   // Fail if there is any input stream opened for alternative data
   for (uint32_t i = 0; i < mInputs.Length(); ++i) {
     if (mInputs[i]->IsAlternativeData()) {
@@ -955,12 +993,8 @@ CacheFile::OpenAlternativeOutputStream(CacheOutputCloseListener *aCloseListener,
   nsAutoCString altMetadata;
   CacheFileUtils::BuildAlternativeDataInfo(aAltDataType, mAltDataOffset,
                                            altMetadata);
-  rv = mMetadata->SetElement(CacheFileUtils::kAltDataKey, altMetadata.get());
+  rv = SetAltMetadata(altMetadata.get());
   if (NS_FAILED(rv)) {
-    // Removing element shouldn't fail because it doesn't allocate memory.
-    mMetadata->SetElement(CacheFileUtils::kAltDataKey, nullptr);
-
-    mAltDataOffset = -1;
     return rv;
   }
 
@@ -1116,6 +1150,28 @@ CacheFile::SetElement(const char *aKey, const char *aValue)
 
   PostWriteTimer();
   return mMetadata->SetElement(aKey, aValue);
+}
+
+nsresult
+CacheFile::SetAltMetadata(const char *aAltMetadata)
+{
+  AssertOwnsLock();
+
+  MOZ_ASSERT(mMetadata);
+  NS_ENSURE_TRUE(mMetadata, NS_ERROR_UNEXPECTED);
+
+  // Alternate data can span several asynchronously written chunks.  Schedule
+  // its metadata write before cache-memory flushing can release the entry.
+  PostWriteTimer();
+
+  nsresult rv =
+    mMetadata->SetElement(CacheFileUtils::kAltDataKey, aAltMetadata);
+  if (NS_FAILED(rv)) {
+    // Removing the element cannot allocate and therefore should not fail.
+    mMetadata->SetElement(CacheFileUtils::kAltDataKey, nullptr);
+    mAltDataOffset = -1;
+  }
+  return rv;
 }
 
 nsresult
@@ -1800,56 +1856,106 @@ CacheFile::Truncate(int64_t aOffset)
 {
   AssertOwnsLock();
 
+  // Mozilla bug 1343916, with the 1368887/1378083 lifetime follow-ups.
+  LOG(("CacheFile::Truncate() [this=%p, offset=%lld]", this,
+       static_cast<long long>(aOffset)));
+
   nsresult rv;
 
-  MOZ_ASSERT(aOffset <= mDataSize);
+  // Only the alternate-data boundary is supported.  Other offsets would also
+  // need to reposition existing input streams.
+  MOZ_ASSERT(aOffset == mAltDataOffset,
+             "Truncating normal data not implemented");
   MOZ_ASSERT(mReady);
+  MOZ_ASSERT(!mOutput);
 
   uint32_t lastChunk = 0;
-
-  if (aOffset > 0) {
+  if (mDataSize > 0) {
     lastChunk = (mDataSize - 1) / kChunkSize;
   }
 
-  uint32_t bytesInLastChunk = aOffset - lastChunk * kChunkSize;
+  uint32_t newLastChunk = 0;
+  if (aOffset > 0) {
+    newLastChunk = (aOffset - 1) / kChunkSize;
+  }
 
+  uint32_t bytesInNewLastChunk = aOffset - newLastChunk * kChunkSize;
+
+  // Drop inactive chunks beyond the new end.
   for (auto iter = mCachedChunks.Iter(); !iter.Done(); iter.Next()) {
     uint32_t idx = iter.Key();
 
-    if (idx > lastChunk) {
-      // This is unused chunk, simply remove it.
+    if (idx > newLastChunk) {
       iter.Remove();
-      continue;
-    }
-
-    if (idx == lastChunk) {
-      RefPtr<CacheFileChunk>& chunk = iter.Data();
-
-      rv = chunk->Truncate(bytesInLastChunk);
-      if (NS_FAILED(rv)) {
-        return rv;
-      }
     }
   }
 
+  // A normal-data reader can hold the first all-alt-data chunk at a boundary.
+  int64_t maxInputChunk = -1;
+  for (uint32_t i = 0; i < mInputs.Length(); ++i) {
+    int64_t inputChunk = mInputs[i]->GetChunkIdx();
+    if (maxInputChunk < inputChunk) {
+      maxInputChunk = inputChunk;
+    }
+    MOZ_RELEASE_ASSERT(mInputs[i]->GetPosition() <= aOffset);
+  }
+
+  MOZ_RELEASE_ASSERT(maxInputChunk <= newLastChunk + 1);
+  if (maxInputChunk == newLastChunk + 1) {
+    MOZ_RELEASE_ASSERT(bytesInNewLastChunk == kChunkSize);
+    newLastChunk++;
+    bytesInNewLastChunk = 0;
+  }
+
+  // Discard active chunks beyond the new end.  Their asynchronous callbacks
+  // recognize mDiscardedChunk and release them without touching metadata.
   for (auto iter = mChunks.Iter(); !iter.Done(); iter.Next()) {
     uint32_t idx = iter.Key();
-    RefPtr<CacheFileChunk>& chunk = iter.Data();
 
-    if (idx > lastChunk) {
+    if (idx > newLastChunk) {
+      RefPtr<CacheFileChunk>& chunk = iter.Data();
+      if (HaveChunkListeners(idx)) {
+        NotifyChunkListeners(idx, NS_ERROR_NOT_AVAILABLE, chunk);
+      }
       chunk->mDiscardedChunk = true;
       mDiscardedChunks.AppendElement(chunk);
       iter.Remove();
-      continue;
+    }
+  }
+
+  for (uint32_t i = lastChunk; i > newLastChunk; --i) {
+    mMetadata->RemoveHash(i);
+  }
+
+  if (bytesInNewLastChunk != kChunkSize) {
+    RefPtr<CacheFileChunk> chunk;
+    if (!mChunks.Get(newLastChunk, getter_AddRefs(chunk)) &&
+        !mCachedChunks.Get(newLastChunk, getter_AddRefs(chunk))) {
+      // Load the boundary chunk so its truncated hash can be persisted.
+      MOZ_ASSERT(!mMemoryOnly);
+      MOZ_ASSERT(mHandle);
+
+      rv = GetChunkLocked(newLastChunk, PRELOADER, nullptr,
+                          getter_AddRefs(chunk));
+      NS_ENSURE_SUCCESS(rv, rv);
+      MOZ_ASSERT(!chunk);
+
+      if (!mChunks.Get(newLastChunk, getter_AddRefs(chunk))) {
+        return NS_ERROR_UNEXPECTED;
+      }
     }
 
-    if (idx == lastChunk) {
-      RefPtr<CacheFileChunk>& chunk = iter.Data();
+    // Cached chunks have no mFile; the CacheFile lock is already held here.
+    rv = chunk->mStatus;
+    NS_ENSURE_SUCCESS(rv, rv);
 
-      rv = chunk->Truncate(bytesInLastChunk);
-      if (NS_FAILED(rv)) {
-        return rv;
-      }
+    rv = chunk->Truncate(bytesInNewLastChunk);
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    // A pending read was marked dirty by Truncate() and updates the hash when
+    // its rewritten chunk completes.
+    if (chunk->IsReady()) {
+      mMetadata->SetHash(newLastChunk, chunk->Hash());
     }
   }
 

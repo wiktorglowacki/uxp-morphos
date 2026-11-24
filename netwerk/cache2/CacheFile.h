@@ -162,6 +162,7 @@ private:
   // CleanUpCachedChunks().
   int64_t  BytesFromChunk(uint32_t aIndex, bool aAlternativeData);
   nsresult Truncate(int64_t aOffset);
+  nsresult SetAltMetadata(const char *aAltMetadata);
 
   nsresult RemoveInput(CacheFileInputStream *aInput, nsresult aStatus);
   nsresult RemoveOutput(CacheFileOutputStream *aOutput, nsresult aStatus);

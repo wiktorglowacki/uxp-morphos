@@ -285,6 +285,8 @@ public:
   static bool RecordMatchesLoadContextInfo(CacheIndexRecordWrapper *aRec,
                                            nsILoadContextInfo *aInfo)
   {
+    MOZ_ASSERT(aInfo);
+
     if (!aInfo->IsPrivate() &&
         GetOriginAttrsHash(*aInfo->OriginAttributesPtr()) == aRec->Get()->mOriginAttrsHash &&
         aInfo->IsAnonymous() == !!(aRec->Get()->mFlags & kAnonymousMask)) {
@@ -684,7 +686,7 @@ public:
   static nsresult GetCacheSize(uint32_t *_retval);
 
   // Synchronously returns the disk occupation and number of entries per-context.
-  // Callable on any thread.
+  // Callable on any thread. A null aInfo selects all load contexts.
   static nsresult GetCacheStats(nsILoadContextInfo *aInfo, uint32_t *aSize, uint32_t *aCount);
 
   // Asynchronously gets the disk cache size, used for display in the UI.

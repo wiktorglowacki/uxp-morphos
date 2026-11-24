@@ -28,7 +28,18 @@ net_GetURLSpecFromActualFile(nsIFile *aFile, nsACString &result)
         CopyUTF16toUTF8(path, ePath);
     else
         ePath = nativePath;
-    
+
+#if defined(XP_MORPHOS)
+    /* MorphOS native paths are DOS-style (XFER:dir/file) and have no leading
+     * '/', but a file URL needs an absolute path: without it the volume name
+     * becomes the host ("file://XFER:stage31/omni.ja" is host XFER, port
+     * stage31).  The path is un-slashed again in nsLocalFileUnix so file URLs
+     * round-trip to the same file. */
+    if (!ePath.IsEmpty() && ePath.First() != '/') {
+        ePath.Insert('/', 0);
+    }
+#endif
+
     nsAutoCString escPath;
     NS_NAMED_LITERAL_CSTRING(prefix, "file://");
         

@@ -42,6 +42,7 @@ nsIIDNService *nsStandardURL::gIDN = nullptr;
 bool nsStandardURL::gInitialized = false;
 bool nsStandardURL::gEscapeUTF8 = true;
 bool nsStandardURL::gAlwaysEncodeInUTF8 = true;
+bool nsStandardURL::gPunycodeHost = false;
 char nsStandardURL::gHostLimitDigits[] = { '/', '\\', '?', '#', 0 };
 
 //
@@ -252,8 +253,6 @@ static PRCList gAllURLs;
 nsStandardURL::nsStandardURL(bool aSupportsFileURL, bool aTrackURL)
     : mDefaultPort(-1)
     , mPort(-1)
-    , mHostA(nullptr)
-    , mHostEncoding(eEncoding_ASCII)
     , mSpecEncoding(eEncoding_Unknown)
     , mURLType(URLTYPE_STANDARD)
     , mMutable(true)
@@ -285,9 +284,6 @@ nsStandardURL::~nsStandardURL()
 {
     LOG(("Destroying nsStandardURL @%p\n", this));
 
-    if (mHostA) {
-        free(mHostA);
-    }
 #ifdef DEBUG_DUMP_URLS_AT_SHUTDOWN
     if (NS_IsMainThread()) {
         if (!PR_CLIST_IS_EMPTY(&mDebugCList)) {
@@ -368,6 +364,16 @@ nsStandardURL::InitGlobalObjects()
         PrefsChanged(prefBranch, nullptr);
     }
 
+    // Read once: the value decides what .spec returns, and URIs are hashed
+    // by their spec (nsURIHashKey), so it must not change while URIs exist.
+    // The first nsStandardURL is created while XPCOM starts (the chrome
+    // registry resolves the manifest lines), before the profile's prefs.js
+    // and user.js are read, so this is always the default from all.js: a
+    // profile cannot change it, with or without a restart.  Deliberately not
+    // read again at profile-do-change: URIs created before it would differ.
+    gPunycodeHost =
+        Preferences::GetBool("network.standard-url.punycode-host", false);
+
 #ifdef DEBUG_DUMP_URLS_AT_SHUTDOWN
     PR_INIT_CLIST(&gAllURLs);
 #endif
@@ -404,7 +410,7 @@ nsStandardURL::Clear()
     mUsername.Reset();
     mPassword.Reset();
     mHost.Reset();
-    mHostEncoding = eEncoding_ASCII;
+    mDisplayHost.Truncate();
 
     mPath.Reset();
     mFilepath.Reset();
@@ -423,10 +429,6 @@ nsStandardURL::InvalidateCache(bool invalidateCachedFile)
 {
     if (invalidateCachedFile)
         mFile = nullptr;
-    if (mHostA) {
-        free(mHostA);
-        mHostA = nullptr;
-    }
     mSpecEncoding = eEncoding_Unknown;
 }
 
@@ -555,6 +557,105 @@ nsStandardURL::NormalizeIPv4(const nsCSubstring &host, nsCString &result)
     return NS_OK;
 }
 
+// IPv6 parser and serializer: https://url.spec.whatwg.org/#concept-ipv6-parser
+// and #concept-ipv6-serializer. |host| is the bracketed literal; anything
+// net_IsValidIPv6Addr() rejects is left alone (and refused later).
+/* static */ nsresult
+nsStandardURL::NormalizeIPv6(const nsCSubstring &host, nsCString &result)
+{
+    if (host.Length() < 2 || host.First() != '[' || host.Last() != ']' ||
+        !net_IsValidIPv6Addr(host.BeginReading() + 1, host.Length() - 2)) {
+        return NS_ERROR_FAILURE;
+    }
+
+    uint16_t pieces[8] = { 0 };
+    int32_t compress = -1;
+    uint32_t n = 0;
+    const char *p = host.BeginReading() + 1;
+    const char *end = host.EndReading() - 1;
+    while (p < end && n < 8) {
+        if (*p == ':') {            // the second colon of "::"
+            compress = n;
+            ++p;
+            continue;
+        }
+        const char *q = p;
+        uint32_t value = 0;
+        while (q < end && IsValidOfBase(*q, 16)) {
+            value = value * 16 + (*q <= '9' ? *q - '0' : (*q | 0x20) - 'a' + 10);
+            ++q;
+        }
+        if (q < end && *q == '.') { // dotted IPv4 tail, already validated
+            uint32_t octets[4] = { 0 }, i = 0;
+            for (; p < end; ++p) {
+                if (*p == '.') {
+                    if (++i > 3) {
+                        return NS_ERROR_FAILURE;
+                    }
+                } else {
+                    octets[i] = octets[i] * 10 + (*p - '0');
+                }
+            }
+            if (i != 3 || n > 6) {
+                return NS_ERROR_FAILURE;
+            }
+            pieces[n++] = (octets[0] << 8) | octets[1];
+            pieces[n++] = (octets[2] << 8) | octets[3];
+            break;
+        }
+        pieces[n++] = value;
+        p = q;
+        if (p < end) {
+            ++p;                    // the colon after a piece
+        }
+    }
+
+    if (compress >= 0) {
+        uint32_t tail = n - compress;
+        memmove(&pieces[8 - tail], &pieces[compress], tail * sizeof(pieces[0]));
+        for (uint32_t i = compress; i < 8 - tail; ++i) {
+            pieces[i] = 0;
+        }
+    } else if (n != 8) {
+        return NS_ERROR_FAILURE;
+    }
+
+    // Compress the first longest run of two or more zero pieces.
+    int32_t best = -1;
+    uint32_t bestLen = 1;
+    for (uint32_t i = 0; i < 8; ) {
+        uint32_t j = i;
+        while (j < 8 && pieces[j] == 0) {
+            ++j;
+        }
+        if (j - i > bestLen) {
+            best = i;
+            bestLen = j - i;
+        }
+        i = (j == i) ? i + 1 : j;
+    }
+
+    result.Assign('[');
+    bool ignore0 = false;
+    for (int32_t i = 0; i < 8; ++i) {
+        if (ignore0 && pieces[i] == 0) {
+            continue;
+        }
+        ignore0 = false;
+        if (i == best) {
+            result.Append(i == 0 ? "::" : ":");
+            ignore0 = true;
+            continue;
+        }
+        result.AppendPrintf("%x", pieces[i]);
+        if (i != 7) {
+            result.Append(':');
+        }
+    }
+    result.Append(']');
+    return NS_OK;
+}
+
 /**
  * Returns |true| if |aString| contains only ASCII characters according
  * to our CRT.
@@ -570,27 +671,31 @@ inline bool IsAsciiString(mozilla::Span<const char> aString) {
   return true;
 }
 
-nsresult
-nsStandardURL::NormalizeIDN(const nsCSubstring &host, nsCString &result)
+/* static */ bool
+nsStandardURL::EnsureIDNService()
 {
-    nsresult rv = NS_ERROR_UNEXPECTED;
-    // Clear result even if we bail.
-    result.Truncate();
-    
     if (!gIDN) {
         nsCOMPtr<nsIIDNService> serv(do_GetService(NS_IDNSERVICE_CONTRACTID));
         if (serv) {
             NS_ADDREF(gIDN = serv.get());
         }
     }
-    if (!gIDN) {
+    return !!gIDN;
+}
+
+nsresult
+nsStandardURL::NormalizeIDN(const nsCSubstring &host, nsCString &result)
+{
+    // The result is always ASCII: an internationalized name comes back
+    // normalized and punycode (ACE) encoded. The UTF-8 form for display is
+    // derived from it afterwards, see UpdateDisplayHost().
+
+    // Clear result even if we bail.
+    result.Truncate();
+
+    if (!EnsureIDNService()) {
         return NS_ERROR_UNEXPECTED;
     }
-
-    NS_ASSERTION(mHostEncoding == eEncoding_ASCII, "unexpected default encoding");
-
-    bool isASCII;
-    nsAutoCString normalized;
 
     // If the input is ASCII, and not ACE encoded, then there's no processing
     // needed. This is needed because we want to allow ascii labels longer than
@@ -609,25 +714,59 @@ nsStandardURL::NormalizeIDN(const nsCSubstring &host, nsCString &result)
 
     // Even if it's already ACE, we must still call ConvertUTF8toACE in order
     // for the input normalization to take place.
-    rv = gIDN->ConvertUTF8toACE(host, normalized);
+    nsresult rv = gIDN->ConvertUTF8toACE(host, result);
     if (NS_FAILED(rv)) {
         return rv;
     }
 
-    // If the ASCII representation doesn't contain the xn-- token then we don't
-    // need to call ConvertToDisplayIDN as that would not change anything.
-    if (!StringBeginsWith(normalized, NS_LITERAL_CSTRING("xn--")) &&
-        normalized.Find(NS_LITERAL_CSTRING(".xn--")) == kNotFound) {
-        return NS_OK;
+    // Normalization maps U+FF05 (full-width percent sign) to '%'. A host that
+    // only gains a percent sign that way would be unescaped when its spec is
+    // parsed again ("ex%41mple.com" becomes "example.com"). Such a host was
+    // malformed before bug 945240 and stays so.
+    if (!IsAsciiString(host) && result.FindChar('%') != kNotFound) {
+        result.Truncate();
+        return NS_ERROR_MALFORMED_URI;
     }
-   
-    // Finally, convert to IDN
-    rv = gIDN->ConvertToDisplayIDN(normalized, &isASCII, result);
-    if (NS_SUCCEEDED(rv) && !isASCII) {
-        mHostEncoding = eEncoding_UTF8;
+    return NS_OK;
+}
+
+void
+nsStandardURL::UpdateDisplayHost()
+{
+    mDisplayHost.Truncate();
+    if (mHost.mLen <= 0) {
+        return;
     }
 
-    return rv;
+    // Without an ACE label the host has no other form.
+    const nsDependentCSubstring host = Host();
+    if (!StringBeginsWith(host, NS_LITERAL_CSTRING("xn--")) &&
+        !FindInReadable(NS_LITERAL_CSTRING(".xn--"), host)) {
+        return;
+    }
+
+    if (!EnsureIDNService()) {
+        return;
+    }
+
+    // Gives UTF-8 only for labels that are safe to display, and ASCII when
+    // network.IDN_show_punycode is set.
+    bool isASCII = true;
+    nsAutoCString displayHost;
+    nsresult rv = gIDN->ConvertToDisplayIDN(host, &isASCII, displayHost);
+    if (NS_SUCCEEDED(rv) && !isASCII) {
+        mDisplayHost = displayHost;
+    }
+}
+
+void
+nsStandardURL::DisplaySpecUpTo(uint32_t aEnd, nsACString &aResult)
+{
+    aResult = Substring(mSpec, 0, aEnd);
+    if (!mDisplayHost.IsEmpty() && mHost.mLen > 0 &&
+        mHost.mPos + uint32_t(mHost.mLen) <= aEnd) {
+        aResult.Replace(mHost.mPos, mHost.mLen, mDisplayHost);
+    }
 }
 
 bool
@@ -793,7 +932,6 @@ nsStandardURL::BuildNormalizedSpec(const char *spec)
     // do not escape the hostname, if IPv6 address literal, mHost will
     // already point to a [ ] delimited IPv6 address literal.
     // However, perform Unicode normalization on it, as IDN does.
-    mHostEncoding = eEncoding_ASCII;
     // Note that we don't disallow URLs without a host - file:, etc
     if (mHost.mLen > 0) {
         nsAutoCString tempHost;
@@ -809,7 +947,8 @@ nsStandardURL::BuildNormalizedSpec(const char *spec)
         if (!SegmentIs(spec, mScheme, "resource") &&
             !SegmentIs(spec, mScheme, "chrome")) {
             nsAutoCString ipString;
-            if (NS_SUCCEEDED(NormalizeIPv4(encHost, ipString))) {
+            if (NS_SUCCEEDED(NormalizeIPv6(encHost, ipString)) ||
+                NS_SUCCEEDED(NormalizeIPv4(encHost, ipString))) {
                 encHost = ipString;
             }
         }
@@ -976,6 +1115,7 @@ nsStandardURL::BuildNormalizedSpec(const char *spec)
     }
     mSpec.SetLength(strlen(buf));
     NS_ASSERTION(mSpec.Length() <= approxLen, "We've overflowed the mSpec buffer!");
+    UpdateDisplayHost();
     return NS_OK;
 }
 
@@ -1288,15 +1428,23 @@ nsStandardURL::GetSpec(nsACString &result)
 {
     MOZ_ASSERT(mSpec.Length() <= (uint32_t) net_GetURLMaxLength(),
                "The spec should never be this long, we missed a check.");
-    result = mSpec;
-    return NS_OK;
+    if (gPunycodeHost || mDisplayHost.IsEmpty()) {
+        result = mSpec;
+        return NS_OK;
+    }
+    return GetDisplaySpec(result);
 }
 
 // result may contain unescaped UTF-8 characters
 NS_IMETHODIMP
 nsStandardURL::GetSensitiveInfoHiddenSpec(nsACString &result)
 {
-    result = mSpec;
+    // The password comes before the host, so its position is the same in the
+    // display form.
+    nsresult rv = GetSpec(result);
+    if (NS_FAILED(rv)) {
+        return rv;
+    }
     if (mPassword.mLen >= 0) {
       result.Replace(mPassword.mPos, mPassword.mLen, "****");
     }
@@ -1308,13 +1456,49 @@ NS_IMETHODIMP
 nsStandardURL::GetSpecIgnoringRef(nsACString &result)
 {
     // URI without ref is 0 to one char before ref
-    if (mRef.mLen >= 0) {
-        URLSegment noRef(0, mRef.mPos - 1);
-
-        result = Segment(noRef);
-    } else {
-        result = mSpec;
+    if (mRef.mLen < 0) {
+        return GetSpec(result);
     }
+
+    if (gPunycodeHost) {
+        result = Substring(mSpec, 0, mRef.mPos - 1);
+    } else {
+        DisplaySpecUpTo(mRef.mPos - 1, result);
+    }
+    return NS_OK;
+}
+
+// The spec with the host in UTF-8 where that is safe to show.
+NS_IMETHODIMP
+nsStandardURL::GetDisplaySpec(nsACString &aUnicodeSpec)
+{
+    DisplaySpecUpTo(mSpec.Length(), aUnicodeSpec);
+    return NS_OK;
+}
+
+NS_IMETHODIMP
+nsStandardURL::GetDisplayHostPort(nsACString &aUnicodeHostPort)
+{
+    if (mDisplayHost.IsEmpty()) {
+        return GetAsciiHostPort(aUnicodeHostPort);
+    }
+
+    // A host with a display form is a name, never a bracketed IPv6 literal.
+    aUnicodeHostPort = mDisplayHost;
+    uint32_t pos = mHost.mPos + mHost.mLen;
+    if (pos < mPath.mPos) {
+        aUnicodeHostPort += Substring(mSpec, pos, mPath.mPos - pos);
+    }
+    return NS_OK;
+}
+
+NS_IMETHODIMP
+nsStandardURL::GetDisplayHost(nsACString &aUnicodeHost)
+{
+    if (mDisplayHost.IsEmpty()) {
+        return GetAsciiHost(aUnicodeHost);
+    }
+    aUnicodeHost = mDisplayHost;
     return NS_OK;
 }
 
@@ -1323,6 +1507,9 @@ NS_IMETHODIMP
 nsStandardURL::GetPrePath(nsACString &result)
 {
     result = Prepath();
+    if (!gPunycodeHost && !mDisplayHost.IsEmpty() && mHost.mLen > 0) {
+        result.Replace(mHost.mPos, mHost.mLen, mDisplayHost);
+    }
     return NS_OK;
 }
 
@@ -1361,15 +1548,19 @@ nsStandardURL::GetPassword(nsACString &result)
 NS_IMETHODIMP
 nsStandardURL::GetHostPort(nsACString &result)
 {
-    result = Hostport();
-    return NS_OK;
+    if (gPunycodeHost) {
+        return GetAsciiHostPort(result);
+    }
+    return GetDisplayHostPort(result);
 }
 
 NS_IMETHODIMP
 nsStandardURL::GetHost(nsACString &result)
 {
-    result = Host();
-    return NS_OK;
+    if (gPunycodeHost) {
+        return GetAsciiHost(result);
+    }
+    return GetDisplayHost(result);
 }
 
 NS_IMETHODIMP
@@ -1429,22 +1620,7 @@ nsStandardURL::GetAsciiSpec(nsACString &result)
 NS_IMETHODIMP
 nsStandardURL::GetAsciiHostPort(nsACString &result)
 {
-    if (mHostEncoding == eEncoding_ASCII) {
-        result = Hostport();
-        return NS_OK;
-    }
-
-    MOZ_ALWAYS_SUCCEEDS(GetAsciiHost(result));
-
-    // As our mHostEncoding is not eEncoding_ASCII, we know that
-    // the our host is not ipv6, and we can avoid looking at it.
-    MOZ_ASSERT(result.FindChar(':') == -1, "The host must not be ipv6");
-
-    // hostport = "hostA" + ":port"
-    uint32_t pos = mHost.mPos + mHost.mLen;
-    if (pos < mPath.mPos)
-        result += Substring(mSpec, pos, mPath.mPos - pos);
-
+    result = Hostport();
     return NS_OK;
 }
 
@@ -1452,29 +1628,7 @@ nsStandardURL::GetAsciiHostPort(nsACString &result)
 NS_IMETHODIMP
 nsStandardURL::GetAsciiHost(nsACString &result)
 {
-    if (mHostEncoding == eEncoding_ASCII) {
-        result = Host();
-        return NS_OK;
-    }
-
-    // perhaps we have it cached...
-    if (mHostA) {
-        result = mHostA;
-        return NS_OK;
-    }
-
-    if (gIDN) {
-        nsresult rv;
-        rv = gIDN->ConvertUTF8toACE(Host(), result);
-        if (NS_SUCCEEDED(rv)) {
-            mHostA = ToNewCString(result);
-            return NS_OK;
-        }
-        NS_WARNING("nsIDNService::ConvertUTF8toACE failed");
-    }
-
-    // something went wrong... guess all we can do is URL escape :-/
-    NS_EscapeURL(Host(), esc_OnlyNonASCII | esc_AlwaysCopy, result);
+    result = Host();
     return NS_OK;
 }
 
@@ -2004,7 +2158,6 @@ nsStandardURL::SetHost(const nsACString &input)
     }
 
     InvalidateCache();
-    mHostEncoding = eEncoding_ASCII;
 
     uint32_t len;
     nsAutoCString hostBuf;
@@ -2015,7 +2168,8 @@ nsStandardURL::SetHost(const nsACString &input)
 
     if (!SegmentIs(mScheme, "resource") && !SegmentIs(mScheme, "chrome")) {
         nsAutoCString ipString;
-        if (NS_SUCCEEDED(NormalizeIPv4(hostBuf, ipString))) {
+        if (NS_SUCCEEDED(NormalizeIPv6(hostBuf, ipString)) ||
+            NS_SUCCEEDED(NormalizeIPv4(hostBuf, ipString))) {
           hostBuf = ipString;
         }
     }
@@ -2055,6 +2209,8 @@ nsStandardURL::SetHost(const nsACString &input)
 
     // Now canonicalize the host to lowercase
     net_ToLowerCase(mSpec.BeginWriting() + mHost.mPos, mHost.mLen);
+
+    UpdateDisplayHost();
 
     return NS_OK;
 }
@@ -2317,7 +2473,7 @@ nsStandardURL::CloneInternal(nsStandardURL::RefHandlingEnum refHandlingMode,
         return NS_ERROR_OUT_OF_MEMORY;
 
     // Copy local members into clone.
-    // Also copies the cached members mFile, mHostA
+    // Also copies the cached member mFile
     clone->CopyMembers(this, refHandlingMode, newRef, true);
 
     clone.forget(result);
@@ -2348,16 +2504,15 @@ nsresult nsStandardURL::CopyMembers(nsStandardURL * source,
     mParser = source->mParser;
     mMutable = true;
     mSupportsFileURL = source->mSupportsFileURL;
-    mHostEncoding = source->mHostEncoding;
+    // Belongs to the host in mSpec; not a cache.
+    mDisplayHost = source->mDisplayHost;
 
     if (copyCached) {
         mFile = source->mFile;
-        mHostA = source->mHostA ? strdup(source->mHostA) : nullptr;
         mSpecEncoding = source->mSpecEncoding;
     } else {
         // The same state as after calling InvalidateCache()
         mFile = nullptr;
-        mHostA = nullptr;
         mSpecEncoding = eEncoding_Unknown;
     }
 
@@ -2606,8 +2761,13 @@ nsStandardURL::GetCommonBaseSpec(nsIURI *uri2, nsACString &aResult)
     while ((thisIndex != startCharPos) && (*(thisIndex-1) != '/'))
         thisIndex--;
 
-    // grab spec from beginning to thisIndex
-    aResult = Substring(mSpec, mScheme.mPos, thisIndex - mSpec.get());
+    // grab spec from beginning to thisIndex, with the host in the form .spec
+    // has (display or punycode), as in the "equal" case above.
+    if (gPunycodeHost) {
+        aResult = Substring(mSpec, mScheme.mPos, thisIndex - mSpec.get());
+    } else {
+        DisplaySpecUpTo(thisIndex - mSpec.get(), aResult);
+    }
 
     NS_RELEASE(stdurl2);
     return rv;
@@ -3330,7 +3490,7 @@ nsStandardURL::SetMutable(bool value)
 NS_IMETHODIMP
 nsStandardURL::Read(nsIObjectInputStream *stream)
 {
-    NS_PRECONDITION(!mHostA, "Shouldn't have cached ASCII host");
+    NS_PRECONDITION(mDisplayHost.IsEmpty(), "Shouldn't have a display host");
     NS_PRECONDITION(mSpecEncoding == eEncoding_Unknown,
                     "Shouldn't have spec encoding here");
     
@@ -3425,7 +3585,12 @@ nsStandardURL::Read(nsIObjectInputStream *stream)
         NS_WARNING("Unexpected host encoding");
         return NS_ERROR_UNEXPECTED;
     }
-    mHostEncoding = hostEncoding;
+
+    // The segments come from the stream; make sure they lie inside mSpec
+    // before any of them is used (a damaged serialized principal).
+    if (!IsValid()) {
+        return NS_ERROR_MALFORMED_URI;
+    }
 
     // wait until object is set up, then modify path to include the param
     if (old_param.mLen >= 0) {  // note that mLen=0 is ";"
@@ -3438,7 +3603,31 @@ nsStandardURL::Read(nsIObjectInputStream *stream)
         mBasename.Merge(mSpec,  ';', old_param);
         mExtension.Merge(mSpec, ';', old_param);
     }
-    
+
+    // Merge() may have grown the path segments.
+    if (old_param.mLen >= 0 && !IsValid()) {
+        return NS_ERROR_MALFORMED_URI;
+    }
+
+    // Data written before bug 945240 may hold the host in UTF-8
+    // (hostEncoding == eEncoding_UTF8). The host in mSpec is ASCII now.
+    if (mHost.mLen > 0 && !IsASCII(Host())) {
+        nsAutoCString ace;
+        if (!EnsureIDNService() ||
+            NS_FAILED(gIDN->ConvertUTF8toACE(Host(), ace)) ||
+            ace.IsEmpty()) {
+            return NS_ERROR_MALFORMED_URI;
+        }
+        int32_t shift = ReplaceSegment(mHost.mPos, mHost.mLen,
+                                       ace.get(), ace.Length());
+        if (shift) {
+            mHost.mLen = ace.Length();
+            mAuthority.mLen += shift;
+            ShiftFromPath(shift);
+        }
+    }
+    UpdateDisplayHost();
+
     return NS_OK;
 }
 
@@ -3514,10 +3703,12 @@ nsStandardURL::Write(nsIObjectOutputStream *stream)
     rv = stream->WriteBoolean(mSupportsFileURL);
     if (NS_FAILED(rv)) return rv;
 
-    rv = stream->Write32(mHostEncoding);
+    // The host is always ASCII since bug 945240. Upstream dropped this field;
+    // it is kept so that the format stays what older builds wrote and read.
+    rv = stream->Write32(eEncoding_ASCII);
     if (NS_FAILED(rv)) return rv;
 
-    // mSpecEncoding and mHostA are just caches that can be recovered as needed.
+    // mSpecEncoding is just a cache; mDisplayHost is derived from the host.
 
     return NS_OK;
 }
@@ -3586,8 +3777,8 @@ nsStandardURL::Serialize(URIParams& aParams)
     params.originCharset() = mOriginCharset;
     params.isMutable() = !!mMutable;
     params.supportsFileURL() = !!mSupportsFileURL;
-    params.hostEncoding() = mHostEncoding;
-    // mSpecEncoding and mHostA are just caches that can be recovered as needed.
+    params.hostEncoding() = eEncoding_ASCII;
+    // mSpecEncoding is just a cache; mDisplayHost is derived from the host.
 
     aParams = params;
 }
@@ -3595,7 +3786,7 @@ nsStandardURL::Serialize(URIParams& aParams)
 bool
 nsStandardURL::Deserialize(const URIParams& aParams)
 {
-    NS_PRECONDITION(!mHostA, "Shouldn't have cached ASCII host");
+    NS_PRECONDITION(mDisplayHost.IsEmpty(), "Shouldn't have a display host");
     NS_PRECONDITION(mSpecEncoding == eEncoding_Unknown,
                     "Shouldn't have spec encoding here");
     NS_PRECONDITION(!mFile, "Shouldn't have cached file");
@@ -3654,7 +3845,6 @@ nsStandardURL::Deserialize(const URIParams& aParams)
     mOriginCharset = params.originCharset();
     mMutable = params.isMutable();
     mSupportsFileURL = params.supportsFileURL();
-    mHostEncoding = params.hostEncoding();
 
     // Some segment sanity checks
     NS_ENSURE_TRUE(mScheme.mPos == 0, false);
@@ -3675,7 +3865,9 @@ nsStandardURL::Deserialize(const URIParams& aParams)
 
     clearOnExit.release();
 
-    // mSpecEncoding and mHostA are just caches that can be recovered as needed.
+    UpdateDisplayHost();
+
+    // mSpecEncoding is just a cache that can be recovered as needed.
     return true;
 }
 
@@ -3744,7 +3936,7 @@ nsStandardURL::SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) const
 {
   return mSpec.SizeOfExcludingThisIfUnshared(aMallocSizeOf) +
          mOriginCharset.SizeOfExcludingThisIfUnshared(aMallocSizeOf) +
-         aMallocSizeOf(mHostA);
+         mDisplayHost.SizeOfExcludingThisIfUnshared(aMallocSizeOf);
 
   // Measurement of the following members may be added later if DMD finds it is
   // worthwhile:

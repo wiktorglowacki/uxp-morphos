@@ -614,6 +614,10 @@ nsBufferedOutputStream::Write(const char *buf, uint32_t count, uint32_t *result)
 {
     nsresult rv = NS_OK;
     uint32_t written = 0;
+    *result = 0;
+    if (!mStream) {
+        return NS_BASE_STREAM_CLOSED;
+    }
     while (count > 0) {
         uint32_t amt = std::min(count, mBufferSize - mCursor);
         if (amt > 0) {
@@ -641,6 +645,9 @@ nsBufferedOutputStream::Flush()
     uint32_t amt;
     if (!mStream) {
         // Stream already cancelled/flushed; probably because of previous error.
+        return NS_OK;
+    }
+    if (mFillPoint == 0) {
         return NS_OK;
     }
     rv = Sink()->Write(mBuffer, mFillPoint, &amt);
@@ -704,6 +711,9 @@ NS_IMETHODIMP
 nsBufferedOutputStream::WriteSegments(nsReadSegmentFun reader, void * closure, uint32_t count, uint32_t *_retval)
 {
     *_retval = 0;
+    if (!mStream) {
+        return NS_BASE_STREAM_CLOSED;
+    }
     nsresult rv;
     while (count > 0) {
         uint32_t left = std::min(count, mBufferSize - mCursor);

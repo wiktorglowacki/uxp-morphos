@@ -8,6 +8,7 @@
 #include "nsStreamUtils.h"
 #include "jsapi.h"
 #include "jsfriendapi.h"
+#include "mozilla/UniquePtrExtensions.h"
 
 NS_IMPL_ISUPPORTS(ArrayBufferInputStream, nsIArrayBufferInputStream, nsIInputStream);
 
@@ -34,14 +35,20 @@ ArrayBufferInputStream::SetData(JS::Handle<JS::Value> aBuffer,
 
   uint32_t buflen = JS_GetArrayBufferByteLength(arrayBuffer);
   uint32_t offset = std::min(buflen, aByteOffset);
-  mBufferLength = std::min(buflen - offset, aLength);
+  uint32_t bufferLength = std::min(buflen - offset, aLength);
+  auto buffer = mozilla::MakeUniqueFallible<char[]>(bufferLength);
+  if (!buffer) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
 
-  mArrayBuffer = mozilla::MakeUnique<char[]>(mBufferLength);
-
-  JS::AutoCheckCannotGC nogc;
-  bool isShared;
-  char* src = (char*) JS_GetArrayBufferData(arrayBuffer, &isShared, nogc) + offset;
-  memcpy(&mArrayBuffer[0], src, mBufferLength);
+  if (bufferLength) {
+    JS::AutoCheckCannotGC nogc;
+    bool isShared;
+    char* src = (char*) JS_GetArrayBufferData(arrayBuffer, &isShared, nogc) + offset;
+    memcpy(buffer.get(), src, bufferLength);
+  }
+  mArrayBuffer = mozilla::Move(buffer);
+  mBufferLength = bufferLength;
   return NS_OK;
 }
 

@@ -6,9 +6,11 @@
 
 interface nsIOutputStream;
 
-[scriptable, uuid(72c34415-c6eb-48af-851f-772fa9ee5972)]
+[scriptable, uuid(8949a6f5-752c-4835-af02-e30193c722f5)]
 interface nsICacheInfoChannel : nsISupports
 {
+  readonly attribute int32_t cacheTokenFetchCount;
+
   /**
    * Get expiration time from cache token. This attribute is equivalent to
    * nsICachingChannel.cacheToken.expirationTime.

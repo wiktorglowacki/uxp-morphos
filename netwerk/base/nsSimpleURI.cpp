@@ -243,6 +243,24 @@ nsSimpleURI::GetSpecIgnoringRef(nsACString &result)
 }
 
 NS_IMETHODIMP
+nsSimpleURI::GetDisplaySpec(nsACString &aUnicodeSpec)
+{
+    return GetSpec(aUnicodeSpec);
+}
+
+NS_IMETHODIMP
+nsSimpleURI::GetDisplayHostPort(nsACString &aUnicodeHostPort)
+{
+    return GetHostPort(aUnicodeHostPort);
+}
+
+NS_IMETHODIMP
+nsSimpleURI::GetDisplayHost(nsACString &aUnicodeHost)
+{
+    return GetHost(aUnicodeHost);
+}
+
+NS_IMETHODIMP
 nsSimpleURI::GetHasRef(bool *result)
 {
     *result = mIsRefValid;
@@ -815,7 +833,7 @@ nsSimpleURI::SetQuery(const nsACString& aQuery)
     NS_ENSURE_STATE(mMutable);
 
     nsAutoCString query;
-    nsresult rv = NS_EscapeURL(aQuery, esc_OnlyNonASCII, query, fallible);
+    nsresult rv = NS_EscapeURL(aQuery, esc_Query, query, fallible);
     if (NS_FAILED(rv)) {
         return rv;
     }

@@ -451,6 +451,14 @@ nsStreamTransportService::Init()
 
     // Configure the pool
     mPool->SetName(NS_LITERAL_CSTRING("StreamTrans"));
+#ifdef XP_MORPHOS
+    // I/O workers must not inherit the browser's 16 MiB stack.
+    nsresult rv = mPool->SetThreadStackSize(1024 * 1024);
+    if (NS_FAILED(rv)) {
+        mPool = nullptr;
+        return rv;
+    }
+#endif
     mPool->SetThreadLimit(25);
     mPool->SetIdleThreadLimit(1);
     mPool->SetIdleThreadTimeout(PR_SecondsToInterval(30));
