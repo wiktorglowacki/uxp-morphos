@@ -389,6 +389,10 @@ RestyleManager::AttributeChanged(Element* aElement,
 bool
 RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode)
 {
+  if (!aNode || !aNode->OwnerDoc()->HasHasSelectorDependency()) {
+    return false;
+  }
+
   Element* affectedRoot = nullptr;
   for (nsINode* node = aNode; node; node = node->GetParentNode()) {
     if (!node->GetProperty(nsGkAtoms::hasSelectorDependency)) {

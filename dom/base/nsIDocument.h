@@ -2800,6 +2800,15 @@ public:
     return mHasScrollLinkedEffect;
   }
 
+  bool HasHasSelectorDependency() const
+  {
+    return mHasHasSelectorDependency;
+  }
+  void SetHasHasSelectorDependency()
+  {
+    mHasHasSelectorDependency = true;
+  }
+
   mozilla::dom::DocGroup* GetDocGroup();
 
   virtual void AddIntersectionObserver(
@@ -3158,6 +3167,10 @@ protected:
   // This should generally be updated only via
   // UpdateFrameRequestCallbackSchedulingState.
   bool mFrameRequestCallbacksScheduled : 1;
+
+  // True if any element in this document has been marked with a :has()
+  // selector dependency.
+  bool mHasHasSelectorDependency : 1;
 
   // Whether <style scoped> support is enabled in this document.
   enum { eScopedStyle_Unknown, eScopedStyle_Disabled, eScopedStyle_Enabled };

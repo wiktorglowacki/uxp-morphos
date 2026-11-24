@@ -1743,6 +1743,7 @@ nsCSSRuleUtils::RelativeSelectorListMatches(
   if (aTreeMatchContext.mForStyling) {
     aAnchor->SetProperty(nsGkAtoms::hasSelectorDependency,
                          reinterpret_cast<void*>(1));
+    aAnchor->OwnerDoc()->SetHasHasSelectorDependency();
     nsIContent* parent = aAnchor->GetParent();
     if (parent) {
       parent->SetProperty(nsGkAtoms::hasSelectorDependency,
@@ -1769,14 +1770,25 @@ nsCSSRuleUtils::RelativeSelectorListMatches(
     }
     MOZ_ASSERT(leftmost->mNext);
 
-    switch (leftmost->mNext->mOperator) {
+    char16_t op = leftmost->mNext->mOperator;
+    bool singleCompound = (leftmost == relative->mSelectors);
+    switch (op) {
       // Even for a leading adjacent-sibling combinator, a later combinator in
       // the relative selector can move the rightmost matching element into a
-      // subsequent sibling subtree (for example, :has(+ .a + .b)).  Search
-      // every following subtree and let the full selector enforce the exact
-      // leading relationship to the anchor.
+      // subsequent sibling subtree (for example, :has(+ .a + .b)).  When there
+      // is only a single compound after '+', only the immediate next element
+      // sibling can match.  Otherwise search every following subtree and let
+      // the full selector enforce the exact leading relationship to the anchor.
       case char16_t('+'):
       case char16_t('~'):
+        if (op == char16_t('+') && singleCompound) {
+          Element* sibling = aAnchor->GetNextElementSibling();
+          if (sibling &&
+              matchesCandidate(sibling, relative, aTreeMatchContext)) {
+            return true;
+          }
+          break;
+        }
         for (Element* sibling = aAnchor->GetNextElementSibling();
              sibling;
              sibling = sibling->GetNextElementSibling()) {
@@ -1788,6 +1800,16 @@ nsCSSRuleUtils::RelativeSelectorListMatches(
 
       case char16_t('>'):
       case char16_t(' '):
+        if (op == char16_t('>') && singleCompound) {
+          for (Element* child = aAnchor->GetFirstElementChild();
+               child;
+               child = child->GetNextElementSibling()) {
+            if (matchesCandidate(child, relative, aTreeMatchContext)) {
+              return true;
+            }
+          }
+          break;
+        }
         for (nsIContent* node = aAnchor->GetFirstChild();
              node;
              node = node->GetNextNode(aAnchor)) {
