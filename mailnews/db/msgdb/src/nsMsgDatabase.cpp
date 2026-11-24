@@ -3689,7 +3689,12 @@ nsresult nsMsgDatabase::GetCollationKeyGenerator()
         if (NS_SUCCEEDED(err) && f)
         {
           // get a collation interface instance
-          err = f->CreateCollation(locale, getter_AddRefs(m_collationKeyGenerator));
+#if defined(XP_UNIX) && !defined(XP_MACOSX)
+          locale->GetCategory(NS_LITERAL_STRING("NSILOCALE_COLLATE##PLATFORM"), localeName);
+#else
+          locale->GetCategory(NS_LITERAL_STRING("NSILOCALE_COLLATE"), localeName);
+#endif
+          err = f->CreateCollationForLocale(NS_ConvertUTF16toUTF8(localeName), getter_AddRefs(m_collationKeyGenerator));
         }
       }
     }

@@ -9,6 +9,13 @@
 #include "nscore.h"
 #include "nsStringFwd.h"
 
+#if defined(XP_MORPHOS)
+/* The MorphOS exec inline headers define function-like Enable()/Disable()
+ * macros (interrupt enable) that collide with the methods below. */
+#undef Enable
+#undef Disable
+#endif
+
 class nsIDocument;
 class nsINode;
 class nsIRequest;

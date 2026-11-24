@@ -271,7 +271,7 @@ interface nsIWebNavigation : nsISupports
    *        URI will be inferred internally.
    * @param aReferrerPolicy
    *        One of the REFERRER_POLICY_* constants from nsIHttpChannel.
-   *        Normal case is REFERRER_POLICY_DEFAULT.
+   *        Use REFERRER_POLICY_UNSET to follow the user default.
    * @param aPostData
    *        If the URI corresponds to a HTTP request, then this stream is
    *        appended directly to the HTTP request headers.  It may be prefixed

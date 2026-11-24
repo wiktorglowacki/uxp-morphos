@@ -117,6 +117,14 @@ nsresult nsWebShellWindow::Initialize(nsIXULWindow* aParent,
                                       mozIDOMWindowProxy *aOpenerWindow,
                                       nsWidgetInitData& widgetInitData)
 {
+  {
+    nsAutoCString spec;
+    if (aUrl) {
+      aUrl->GetSpec(spec);
+    }
+    MorphOSTrace("webshell-init url=[%s] %dx%d hidden=%d", spec.get(),
+                 aInitialWidth, aInitialHeight, (int)aIsHiddenWindow);
+  }
   nsresult rv;
   nsCOMPtr<nsIWidget> parentWidget;
 
@@ -208,7 +216,9 @@ nsresult nsWebShellWindow::Initialize(nsIXULWindow* aParent,
   // Attach a WebProgress listener.during initialization...
   nsCOMPtr<nsIWebProgress> webProgress(do_GetInterface(mDocShell, &rv));
   if (webProgress) {
-    webProgress->AddProgressListener(this, nsIWebProgress::NOTIFY_STATE_NETWORK);
+    webProgress->AddProgressListener(this,
+                                   nsIWebProgress::NOTIFY_STATE_DOCUMENT |
+                                   nsIWebProgress::NOTIFY_STATE_NETWORK);
   }
 
   if (aOpenerWindow) {
@@ -586,13 +596,30 @@ nsWebShellWindow::OnStateChange(nsIWebProgress *aProgress,
                                 uint32_t aStateFlags,
                                 nsresult aStatus)
 {
-  // If the notification is not about a document finishing, then just
-  // ignore it...
-  if (!(aStateFlags & nsIWebProgressListener::STATE_STOP) || 
-      !(aStateFlags & nsIWebProgressListener::STATE_IS_NETWORK)) {
+  // Complete the deferred chrome work as soon as the *real* chrome document's
+  // viewer is installed (TRANSFERRING|IS_DOCUMENT), not only when the network
+  // load finishes: a stalled chrome subresource -- classic <script src> loads
+  // block XUL parsing here -- suppresses the network STOP, and with it the
+  // window's first show, layout and paint.  The document-start notification is
+  // emitted by nsDocLoader right after CreateContentViewer installed the
+  // viewer, which is the earliest point at which SetVisibility(true) can show
+  // the document that is actually going to be rendered.
+  bool documentStarted =
+      (aStateFlags & (nsIWebProgressListener::STATE_TRANSFERRING |
+                      nsIWebProgressListener::STATE_IS_DOCUMENT)) ==
+      (nsIWebProgressListener::STATE_TRANSFERRING |
+       nsIWebProgressListener::STATE_IS_DOCUMENT);
+  bool networkStopped =
+      (aStateFlags & (nsIWebProgressListener::STATE_STOP |
+                      nsIWebProgressListener::STATE_IS_NETWORK)) ==
+      (nsIWebProgressListener::STATE_STOP |
+       nsIWebProgressListener::STATE_IS_NETWORK);
+  if (!documentStarted && !networkStopped) {
     return NS_OK;
   }
 
+  MorphOSTrace("webshell-state flags=%x chromeLoaded=%d", aStateFlags,
+               (int)mChromeLoaded);
   if (mChromeLoaded)
     return NS_OK;
 

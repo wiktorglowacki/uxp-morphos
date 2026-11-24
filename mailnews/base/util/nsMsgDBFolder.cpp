@@ -2963,7 +2963,13 @@ nsMsgDBFolder::createCollationKeyGenerator()
   nsCOMPtr <nsICollationFactory> factory = do_CreateInstance(NS_COLLATIONFACTORY_CONTRACTID, &rv);
   NS_ENSURE_SUCCESS(rv, rv);
 
-  rv = factory->CreateCollation(locale, &gCollationKeyGenerator);
+  nsAutoString collationLocale;
+#if defined(XP_UNIX) && !defined(XP_MACOSX)
+  locale->GetCategory(NS_LITERAL_STRING("NSILOCALE_COLLATE##PLATFORM"), collationLocale);
+#else
+  locale->GetCategory(NS_LITERAL_STRING("NSILOCALE_COLLATE"), collationLocale);
+#endif
+  rv = factory->CreateCollationForLocale(NS_ConvertUTF16toUTF8(collationLocale), &gCollationKeyGenerator);
   return NS_OK;
 }
 

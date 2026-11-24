@@ -805,7 +805,13 @@ nsresult nsAbView::GenerateCollationKeysForCard(const char16_t *colID, AbCard *a
     nsCOMPtr <nsICollationFactory> factory = do_CreateInstance(NS_COLLATIONFACTORY_CONTRACTID, &rv); 
     NS_ENSURE_SUCCESS(rv, rv);
 
-    rv = factory->CreateCollation(locale, getter_AddRefs(mCollationKeyGenerator));
+    nsAutoString collationLocale;
+#if defined(XP_UNIX) && !defined(XP_MACOSX)
+    locale->GetCategory(NS_LITERAL_STRING("NSILOCALE_COLLATE##PLATFORM"), collationLocale);
+#else
+    locale->GetCategory(NS_LITERAL_STRING("NSILOCALE_COLLATE"), collationLocale);
+#endif
+    rv = factory->CreateCollationForLocale(NS_ConvertUTF16toUTF8(collationLocale), getter_AddRefs(mCollationKeyGenerator));
     NS_ENSURE_SUCCESS(rv, rv);
   }
 

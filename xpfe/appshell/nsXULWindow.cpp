@@ -848,6 +848,8 @@ NS_IMETHODIMP nsXULWindow::GetVisibility(bool* aVisibility)
 
 NS_IMETHODIMP nsXULWindow::SetVisibility(bool aVisibility)
 {
+  MorphOSTrace("xulwindow-visibility %d chromeLoaded=%d", (int)aVisibility,
+               (int)mChromeLoaded);
   if (!mChromeLoaded) {
     mShowAfterLoad = aVisibility;
     return NS_OK;
@@ -934,6 +936,10 @@ NS_IMETHODIMP nsXULWindow::GetTitle(char16_t** aTitle)
 
 NS_IMETHODIMP nsXULWindow::SetTitle(const char16_t* aTitle)
 {
+  {
+    NS_ConvertUTF16toUTF8 utf8(aTitle);
+    MorphOSTrace("xulwindow-title [%s]", utf8.get());
+  }
   NS_ENSURE_STATE(mWindow);
   mTitle.Assign(aTitle);
   mTitle.StripChars("\n\r");
@@ -1023,6 +1029,7 @@ NS_IMETHODIMP nsXULWindow::EnsureAuthPrompter()
  
 void nsXULWindow::OnChromeLoaded()
 {
+  MorphOSTrace("xulwindow-chrome-loaded");
   nsresult rv = EnsureContentTreeOwner();
 
   if (NS_SUCCEEDED(rv)) {
