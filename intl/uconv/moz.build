@@ -157,9 +157,8 @@ if CONFIG['INTEL_ARCHITECTURE']:
 
 if CONFIG['HAVE_ALTIVEC']:
     DEFINES['HAVE_ALTIVEC'] = True
-    UNIFIED_SOURCES.remove('nsUTF8ToUnicode.cpp')
-    SOURCES += ['nsUTF8ToUnicode.cpp']
-    SOURCES['nsUTF8ToUnicode.cpp'].flags += ['-maltivec']
+    SOURCES += ['nsUTF8ToUnicodeVMX.cpp']
+    SOURCES['nsUTF8ToUnicodeVMX.cpp'].flags += ['-maltivec']
 
 LOCAL_INCLUDES += [
     'ucvcn',

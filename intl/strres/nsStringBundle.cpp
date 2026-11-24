@@ -144,6 +144,10 @@ nsresult
 nsStringBundle::GetStringFromName(const nsAString& aName,
                                   nsAString& aResult)
 {
+  // Bug 1381410: callers such as FormatStringFromName() come here without
+  // the monitor (it is reentrant, GetStringFromName() already holds it).
+  ReentrantMonitorAutoEnter automon(mReentrantMonitor);
+
   nsresult rv;
 
   // try override first

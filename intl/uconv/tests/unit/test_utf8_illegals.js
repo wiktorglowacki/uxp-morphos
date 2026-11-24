@@ -93,9 +93,10 @@ const tests = [
 ];
 
 
-function testCaseInputStream(inStr, expected)
+function testCaseInputStream(inStr, expected, prefix = "ABC", suffix = "XYZ",
+                            bufferSize = 16)
 {
-  var dataURI = "data:text/plain; charset=UTF-8,ABC" + inStr + "XYZ"
+  var dataURI = "data:text/plain; charset=UTF-8," + prefix + inStr + suffix;
   dump(inStr + "==>");
 
   var ConverterInputStream =
@@ -106,7 +107,7 @@ function testCaseInputStream(inStr, expected)
   var testInputStream = channel.open2();
   var testConverter = new ConverterInputStream(testInputStream,
 					       "UTF-8",
-					       16,
+					       bufferSize,
 					       0xFFFD);
 
   if (!(testConverter instanceof Ci.nsIUnicharLineInputStream))
@@ -130,6 +131,26 @@ function run_test() {
   for (var t of tests) {
     for (var inStr of t.inStrings) {
       testCaseInputStream(inStr, t.expected);
+    }
+  }
+
+  // Cross the ASCII SIMD boundaries before returning to the UTF-8 decoder.
+  // The larger buffer permits the optimized loop on capable CPUs; the same
+  // cases exercise the scalar fallback on CPUs without the instruction set.
+  const tails = [
+    ["ASCII", "ASCII", "XYZ"],
+    ["%c3%a9", "\u00e9", "XYZ"],
+    ["%e2%82%ac", "\u20ac", "XYZ"],
+    ["%f0%9f%98%80", "\ud83d\ude00", "XYZ"],
+    ["%ed%a0%80", "\ufffd\ufffd\ufffd", "XYZ"],
+    ["%80", "\ufffd", "XYZ"],
+    ["%e2%82", "\ufffd", ""]
+  ];
+  for (let length of [0, 15, 16, 17, 31, 32, 33, 64]) {
+    let prefix = "A".repeat(length);
+    for (let [bytes, decoded, suffix] of tails) {
+      testCaseInputStream(bytes, prefix + decoded + suffix,
+                         prefix, suffix, 1024);
     }
   }
 }

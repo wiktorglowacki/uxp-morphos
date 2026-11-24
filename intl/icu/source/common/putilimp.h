@@ -107,6 +107,10 @@ typedef size_t uintptr_t;
    /* not defined */
 #elif U_PLATFORM == U_PF_HAIKU
    /* not defined */
+#elif defined(XP_MORPHOS)
+   /* libnix has neither tzset() nor a timezone database; ICU's local-time
+    * fallbacks apply. */
+   /* not defined */
 #else
 #   define U_TZSET tzset
 #endif
@@ -132,6 +136,10 @@ typedef size_t uintptr_t;
    /* not defined */
 #elif U_PLATFORM == U_PF_IPHONE
    /* not defined */
+#elif defined(XP_MORPHOS)
+   /* libnix declares timezone() as a *function* (BSD style); ICU computes the
+    * offset from localtime()/gmtime() instead. */
+   /* not defined */
 #else
 #   define U_TIMEZONE timezone
 #endif
@@ -147,6 +155,8 @@ typedef size_t uintptr_t;
    /* not defined */
 #elif U_PLATFORM == U_PF_HAIKU
     /* not defined, (well it is but a loop back to icu) */
+#elif defined(XP_MORPHOS)
+    /* not defined (libnix declares tzname[] but has no tz data) */
 #else
 #   define U_TZNAME tzname
 #endif
