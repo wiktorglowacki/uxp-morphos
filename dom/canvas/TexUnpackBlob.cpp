@@ -347,7 +347,9 @@ TexUnpackBlob::ConvertIfNeeded(WebGLContext* webgl, const char* funcName,
         return false;
     }
 
-    UniqueBuffer dstBuffer = calloc(1, dstTotalBytes.value());
+    const bool tightDst = size_t(dstStride) == minDstStride.value();
+    UniqueBuffer dstBuffer = tightDst ? malloc(dstTotalBytes.value())
+                                      : calloc(1, dstTotalBytes.value());
     if (!dstBuffer.get()) {
         webgl->ErrorOutOfMemory("%s: Failed to allocate dest buffer.", funcName);
         return false;
@@ -799,6 +801,8 @@ TexUnpackSurface::TexOrSubImage(bool isSubImage, bool needsRespec, const char* f
     // 0xFF by the swizzle, because the texel converter has no RGBX8 source
     // (it would abort). No-op on little-endian.
     UniqueBuffer swizzled;
+    bool alreadyConverted = false;
+    uint32_t dstAlignment = 1;
     const auto nativeFormat = gfx::NativeARGBByteFormat(mSurf->GetFormat());
     if (nativeFormat != mSurf->GetFormat()) {
         // The copy below writes 4 x width bytes per row at srcStride; the
@@ -808,47 +812,82 @@ TexUnpackSurface::TexOrSubImage(bool isSubImage, bool needsRespec, const char* f
                                           funcName, int(srcStride), int(rowLength));
             return false;
         }
-        const CheckedUint32 bytes = CheckedUint32(srcStride) * rowCount;
-        if (!bytes.isValid() || !(swizzled = malloc(bytes.value())).get()) {
-            webgl->ErrorOutOfMemory("%s: Failed to swizzle source surface for upload.",
-                                    funcName);
-            return false;
+        const bool fuseFlipY = webgl->mPixelStore_FlipY &&
+                               dstFormat == WebGLTexelFormat::RGBA8 &&
+                               mSrcIsPremult == webgl->mPixelStore_PremultiplyAlpha &&
+                               rowLength > 0 && rowCount > 0 &&
+                               mWidth == uint32_t(rowLength) &&
+                               mHeight == uint32_t(rowCount) &&
+                               mDepth == 1;
+        if (fuseFlipY) {
+            const CheckedUint32 tightStride = CheckedUint32(rowLength) * 4;
+            const CheckedUint32 bytes = tightStride * rowCount;
+            if (!bytes.isValid() || !(swizzled = malloc(bytes.value())).get()) {
+                webgl->ErrorOutOfMemory("%s: Failed to swizzle source surface for upload.",
+                                        funcName);
+                return false;
+            }
+            const int32_t outStride = int32_t(tightStride.value());
+            uint8_t* const outData = static_cast<uint8_t*>(swizzled.get());
+            const gfx::IntSize oneRow(rowLength, 1);
+            for (int32_t y = 0; y < rowCount; ++y) {
+                const uint8_t* srcRow = srcBegin + size_t(y) * size_t(srcStride);
+                uint8_t* dstRow = outData + size_t(rowCount - 1 - y) * size_t(outStride);
+                if (!gfx::SwizzleData(srcRow, srcStride, nativeFormat,
+                                      dstRow, outStride,
+                                      gfx::SurfaceFormat::R8G8B8A8, oneRow))
+                {
+                    webgl->ErrorImplementationBug("%s: SwizzleData failed.", funcName);
+                    return false;
+                }
+            }
+            srcBegin = outData;
+            srcFormat = WebGLTexelFormat::RGBA8;
+            dstAlignment = 4;
+            alreadyConverted = true;
+        } else {
+            const CheckedUint32 bytes = CheckedUint32(srcStride) * rowCount;
+            if (!bytes.isValid() || !(swizzled = malloc(bytes.value())).get()) {
+                webgl->ErrorOutOfMemory("%s: Failed to swizzle source surface for upload.",
+                                        funcName);
+                return false;
+            }
+            if (!gfx::SwizzleData(srcBegin, srcStride, nativeFormat,
+                                  static_cast<uint8_t*>(swizzled.get()), srcStride,
+                                  gfx::SurfaceFormat::R8G8B8A8, mSurf->GetSize()))
+            {
+                webgl->ErrorImplementationBug("%s: SwizzleData failed.", funcName);
+                return false;
+            }
+            srcBegin = static_cast<const uint8_t*>(swizzled.get());
+            srcFormat = WebGLTexelFormat::RGBA8;
         }
-        if (!gfx::SwizzleData(srcBegin, srcStride, nativeFormat,
-                              static_cast<uint8_t*>(swizzled.get()), srcStride,
-                              gfx::SurfaceFormat::R8G8B8A8, mSurf->GetSize()))
-        {
-            webgl->ErrorImplementationBug("%s: SwizzleData failed.", funcName);
-            return false;
-        }
-        srcBegin = static_cast<const uint8_t*>(swizzled.get());
-        srcFormat = WebGLTexelFormat::RGBA8;
     }
-
-    ////
-
-    const auto srcRowLengthBytes = rowLength * srcBPP;
-
-    const uint8_t maxGLAlignment = 8;
-    uint8_t srcAlignment = 1;
-    for (; srcAlignment <= maxGLAlignment; srcAlignment *= 2) {
-        const auto strideGuess = RoundUpToMultipleOf(srcRowLengthBytes, srcAlignment);
-        if (strideGuess == srcStride)
-            break;
-    }
-    const uint32_t dstAlignment = (srcAlignment > maxGLAlignment) ? 1 : srcAlignment;
-
-    const auto dstRowLengthBytes = rowLength * dstBPP;
-    const auto dstStride = RoundUpToMultipleOf(dstRowLengthBytes, dstAlignment);
 
     ////
 
     const uint8_t* dstBegin = srcBegin;
     UniqueBuffer tempBuffer;
-    if (!ConvertIfNeeded(webgl, funcName, rowLength, rowCount, srcFormat, srcBegin,
-                         srcStride, dstFormat, dstStride, &dstBegin, &tempBuffer))
-    {
-        return false;
+    if (!alreadyConverted) {
+        const auto srcRowLengthBytes = rowLength * srcBPP;
+
+        const uint8_t maxGLAlignment = 8;
+        uint8_t srcAlignment = 1;
+        for (; srcAlignment <= maxGLAlignment; srcAlignment *= 2) {
+            const auto strideGuess = RoundUpToMultipleOf(srcRowLengthBytes, srcAlignment);
+            if (strideGuess == srcStride)
+                break;
+        }
+        dstAlignment = (srcAlignment > maxGLAlignment) ? 1 : srcAlignment;
+
+        const auto dstRowLengthBytes = rowLength * dstBPP;
+        const auto dstStride = RoundUpToMultipleOf(dstRowLengthBytes, dstAlignment);
+
+        if (!ConvertIfNeeded(webgl, funcName, rowLength, rowCount, srcFormat, srcBegin,
+                             srcStride, dstFormat, dstStride, &dstBegin, &tempBuffer))
+        {
+            return false;
+        }
     }
 
     ////

@@ -91,7 +91,14 @@ CopyableCanvasLayer::GetTempSurface(const IntSize& aSize,
       aFormat != mCachedTempSurface->GetFormat())
   {
     // Create a surface aligned to 8 bytes since that's the highest alignment WebGL can handle.
+#ifdef XP_MORPHOS
+    // On MorphOS ReadPixelsIntoDataSurface hits its in-place RGBA->ARGB swizzle
+    // path only when stride == width * 4; 8-byte alignment pads odd widths by
+    // 4 bytes and forces a multi-MB temporary surface allocation every frame.
+    uint32_t stride = GetAlignedStride<4>(aSize.width, BytesPerPixel(aFormat));
+#else
     uint32_t stride = GetAlignedStride<8>(aSize.width, BytesPerPixel(aFormat));
+#endif
     mCachedTempSurface = Factory::CreateDataSourceSurfaceWithStride(aSize, aFormat, stride);
   }
 

@@ -1185,6 +1185,7 @@ struct TinyGLShim {
     std::map<GLuint, std::string> shaderSource;
     std::map<GLuint, GLenum> shaderType;   // from glCreateShader
     GLint unpackAlignment = 4;             // GL_UNPACK_ALIGNMENT as Gecko set it
+    GLint packAlignment = 4;               // GL_PACK_ALIGNMENT as Gecko set it
     // Shaders the page deleted while a program still had them attached: the
     // driver keeps those, and so is their text, until the last program lets
     // go (ForgetShaderIfUnused).
@@ -2001,6 +2002,10 @@ GetIntegervMorphOS(GLenum aName, GLint* aParams)
             aParams[0] = GLint(sShim->renderbuffer);
             return;
         }
+        if (aName == LOCAL_GL_PACK_ALIGNMENT) {
+            aParams[0] = sShim->packAlignment;
+            return;
+        }
         if (aName == LOCAL_GL_SCISSOR_TEST) {  // see RunDraw R300 scissor latch
             aParams[0] = sShim->scissorTest ? 1 : 0;
             return;
@@ -2694,9 +2699,12 @@ static void GLAPIENTRY
 PixelStoreiMorphOS(GLenum aName, GLint aValue)
 {
     sPixelStorei(aName, aValue);
-    if (sShim && aName == LOCAL_GL_UNPACK_ALIGNMENT &&
-        (aValue == 1 || aValue == 2 || aValue == 4 || aValue == 8)) {
-        sShim->unpackAlignment = aValue;
+    if (sShim && (aValue == 1 || aValue == 2 || aValue == 4 || aValue == 8)) {
+        if (aName == LOCAL_GL_UNPACK_ALIGNMENT) {
+            sShim->unpackAlignment = aValue;
+        } else if (aName == LOCAL_GL_PACK_ALIGNMENT) {
+            sShim->packAlignment = aValue;
+        }
     }
 }
 
