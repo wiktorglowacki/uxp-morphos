@@ -380,6 +380,7 @@ InterceptedChannelChrome::GetInternalContentPolicyType(nsContentPolicyType* aPol
   nsCOMPtr<nsILoadInfo> loadInfo;
   nsresult rv = mChannel->GetLoadInfo(getter_AddRefs(loadInfo));
   NS_ENSURE_SUCCESS(rv, rv);
+  NS_ENSURE_STATE(loadInfo);
 
   *aPolicyType = loadInfo->InternalContentPolicyType();
   return NS_OK;
@@ -548,6 +549,7 @@ InterceptedChannelContent::GetInternalContentPolicyType(nsContentPolicyType* aPo
   nsCOMPtr<nsILoadInfo> loadInfo;
   nsresult rv = mChannel->GetLoadInfo(getter_AddRefs(loadInfo));
   NS_ENSURE_SUCCESS(rv, rv);
+  NS_ENSURE_STATE(loadInfo);
 
   *aPolicyType = loadInfo->InternalContentPolicyType();
   return NS_OK;

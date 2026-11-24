@@ -61,6 +61,8 @@
 
 #include "mozilla/dom/ContentParent.h"
 
+#include "nsNSSComponent.h"
+
 #if defined(XP_UNIX)
 #include <sys/utsname.h>
 #endif
@@ -206,6 +208,7 @@ nsHttpHandler::nsHttpHandler()
     , mSpdyPingTimeout(PR_SecondsToInterval(8))
     , mConnectTimeout(90000)
     , mParallelSpeculativeConnectLimit(6)
+    , mSpeculativeConnectEnabled(true)
     , mRequestTokenBucketEnabled(true)
     , mRequestTokenBucketMinParallelism(6)
     , mRequestTokenBucketHz(100)
@@ -314,7 +317,11 @@ nsHttpHandler::Init()
       if (dynamicBuildID.Length() > 8 )
         dynamicBuildID.Left(dynamicBuildID, 8);
     }
-    mAppBuildID.Assign(dynamicBuildID);
+    // Keep the constructor's default date when app-info gives none, so that
+    // the Basilisk token is never empty.
+    if (!dynamicBuildID.IsEmpty()) {
+      mAppBuildID.Assign(dynamicBuildID);
+    }
 
     mAppName.AssignLiteral(MOZ_APP_UA_NAME);
     if (mAppName.Length() == 0 && appInfo) {
@@ -392,6 +399,8 @@ nsHttpHandler::Init()
         obsService->AddObserver(this, "browser:purge-session-history", true);
         obsService->AddObserver(this, NS_NETWORK_LINK_TOPIC, true);
         obsService->AddObserver(this, "application-background", true);
+        obsService->AddObserver(this, "psm:user-certificate-added", true);
+        obsService->AddObserver(this, "psm:user-certificate-deleted", true);
         obsService->AddObserver(this, "string-bundles-have-flushed", true);
     }
 
@@ -758,10 +767,13 @@ nsHttpHandler::BuildUserAgent()
         mUserAgent += ' ';
         mUserAgent += mCompatFirefox;
     }
-    if (mAppName.EqualsLiteral("PowerFox")) {
-        // Cloudflare needs this as we are not whitelisted by them
+    if (mAppName.EqualsLiteral("PowerFox") ||
+        mAppName.EqualsLiteral("BlueFox")) {
+        // Cloudflare needs this as we are not whitelisted by them.  Always the
+        // build date, the form upstream Basilisk sends; the application token
+        // below carries the version (general.useragent.appVersionIsBuildID).
         mUserAgent.AppendLiteral(" Basilisk/");
-        mUserAgent += mAppVersion;
+        mUserAgent += mAppBuildID;
     }
     if (!isFirefox) {
         // App portion
@@ -2106,6 +2118,8 @@ nsHttpHandler::GetMisc(nsACString &value)
 // nsHttpHandler::nsIObserver
 //-----------------------------------------------------------------------------
 
+static bool CanEnableSpeculativeConnect(); // forward declaration
+
 NS_IMETHODIMP
 nsHttpHandler::Observe(nsISupports *subject,
                        const char *topic,
@@ -2187,12 +2201,49 @@ nsHttpHandler::Observe(nsISupports *subject,
         }
     } else if (!strcmp(topic, "string-bundles-have-flushed")) {
         mAcceptLanguagesIsDirty = true;
+    } else if (!strcmp(topic, "psm:user-certificate-added")) {
+        // A user certificate has just been added.
+        // We should immediately disable speculative connect
+        mSpeculativeConnectEnabled = false;
+    } else if (!strcmp(topic, "psm:user-certificate-deleted")) {
+        // If a user certificate has been removed, we need to check if there
+        // are others installed
+        mSpeculativeConnectEnabled = CanEnableSpeculativeConnect();
     }
 
     return NS_OK;
 }
 
 // nsISpeculativeConnect
+
+static bool
+CanEnableSpeculativeConnect()
+{
+  MOZ_ASSERT(NS_IsMainThread(), "Main thread only");
+
+  nsCOMPtr<nsINSSComponent> component(do_GetService(PSM_COMPONENT_CONTRACTID));
+  if (!component) {
+    return false;
+  }
+
+  // Check if any 3rd party PKCS#11 module are installed, as they may produce
+  // client certificates
+  bool activeSmartCards = false;
+  nsresult rv = component->HasActiveSmartCards(activeSmartCards);
+  if (NS_FAILED(rv) || activeSmartCards) {
+    return false;
+  }
+
+  // If there are any client certificates installed, we can't enable speculative
+  // connect, as it may pop up the certificate chooser at any time.
+  bool hasUserCerts = false;
+  rv = component->HasUserCertsInstalled(hasUserCerts);
+  if (NS_FAILED(rv) || hasUserCerts) {
+    return false;
+  }
+
+  return true;
+}
 
 nsresult
 nsHttpHandler::SpeculativeConnectInternal(nsIURI *aURI,
@@ -2273,6 +2324,16 @@ nsHttpHandler::SpeculativeConnectInternal(nsIURI *aURI,
     rv = aURI->SchemeIs("https", &usingSSL);
     if (NS_FAILED(rv))
         return rv;
+
+    static bool sCheckedIfSpeculativeEnabled = false;
+    if (!sCheckedIfSpeculativeEnabled) {
+        sCheckedIfSpeculativeEnabled = true;
+        mSpeculativeConnectEnabled = CanEnableSpeculativeConnect();
+    }
+
+    if (usingSSL && !mSpeculativeConnectEnabled) {
+        return NS_ERROR_UNEXPECTED;
+    }
 
     nsAutoCString host;
     rv = aURI->GetAsciiHost(host);

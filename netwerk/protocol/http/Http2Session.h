@@ -170,6 +170,8 @@ public:
     kBackgroundGroupID =  0x7,
     kSpeculativeGroupID = 0x9,
     kFollowerGroupID =    0xB
+    // If groups are added or removed here, the stream ID looked up in
+    // Http2Session::OnTransportStatus must change with them.
   };
 
   static nsresult RecvHeaders(Http2Session *);
@@ -498,6 +500,9 @@ private:
   bool mAttemptingEarlyData;
   // The ID(s) of the stream(s) that we are getting 0RTT data from.
   nsTArray<uint32_t> m0RTTStreams;
+  // The ID(s) of the stream(s) that are not able to send 0RTT data. We need to
+  // remember them put them into mReadyForWrite queue when 0RTT finishes.
+  nsTArray<WeakPtr<Http2Stream>> mCannotDo0RTTStreams;
 
 private:
 /// connect tunnels

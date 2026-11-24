@@ -112,6 +112,9 @@ WyciwygChannelParent::RecvInit(const URIParams&          aURI,
     return SendCancelEarly(rv);
 
   nsCOMPtr<nsILoadInfo> loadInfo = chan->GetLoadInfo();
+  if (!loadInfo) {
+    return SendCancelEarly(NS_ERROR_UNEXPECTED);
+  }
   rv = loadInfo->SetPrincipalToInherit(principalToInherit);
   if (NS_FAILED(rv)) {
     return SendCancelEarly(rv);

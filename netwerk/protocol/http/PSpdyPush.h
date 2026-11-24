@@ -46,6 +46,7 @@ public:
   bool               RegisterPushedStreamHttp2(nsCString key,
                                                Http2PushedStream *stream);
   Http2PushedStream *RemovePushedStreamHttp2(nsCString key);
+  Http2PushedStream *RemovePushedStreamHttp2ByID(const nsCString& key, const uint32_t& streamID);
 private:
   nsDataHashtable<nsCStringHashKey, Http2PushedStream *> mHashHttp2;
 };

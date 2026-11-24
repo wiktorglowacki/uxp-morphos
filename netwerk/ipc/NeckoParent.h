@@ -206,13 +206,13 @@ protected:
   virtual bool RecvPredPredict(const ipc::OptionalURIParams& aTargetURI,
                                const ipc::OptionalURIParams& aSourceURI,
                                const PredictorPredictReason& aReason,
-                               const IPC::SerializedLoadContext& aLoadContext,
+                               const NeckoOriginAttributes& aOriginAttributes,
                                const bool& hasVerifier) override;
 
   virtual bool RecvPredLearn(const ipc::URIParams& aTargetURI,
                              const ipc::OptionalURIParams& aSourceURI,
                              const PredictorPredictReason& aReason,
-                             const IPC::SerializedLoadContext& aLoadContext) override;
+                             const NeckoOriginAttributes& aOriginAttributes) override;
   virtual bool RecvPredReset() override;
 
   virtual bool RecvRemoveRequestContext(const nsCString& rcid) override;
