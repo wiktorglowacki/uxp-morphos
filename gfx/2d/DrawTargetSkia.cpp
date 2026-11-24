@@ -15,6 +15,7 @@
 
 #include "skia/include/core/SkSurface.h"
 #include "skia/include/core/SkTypeface.h"
+#include "skia/include/private/SkTemplates.h"
 #include "skia/include/effects/SkGradientShader.h"
 #include "skia/include/core/SkColorFilter.h"
 #include "skia/include/effects/SkBlurImageFilter.h"
@@ -1684,7 +1685,7 @@ DrawTargetSkia::DrawGlyphs(ScaledFont* aFont,
                            const DrawOptions& aOptions,
                            const GlyphRenderingOptions* aRenderingOptions)
 {
-  if (!CanDrawFont(aFont)) {
+  if (!aBuffer.mNumGlyphs || !CanDrawFont(aFont)) {
     return;
   }
 
@@ -1800,10 +1801,8 @@ DrawTargetSkia::DrawGlyphs(ScaledFont* aFont,
 
   paint.mPaint.setSubpixelText(useSubpixelText);
 
-  std::vector<uint16_t> indices;
-  std::vector<SkPoint> offsets;
-  indices.resize(aBuffer.mNumGlyphs);
-  offsets.resize(aBuffer.mNumGlyphs);
+  SkAutoSTMalloc<256, uint16_t> indices(aBuffer.mNumGlyphs);
+  SkAutoSTMalloc<256, SkPoint> offsets(aBuffer.mNumGlyphs);
 
   for (unsigned int i = 0; i < aBuffer.mNumGlyphs; i++) {
     indices[i] = aBuffer.mGlyphs[i].mIndex;
@@ -1811,7 +1810,7 @@ DrawTargetSkia::DrawGlyphs(ScaledFont* aFont,
     offsets[i].fY = SkFloatToScalar(aBuffer.mGlyphs[i].mPosition.y);
   }
 
-  mCanvas->drawPosText(&indices.front(), aBuffer.mNumGlyphs*2, &offsets.front(), paint.mPaint);
+  mCanvas->drawPosText(indices.get(), aBuffer.mNumGlyphs*2, offsets.get(), paint.mPaint);
 }
 
 void

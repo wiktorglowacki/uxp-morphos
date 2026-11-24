@@ -1598,7 +1598,9 @@ public:
         glyph->mIndex = aGlyphID;
         glyph->mPosition.x = aPt.x;
         glyph->mPosition.y = aPt.y;
-        glyph->mPosition = mFontParams.matInv.TransformPoint(glyph->mPosition);
+        if (MOZ_UNLIKELY(mFontParams.passedInvMatrix)) {
+            glyph->mPosition = mFontParams.matInv.TransformPoint(glyph->mPosition);
+        }
         Flush(false); // this will flush only if the buffer is full
     }
 
@@ -1640,7 +1642,7 @@ private:
         buf.mGlyphs = mGlyphBuffer;
         buf.mNumGlyphs = mNumGlyphs;
 
-        gfxContext::AzureState state = mRunParams.context->CurrentState();
+        gfxContext::AzureState& state = mRunParams.context->CurrentState();
         if (mRunParams.drawMode & DrawMode::GLYPH_FILL) {
             if (state.pattern || mFontParams.contextPaint) {
                 Pattern *pat;
