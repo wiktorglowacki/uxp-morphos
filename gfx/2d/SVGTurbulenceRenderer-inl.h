@@ -6,6 +6,7 @@
 #include "2D.h"
 #include "Filters.h"
 #include "SIMD.h"
+#include "mozilla/FloatingPoint.h"
 
 namespace mozilla {
 namespace gfx {
@@ -308,7 +309,9 @@ SVGTurbulenceRenderer<Type,Stitch,f32x4_t,i32x4_t,u8x16_t>::Turbulence(const Poi
 static inline Float
 MakeNonNegative(Float aValue, Float aIncrementSize)
 {
-  if (aValue >= 0) {
+  // A zero base frequency on this axis (bug 1399942) gives an infinite or
+  // NaN period; the axis then does not affect the noise, keep the value.
+  if (aValue >= 0 || !mozilla::IsFinite(aIncrementSize)) {
     return aValue;
   }
   return aValue + ceilf(-aValue / aIncrementSize) * aIncrementSize;

@@ -34,6 +34,15 @@ public:
 
   virtual DrawTargetType GetType() const override;
   virtual BackendType GetBackendType() const override { return BackendType::SKIA; }
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+  // Mozilla: FrameLayerBuilder::ShouldDrawRectsSeparately() paints each damaged
+  // rect of a PaintedLayer separately, with a scissor clip, when the target
+  // says it cannot clip to a region. The TinyGL FBO path drops draws whose
+  // software clip mask only partially covers them, so the GPU target must not
+  // claim region clipping. A software target keeps the DrawTarget default
+  // (true) and takes the unchanged single-region clip path.
+  virtual bool SupportsRegionClipping() const override { return !mGrContext; }
+#endif
   virtual already_AddRefed<SourceSurface> Snapshot() override;
   virtual IntSize GetSize() override { return mSize; }
   virtual bool LockBits(uint8_t** aData, IntSize* aSize,
@@ -60,6 +69,30 @@ public:
   virtual void CopySurface(SourceSurface *aSurface,
                            const IntRect &aSourceRect,
                            const IntPoint &aDestination) override;
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+  // Self-copy of a GPU layer buffer (the scroll keep-area) without Skia's
+  // copy-on-write, which leaves the kept area blank on TinyGL/R300: the source
+  // rect is drawn into a scratch surface and from there to the destination,
+  // two textured quads under a scissor. Used only with
+  // MOZ_MORPHOS_GPUCOPYRECT=1 and after WindowGPU's Init self-test passed;
+  // otherwise CopyRect is the DrawTarget default (snapshot + CopySurface).
+  virtual void CopyRect(const IntRect &aSourceRect,
+                        const IntPoint &aDestination) override;
+  // nullptr when CopyRectOnGPU would be attempted for this target right now,
+  // otherwise why not. No GL call.
+  const char* GPUCopyRectRefusal() const;
+  // false: nothing was drawn and the target is unchanged.
+  bool CopyRectOnGPU(const IntRect &aSourceRect, const IntPoint &aDestination);
+  // The copy itself, on plain Skia objects so the self-test runs this exact
+  // code. aScratch is made on first use, budgeted, of aSurface's size.
+  static bool CopySurfaceRectOnGPU(GrContext* aContext, SkSurface* aSurface,
+                                   sk_sp<SkSurface>& aScratch,
+                                   const SkIRect& aSource,
+                                   const SkIPoint& aDestination);
+  static bool GPUCopyRectRequested();
+  // A failure is final for the process; a pass counts until one fails.
+  static void SetGPUCopyRectSelfTest(bool aPassed);
+#endif
   virtual void FillRect(const Rect &aRect,
                         const Pattern &aPattern,
                         const DrawOptions &aOptions = DrawOptions()) override;
@@ -94,6 +127,12 @@ public:
                           const Pattern &aPattern,
                           const DrawOptions &aOptions = DrawOptions(),
                           const GlyphRenderingOptions *aRenderingOptions = nullptr) override;
+  virtual void StrokeGlyphs(ScaledFont* aFont,
+                            const GlyphBuffer& aBuffer,
+                            const Pattern& aPattern,
+                            const StrokeOptions& aStrokeOptions = StrokeOptions(),
+                            const DrawOptions& aOptions = DrawOptions(),
+                            const GlyphRenderingOptions* aRenderingOptions = nullptr) override;
   virtual void Mask(const Pattern &aSource,
                     const Pattern &aMask,
                     const DrawOptions &aOptions = DrawOptions()) override;
@@ -146,6 +185,10 @@ public:
     return InitWithGrContext(aGrContext, aSize, aFormat, false);
   }
 
+  // Wrap an existing render target, such as a native default framebuffer.
+  bool InitWithBackendRenderTarget(GrContext* aGrContext,
+                                   const GrBackendRenderTargetDesc& aDesc);
+
   already_AddRefed<SourceSurface> OptimizeGPUSourceSurface(SourceSurface *aSurface) const;
 #endif
 
@@ -167,6 +210,13 @@ private:
   void MarkChanged();
 
   bool ShouldLCDRenderText(FontType aFontType, AntialiasMode aAntialiasMode);
+
+  void DrawGlyphs(ScaledFont* aFont,
+                  const GlyphBuffer& aBuffer,
+                  const Pattern& aPattern,
+                  const StrokeOptions* aStrokeOptions,
+                  const DrawOptions& aOptions,
+                  const GlyphRenderingOptions* aRenderingOptions);
 
   bool UsingSkiaGPU() const;
 
@@ -193,6 +243,13 @@ private:
 
 #ifdef USE_SKIA_GPU
   sk_sp<GrContext> mGrContext;
+#ifdef XP_MORPHOS
+  // CopyRectOnGPU: the one scratch surface, and whether mSurface is a texture
+  // this target made (a wrapped framebuffer snapshots through
+  // glCopyTexSubImage2D, which nothing has proven here).
+  sk_sp<SkSurface> mCopyScratch;
+  bool mOwnsGPUTexture = false;
+#endif
 #endif
 
   IntSize mSize;

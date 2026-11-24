@@ -24,7 +24,9 @@
 #include "Logging.h"
 #include "Tools.h"
 #include "DataSurfaceHelpers.h"
+#include "Swizzle.h"
 #include <algorithm>
+#include <string.h>
 
 #ifdef USE_SKIA_GPU
 #include "GLDefs.h"
@@ -126,17 +128,9 @@ WriteRGBXFormat(uint8_t* aData, const IntSize &aSize,
     return;
   }
 
-  int height = aSize.height;
-  int width = aSize.width * 4;
-
-  for (int row = 0; row < height; ++row) {
-    for (int column = 0; column < width; column += 4) {
-      aData[column + kARGBAlphaOffset] = 0xFF;
-    }
-    aData += aStride;
-  }
-
-  return;
+  SwizzleData(aData, aStride, NativeARGBByteFormat(SurfaceFormat::B8G8R8X8),
+              aData, aStride, NativeARGBByteFormat(SurfaceFormat::B8G8R8A8),
+              aSize);
 }
 
 #ifdef DEBUG
@@ -212,6 +206,161 @@ VerifyRGBXCorners(uint8_t* aData, const IntSize &aSize, const int32_t aStride, S
 }
 #endif
 
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+// TEMP: R16 backing identity of the #phase fills; MOZ_MORPHOS_PHASE_FILL_TRACE=1.
+// GrGpuResource uniqueIDs only: no ref, flush, backend handle, readback or
+// snapshot (a snapshot would itself force copy-on-write on the next draw).
+static int sPhaseIdRecords;
+static uint32_t sPhaseIdSeq;
+static const void* sPhaseDT[4];
+static uint32_t sPhaseTex[8];
+
+static bool
+PhaseIdOn()
+{
+  static const bool sOn = getenv("MOZ_MORPHOS_PHASE_FILL_TRACE") != nullptr;
+  return sOn && sPhaseIdRecords < 32;
+}
+
+static int
+PhaseIdColour(const GrContext* aGr, const Pattern& aPattern)
+{
+  if (!PhaseIdOn() || !aGr || aPattern.GetType() != PatternType::COLOR) {
+    return -1;
+  }
+  const Color& c = static_cast<const ColorPattern&>(aPattern).mColor;
+  static const int kPhase[3][3] = { { 200, 30, 30 }, { 30, 200, 30 }, { 30, 30, 200 } };
+  for (int i = 0; i < 3; ++i) {
+    if (fabs(c.r * 255 - kPhase[i][0]) <= 1 && fabs(c.g * 255 - kPhase[i][1]) <= 1 &&
+        fabs(c.b * 255 - kPhase[i][2]) <= 1) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static GrRenderTarget*
+PhaseTopRT(SkCanvas* aCanvas)
+{
+  GrDrawContext* dc = aCanvas->internal_private_accessTopLayerDrawContext();
+  return dc ? dc->accessRenderTarget() : nullptr;
+}
+
+static uint32_t
+PhaseID(const GrSurface* aSurface)
+{
+  return aSurface ? aSurface->uniqueID() : 0;
+}
+
+static uint32_t
+PhaseTexID(const SkImage* aImage)
+{
+  return aImage ? PhaseID(aImage->getTexture()) : 0;
+}
+
+template <typename T, size_t N>
+static bool
+PhaseSet(T (&aSet)[N], T aValue, bool aAdd)
+{
+  if (!aValue) {
+    return false;
+  }
+  for (T& v : aSet) {
+    if (v == aValue) {
+      return true;
+    }
+    if (!v && aAdd) {
+      v = aValue;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Snapshots and composites repeat every paint; one record per kind, texture
+// and phase-target record keeps them from using up the cap before green.
+static bool
+PhaseIdFresh(int aKind, uint32_t aTex)
+{
+  static uint32_t sLast[2][2];
+  if (sLast[aKind][0] == aTex && sLast[aKind][1] == sPhaseIdSeq) {
+    return false;
+  }
+  sLast[aKind][0] = aTex;
+  sLast[aKind][1] = sPhaseIdSeq;
+  return true;
+}
+
+// pre != post: this draw's predrawNotify replaced the target (copy-on-write).
+// pre == post also covers a failed replaceDrawContext. MarkChanged may already
+// have replaced it before pre, so this sees only the drawRect interval.
+static void
+TracePhaseTarget(int aPhase, const void* aDT, uint32_t aPreRT, SkCanvas* aCanvas)
+{
+  GrRenderTarget* rt = PhaseTopRT(aCanvas);
+  const uint32_t tex = PhaseID(rt ? rt->asTexture() : nullptr);
+  PhaseSet(sPhaseDT, aDT, true);
+  PhaseSet(sPhaseTex, tex, true);
+  ++sPhaseIdSeq;
+  MorphOSTraceFile("bluefox-gpu.log", "phase-target %d %s dt=%p pre=%u post=%u tex=%u %dx%d",
+                   sPhaseIdRecords++, aPhase == 0 ? "red" : aPhase == 1 ? "green" : "blue",
+                   aDT, aPreRT, PhaseID(rt), tex, rt ? rt->width() : 0, rt ? rt->height() : 0);
+}
+
+static void
+TracePhaseSnap(const void* aDT, const void* aSS, const SkImage* aImage)
+{
+  if (!PhaseIdOn()) {
+    return;
+  }
+  const uint32_t tex = PhaseTexID(aImage);
+  if (!tex || !PhaseSet(sPhaseDT, aDT, false) || !PhaseIdFresh(0, tex)) {
+    return;
+  }
+  PhaseSet(sPhaseTex, tex, true);
+  MorphOSTraceFile("bluefox-gpu.log", "phase-snap %d seq=%u dt=%p ss=%p img=%u tex=%u",
+                   sPhaseIdRecords++, sPhaseIdSeq, aDT, aSS, aImage->uniqueID(), tex);
+}
+
+static void
+TracePhaseComposite(const void* aDst, SkCanvas* aDstCanvas, const void* aSS,
+                    const SkImage* aImage, const Rect& aSource)
+{
+  if (!PhaseIdOn()) {
+    return;
+  }
+  const uint32_t tex = PhaseTexID(aImage);
+  if (!PhaseSet(sPhaseTex, tex, false) || !PhaseIdFresh(1, tex)) {
+    return;
+  }
+  MorphOSTraceFile("bluefox-gpu.log",
+                   "phase-composite %d seq=%u dst=%p ss=%p tex=%u dstrt=%u src=%g,%g,%g,%g",
+                   sPhaseIdRecords++, sPhaseIdSeq, aDst, aSS, tex, PhaseID(PhaseTopRT(aDstCanvas)),
+                   (double)aSource.x, (double)aSource.y, (double)aSource.width,
+                   (double)aSource.height);
+}
+#endif
+
+// A surface whose pixels cannot change lets one SkImage wrap them for the
+// surface's lifetime. Ganesh keys its texture cache on the pixelref generation
+// ID, and every MakeFromRaster call makes a new pixelref, so wrapping the same
+// pixels afresh on every draw re-uploads the whole image each time.
+static UserDataKey sSkImageKey;
+
+struct CachedSkImage
+{
+  // The pixels belong to the surface, whose UserData destroys this entry before
+  // the pixels go away. The image carries no release proc on purpose: one that
+  // kept the surface would make the surface hold the image that holds it.
+  sk_sp<SkImage> mImage;
+};
+
+static void
+DestroyCachedSkImage(void* aData)
+{
+  delete static_cast<CachedSkImage*>(aData);
+}
+
 static sk_sp<SkImage>
 GetSkImageForSurface(SourceSurface* aSurface, Maybe<MutexAutoLock>* aLock)
 {
@@ -230,17 +379,50 @@ GetSkImageForSurface(SourceSurface* aSurface, Maybe<MutexAutoLock>* aLock)
     return nullptr;
   }
 
+  // Cache only when the returned image can borrow the caller's surface for the
+  // whole draw: an immutable surface keeps itself alive, and a wrapper made for
+  // one call (a Cairo or tiled copy) is not what the cache is keyed on.
+  // MOZ_MORPHOS_IMGCACHE=0 restores the wrapper-per-draw behaviour for an A/B.
+  static const bool sCacheImages = [] {
+    const char* value = getenv("MOZ_MORPHOS_IMGCACHE");
+    return !MorphOSEnvValueIsZero(value);
+  }();
+  const bool immutable = sCacheImages && surf->IsImmutable() &&
+                         static_cast<SourceSurface*>(surf) == aSurface;
+  if (immutable) {
+    if (CachedSkImage* cached =
+          static_cast<CachedSkImage*>(surf->GetUserData(&sSkImageKey))) {
+      sk_sp<SkImage> image = cached->mImage;
+      surf->Release();
+      return image;
+    }
+  }
+
   SkPixmap pixmap(MakeSkiaImageInfo(surf->GetSize(), surf->GetFormat()),
                   surf->GetData(), surf->Stride());
-  sk_sp<SkImage> image = SkImage::MakeFromRaster(pixmap, ReleaseTemporarySurface, surf);
+  sk_sp<SkImage> image = immutable
+    ? SkImage::MakeFromRaster(pixmap, nullptr, nullptr)
+    : SkImage::MakeFromRaster(pixmap, ReleaseTemporarySurface, surf);
   if (!image) {
-    ReleaseTemporarySurface(nullptr, surf);
+    if (!immutable) {
+      ReleaseTemporarySurface(nullptr, surf);
+    } else {
+      surf->Release();
+    }
     gfxDebug() << "Failed making Skia raster image for temporary surface";
   }
 
   // Skia doesn't support RGBX surfaces so ensure that the alpha value is opaque white.
   MOZ_ASSERT(VerifyRGBXCorners(surf->GetData(), surf->GetSize(),
                                surf->Stride(), surf->GetFormat()));
+  if (image && immutable) {
+    // Main thread only, like the DrawTarget the image is drawn into: UserData
+    // and Skia's caches are not synchronised here.
+    CachedSkImage* entry = new CachedSkImage;
+    entry->mImage = image;
+    surf->AddUserData(&sSkImageKey, entry, DestroyCachedSkImage);
+    surf->Release();
+  }
   return image;
 }
 
@@ -284,6 +466,9 @@ DrawTargetSkia::Snapshot()
       image = SkImage::MakeFromRaster(pixmap, nullptr, nullptr);
     } else {
       image = mSurface->makeImageSnapshot(SkBudgeted::kNo);
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+      TracePhaseSnap(this, snapshot.get(), image.get());
+#endif
     }
     if (!snapshot->InitFromImage(image, mFormat, this)) {
       return nullptr;
@@ -594,6 +779,37 @@ DrawTargetSkia::Flush()
   mCanvas->flush();
 }
 
+static inline bool
+IsExactInteger(SkScalar aValue)
+{
+  return SkScalarIsFinite(aValue) && SkScalarFloorToScalar(aValue) == aValue;
+}
+
+static inline bool
+HasExactImageSize(const SkRect& aRect, int aWidth, int aHeight)
+{
+  return double(aRect.width()) == double(aWidth) &&
+         double(aRect.height()) == double(aHeight);
+}
+
+static inline bool
+CanDrawWholeRasterImage(const SkImage* aImage, const SkRect& aSource,
+                        const SkRect& aDest, const SkMatrix& aMatrix,
+                        bool aOwnedRasterTarget, bool aOver, SkScalar aAlpha)
+{
+  SkPixmap pixels;
+  return aOwnedRasterTarget && !aImage->isOpaque() && aOver && aAlpha == 1.0f &&
+         aSource == SkRect::MakeIWH(aImage->width(), aImage->height()) &&
+         HasExactImageSize(aDest, aImage->width(), aImage->height()) &&
+         IsExactInteger(aDest.x()) && IsExactInteger(aDest.y()) &&
+         !aMatrix.hasPerspective() &&
+         aMatrix.getScaleX() == 1 && aMatrix.getScaleY() == 1 &&
+         aMatrix.getSkewX() == 0 && aMatrix.getSkewY() == 0 &&
+         IsExactInteger(aMatrix.getTranslateX()) &&
+         IsExactInteger(aMatrix.getTranslateY()) &&
+         aImage->peekPixels(&pixels) && pixels.colorType() != kAlpha_8_SkColorType;
+}
+
 void
 DrawTargetSkia::DrawSurface(SourceSurface *aSurface,
                             const Rect &aDest,
@@ -612,6 +828,9 @@ DrawTargetSkia::DrawSurface(SourceSurface *aSurface,
   if (!image) {
     return;
   }
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+  TracePhaseComposite(this, mCanvas.get(), aSurface, image.get(), aSource);
+#endif
 
   SkRect destRect = RectToSkRect(aDest);
   SkRect sourceRect = RectToSkRect(aSource);
@@ -623,7 +842,17 @@ DrawTargetSkia::DrawSurface(SourceSurface *aSurface,
     paint.mPaint.setFilterQuality(kNone_SkFilterQuality);
   }
 
-  mCanvas->drawImageRect(image, sourceRect, destRect, &paint.mPaint);
+  // Preserve the rect path's snapshot-discard optimization for opaque images.
+  // Only owned raster targets qualify; external canvases and GPU stay unchanged.
+  if (CanDrawWholeRasterImage(image.get(), sourceRect, destRect,
+                             mCanvas->getTotalMatrix(),
+                             mSurface && !UsingSkiaGPU(),
+                             aOptions.mCompositionOp == CompositionOp::OP_OVER,
+                             aOptions.mAlpha)) {
+    mCanvas->drawImage(image, destRect.x(), destRect.y(), &paint.mPaint);
+  } else {
+    mCanvas->drawImageRect(image, sourceRect, destRect, &paint.mPaint);
+  }
 }
 
 DrawTargetType
@@ -723,6 +952,48 @@ DrawTargetSkia::DrawSurfaceWithShadow(SourceSurface *aSurface,
   mCanvas->restore();
 }
 
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+// TEMP: R14 lifecycle #phase stays red on the GPU path only. Metadata of the
+// fixture's phase-colour fills on GPU targets; MOZ_MORPHOS_PHASE_FILL_TRACE=1.
+static void
+TracePhaseFill(const void* aDT, SkCanvas* aCanvas, const GrContext* aGr,
+               const IntSize& aSize, const char* aShape, const SkRect& aLocal,
+               const Pattern& aPattern, const DrawOptions& aOptions)
+{
+  static const bool sOn = getenv("MOZ_MORPHOS_PHASE_FILL_TRACE") != nullptr;
+  static int sRecords;
+  if (!sOn || !aGr || sRecords >= 64 || aPattern.GetType() != PatternType::COLOR) {
+    return;
+  }
+  const Color& c = static_cast<const ColorPattern&>(aPattern).mColor;
+  static const int kPhase[3][3] = { { 200, 30, 30 }, { 30, 200, 30 }, { 30, 30, 200 } };
+  int match = -1;
+  for (int i = 0; i < 3 && match < 0; ++i) {
+    if (fabs(c.r * 255 - kPhase[i][0]) <= 1 && fabs(c.g * 255 - kPhase[i][1]) <= 1 &&
+        fabs(c.b * 255 - kPhase[i][2]) <= 1) {
+      match = i;
+    }
+  }
+  if (match < 0) {
+    return;
+  }
+  const SkMatrix& m = aCanvas->getTotalMatrix();
+  SkIRect clip = SkIRect::MakeEmpty();
+  const bool any = aCanvas->getClipDeviceBounds(&clip);
+  MorphOSTraceFile("bluefox-gpu.log",
+                   "phase-fill %d %s %s dt=%p gr=%p %dx%d a=%g alpha=%g op=%d "
+                   "clip=%d:%d,%d,%d,%d rectclip=%d local=%g,%g,%g,%g ctm=%g,%g,%g,%g,%g,%g",
+                   sRecords++, match == 0 ? "red" : match == 1 ? "green" : "blue", aShape,
+                   aDT, (const void*)aGr, aSize.width, aSize.height, (double)c.a,
+                   (double)aOptions.mAlpha, (int)aOptions.mCompositionOp, (int)any,
+                   clip.fLeft, clip.fTop, clip.fRight, clip.fBottom,
+                   (int)aCanvas->isClipRect(), (double)aLocal.fLeft, (double)aLocal.fTop,
+                   (double)aLocal.fRight, (double)aLocal.fBottom, (double)m.getScaleX(),
+                   (double)m.getSkewY(), (double)m.getSkewX(), (double)m.getScaleY(),
+                   (double)m.getTranslateX(), (double)m.getTranslateY());
+}
+#endif
+
 void
 DrawTargetSkia::FillRect(const Rect &aRect,
                          const Pattern &aPattern,
@@ -764,7 +1035,20 @@ DrawTargetSkia::FillRect(const Rect &aRect,
   SkRect rect = RectToSkRect(aRect);
   AutoPaintSetup paint(mCanvas.get(), aOptions, aPattern, &aRect);
 
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+  TracePhaseFill(this, mCanvas.get(), mGrContext.get(), mSize, "rect", rect, aPattern, aOptions);
+  const int phaseId = PhaseIdColour(mGrContext.get(), aPattern);
+  const uint32_t phasePreRT = phaseId >= 0 ? PhaseID(PhaseTopRT(mCanvas.get())) : 0;
+#endif
   mCanvas->drawRect(rect, paint.mPaint);
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+  if (phaseId >= 0) {
+    TracePhaseTarget(phaseId, this, phasePreRT, mCanvas.get());
+    if (getenv("MOZ_MORPHOS_PHASE_FLUSH") != nullptr) {
+      mGrContext->flush();
+    }
+  }
+#endif
 }
 
 void
@@ -845,6 +1129,11 @@ DrawTargetSkia::Fill(const Path *aPath,
     return;
   }
 
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+  TracePhaseFill(this, mCanvas.get(), mGrContext.get(), mSize,
+                 skiaPath->GetPath().isRect(nullptr) ? "pathrect" : "path",
+                 skiaPath->GetPath().getBounds(), aPattern, aOptions);
+#endif
   mCanvas->drawPath(skiaPath->GetPath(), paint.mPaint);
 }
 
@@ -1388,11 +1677,12 @@ CanDrawFont(ScaledFont* aFont)
 }
 
 void
-DrawTargetSkia::FillGlyphs(ScaledFont *aFont,
-                           const GlyphBuffer &aBuffer,
-                           const Pattern &aPattern,
-                           const DrawOptions &aOptions,
-                           const GlyphRenderingOptions *aRenderingOptions)
+DrawTargetSkia::DrawGlyphs(ScaledFont* aFont,
+                           const GlyphBuffer& aBuffer,
+                           const Pattern& aPattern,
+                           const StrokeOptions* aStrokeOptions,
+                           const DrawOptions& aOptions,
+                           const GlyphRenderingOptions* aRenderingOptions)
 {
   if (!CanDrawFont(aFont)) {
     return;
@@ -1401,7 +1691,8 @@ DrawTargetSkia::FillGlyphs(ScaledFont *aFont,
   MarkChanged();
 
 #ifdef MOZ_WIDGET_COCOA
-  if (ShouldUseCGToFillGlyphs(aFont, aRenderingOptions, aPattern)) {
+  if (!aStrokeOptions &&
+      ShouldUseCGToFillGlyphs(aFont, aRenderingOptions, aPattern)) {
     if (FillGlyphsWithCG(aFont, aBuffer, aPattern, aOptions, aRenderingOptions)) {
       return;
     }
@@ -1413,7 +1704,7 @@ DrawTargetSkia::FillGlyphs(ScaledFont *aFont,
   if (!typeface) {
 #if defined(MOZ_WIDGET_COCOA) && \
     (!defined(MAC_OS_X_VERSION_10_5) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_X_VERSION_10_5)
-    if (aFont->GetType() == FontType::MAC &&
+    if (!aStrokeOptions && aFont->GetType() == FontType::MAC &&
         aPattern.GetType() == PatternType::COLOR) {
       NS_WARNING("GetSkTypeface failed; falling back to CG glyph drawing");
       if (FillGlyphsWithCG(aFont, aBuffer, aPattern, aOptions, aRenderingOptions)) {
@@ -1426,6 +1717,11 @@ DrawTargetSkia::FillGlyphs(ScaledFont *aFont,
   }
 
   AutoPaintSetup paint(mCanvas.get(), aOptions, aPattern);
+  if (aStrokeOptions &&
+      !StrokeOptionsToPaint(paint.mPaint, *aStrokeOptions)) {
+    return;
+  }
+
   AntialiasMode aaMode = aFont->GetDefaultAAMode();
   if (aOptions.mAntialiasMode != AntialiasMode::DEFAULT) {
     aaMode = aOptions.mAntialiasMode;
@@ -1449,6 +1745,11 @@ DrawTargetSkia::FillGlyphs(ScaledFont *aFont,
     // SkFontHost_cairo does not support subpixel text positioning,
     // so only enable it for other font hosts.
     useSubpixelText = false;
+#ifdef XP_MORPHOS
+    // Native hinting snaps stems hard at small sizes and reads as aliased
+    // under the forced grayscale A8 mask.
+    paint.mPaint.setHinting(SkPaint::kSlight_Hinting);
+#endif
     break;
   case FontType::MAC:
     if (aaMode == AntialiasMode::GRAY) {
@@ -1511,6 +1812,27 @@ DrawTargetSkia::FillGlyphs(ScaledFont *aFont,
   }
 
   mCanvas->drawPosText(&indices.front(), aBuffer.mNumGlyphs*2, &offsets.front(), paint.mPaint);
+}
+
+void
+DrawTargetSkia::FillGlyphs(ScaledFont* aFont,
+                           const GlyphBuffer& aBuffer,
+                           const Pattern& aPattern,
+                           const DrawOptions& aOptions,
+                           const GlyphRenderingOptions* aRenderingOptions)
+{
+  DrawGlyphs(aFont, aBuffer, aPattern, nullptr, aOptions, aRenderingOptions);
+}
+
+void
+DrawTargetSkia::StrokeGlyphs(ScaledFont* aFont,
+                             const GlyphBuffer& aBuffer,
+                             const Pattern& aPattern,
+                             const StrokeOptions& aStrokeOptions,
+                             const DrawOptions& aOptions,
+                             const GlyphRenderingOptions* aRenderingOptions)
+{
+  DrawGlyphs(aFont, aBuffer, aPattern, &aStrokeOptions, aOptions, aRenderingOptions);
 }
 
 void
@@ -1860,6 +2182,128 @@ DrawTargetSkia::CopySurface(SourceSurface *aSurface,
   mCanvas->restore();
 }
 
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+// 0: not run, 1: passed in every context so far, -1: failed once.
+static int sGPUCopyRectSelfTest;
+
+void
+DrawTargetSkia::SetGPUCopyRectSelfTest(bool aPassed)
+{
+  sGPUCopyRectSelfTest = aPassed && sGPUCopyRectSelfTest >= 0 ? 1 : -1;
+}
+
+bool
+DrawTargetSkia::GPUCopyRectRequested()
+{
+  // Default off until the copy is proven on hardware.
+  static const bool sRequested = [] {
+    return MorphOSEnvValueIsOne(getenv("MOZ_MORPHOS_GPUCOPYRECT")) != 0;
+  }();
+  return sRequested;
+}
+
+const char*
+DrawTargetSkia::GPUCopyRectRefusal() const
+{
+  if (!GPUCopyRectRequested()) {
+    return "not requested";
+  }
+  if (sGPUCopyRectSelfTest <= 0) {
+    return sGPUCopyRectSelfTest ? "self-test failed" : "self-test not run";
+  }
+  if (!mOwnsGPUTexture || !mGrContext || mGrContext->abandoned()) {
+    return "no live GPU texture target";
+  }
+  // A held snapshot shares the texture, so the first draw would go through the
+  // copy-on-write this exists to avoid; a pushed layer redirects mCanvas.
+  if (mSnapshot) {
+    return "snapshot held";
+  }
+  if (!mPushedLayers.empty()) {
+    return "layer pushed";
+  }
+  return nullptr;
+}
+
+bool
+DrawTargetSkia::CopySurfaceRectOnGPU(GrContext* aContext, SkSurface* aSurface,
+                                     sk_sp<SkSurface>& aScratch,
+                                     const SkIRect& aSource,
+                                     const SkIPoint& aDestination)
+{
+  SkCanvas* canvas = aSurface->getCanvas();
+  if (!aScratch) {
+    aScratch = SkSurface::MakeRenderTarget(aContext, SkBudgeted::kYes,
+                                           canvas->imageInfo());
+    if (!aScratch) {
+      return false;
+    }
+  }
+  SkCanvas* scratch = aScratch->getCanvas();
+  SkPaint paint;
+  paint.setBlendMode(SkBlendMode::kSrc);
+  {
+    // Shares aSurface's texture, no pixel copy. SkSurface keeps its own
+    // reference; copy-on-write happens only if somebody else still holds the
+    // image at the next draw (SkSurface_Base::aboutToDraw), so ours ends with
+    // this block, before aSurface's canvas is touched.
+    sk_sp<SkImage> image = aSurface->makeImageSnapshot(SkBudgeted::kYes);
+    if (!image) {
+      return false;
+    }
+    scratch->save();
+    scratch->clipRect(SkRect::Make(aSource), kReplace_SkClipOp);
+    scratch->drawImage(image, 0, 0, &paint);
+    scratch->restore();
+    // The read of aSurface is issued before anything writes to it.
+    scratch->flush();
+  }
+  sk_sp<SkImage> kept = aScratch->makeImageSnapshot(SkBudgeted::kYes);
+  if (!kept) {
+    return false;
+  }
+  // Like CopySurface: device space, the destination rect replaces the clip,
+  // and matrix, clip and save count are back as they were afterwards.
+  canvas->save();
+  canvas->resetMatrix();
+  canvas->clipRect(SkRect::MakeXYWH(SkIntToScalar(aDestination.x()),
+                                    SkIntToScalar(aDestination.y()),
+                                    SkIntToScalar(aSource.width()),
+                                    SkIntToScalar(aSource.height())),
+                   kReplace_SkClipOp);
+  canvas->drawImage(kept, SkIntToScalar(aDestination.x() - aSource.x()),
+                    SkIntToScalar(aDestination.y() - aSource.y()), &paint);
+  canvas->restore();
+  return true;
+}
+
+bool
+DrawTargetSkia::CopyRectOnGPU(const IntRect& aSourceRect, const IntPoint& aDestination)
+{
+  if (GPUCopyRectRefusal()) {
+    if (mGrContext && mGrContext->abandoned()) {
+      mCopyScratch = nullptr;
+    }
+    return false;
+  }
+  // No snapshot is held (checked above), so this detaches nothing; it stays
+  // for the day that check changes.
+  MarkChanged();
+  return CopySurfaceRectOnGPU(mGrContext.get(), mSurface.get(), mCopyScratch,
+                              SkIRect::MakeXYWH(aSourceRect.x, aSourceRect.y,
+                                                aSourceRect.width, aSourceRect.height),
+                              SkIPoint::Make(aDestination.x, aDestination.y));
+}
+
+void
+DrawTargetSkia::CopyRect(const IntRect& aSourceRect, const IntPoint& aDestination)
+{
+  if (!CopyRectOnGPU(aSourceRect, aDestination)) {
+    DrawTarget::CopyRect(aSourceRect, aDestination);
+  }
+}
+#endif
+
 bool
 DrawTargetSkia::Init(const IntSize &aSize, SurfaceFormat aFormat)
 {
@@ -1953,6 +2397,33 @@ DrawTargetSkia::InitWithGrContext(GrContext* aGrContext,
   mSize = aSize;
   mFormat = aFormat;
   mCanvas = sk_ref_sp(mSurface->getCanvas());
+#ifdef XP_MORPHOS
+  mOwnsGPUTexture = true;
+#endif
+  return true;
+}
+
+bool
+DrawTargetSkia::InitWithBackendRenderTarget(GrContext* aGrContext,
+                                            const GrBackendRenderTargetDesc& aDesc)
+{
+  MOZ_ASSERT(aGrContext, "null GrContext");
+
+  if (aDesc.fWidth <= 0 || aDesc.fHeight <= 0 ||
+      size_t(std::max(aDesc.fWidth, aDesc.fHeight)) > GetMaxSurfaceSize()) {
+    return false;
+  }
+
+  mSurface = SkSurface::MakeFromBackendRenderTarget(aGrContext, aDesc, nullptr);
+  if (!mSurface) {
+    return false;
+  }
+
+  mGrContext = sk_ref_sp(aGrContext);
+  mSize = IntSize(aDesc.fWidth, aDesc.fHeight);
+  mCanvas = sk_ref_sp(mSurface->getCanvas());
+  const SkImageInfo& info = mCanvas->imageInfo();
+  mFormat = SkiaColorTypeToGfxFormat(info.colorType(), info.alphaType());
   return true;
 }
 

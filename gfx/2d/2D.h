@@ -368,6 +368,15 @@ public:
     return mUserData.Get(key);
   }
 
+  /**
+   * True once the owner of the pixels guarantees they cannot change again (a
+   * decoded image frame that will not be drawn into). Backends may then keep
+   * what they build from them, such as a GPU texture wrapper, for the
+   * surface's lifetime instead of rebuilding it on every use.
+   */
+  bool IsImmutable() const { return mIsImmutable; }
+  void SetImmutable() { mIsImmutable = true; }
+
 protected:
   friend class DrawTargetCaptureImpl;
   friend class StoredPattern;
@@ -379,6 +388,7 @@ protected:
   virtual void GuaranteePersistance() {}
 
   UserData mUserData;
+  bool mIsImmutable = false;
 };
 
 class DataSourceSurface : public SourceSurface
@@ -972,13 +982,23 @@ public:
                     const DrawOptions &aOptions = DrawOptions()) = 0;
 
   /**
-   * Fill a series of clyphs on the draw target with a certain source pattern.
+   * Fill a series of glyphs on the draw target with a certain source pattern.
    */
   virtual void FillGlyphs(ScaledFont *aFont,
                           const GlyphBuffer &aBuffer,
                           const Pattern &aPattern,
                           const DrawOptions &aOptions = DrawOptions(),
                           const GlyphRenderingOptions *aRenderingOptions = nullptr) = 0;
+
+  /**
+   * Stroke a series of glyphs on the draw target with a certain source pattern.
+   */
+  virtual void StrokeGlyphs(ScaledFont* aFont,
+                            const GlyphBuffer& aBuffer,
+                            const Pattern& aPattern,
+                            const StrokeOptions& aStrokeOptions = StrokeOptions(),
+                            const DrawOptions& aOptions = DrawOptions(),
+                            const GlyphRenderingOptions* aRenderingOptions = nullptr);
 
   /**
    * This takes a source pattern and a mask, and composites the source pattern
@@ -1440,7 +1460,7 @@ public:
                                     SourceSurfaceDeallocator aDeallocator = nullptr,
                                     void* aClosure = nullptr);
 
-  static void
+  static bool
     CopyDataSourceSurface(DataSourceSurface* aSource,
                           DataSourceSurface* aDest);
 

@@ -642,12 +642,19 @@ DrawTargetCairo::GetType() const
 {
   if (mContext) {
     cairo_surface_type_t type = cairo_surface_get_type(mSurface);
+#if defined(XP_MORPHOS) && !defined(MOZ_TREE_CAIRO)
+    // The MorphOS system cairo.library predates cairo_tee_surface_* and this
+    // configuration never creates a tee surface (CreateShadowDrawTarget below
+    // skips the blurred-mask path), so the TEE case cannot occur.
+    MOZ_ASSERT(type != CAIRO_SURFACE_TYPE_TEE, "no tee surfaces here");
+#else
     if (type == CAIRO_SURFACE_TYPE_TEE) {
       type = cairo_surface_get_type(cairo_tee_surface_index(mSurface, 0));
       MOZ_ASSERT(type != CAIRO_SURFACE_TYPE_TEE, "C'mon!");
       MOZ_ASSERT(type == cairo_surface_get_type(cairo_tee_surface_index(mSurface, 1)),
                  "What should we do here?");
     }
+#endif
     switch (type) {
     case CAIRO_SURFACE_TYPE_PDF:
     case CAIRO_SURFACE_TYPE_PS:
@@ -939,6 +946,12 @@ DrawTargetCairo::DrawSurfaceWithShadow(SourceSurface *aSurface,
 
   // We only use the A8 surface for blurred shadows. Unblurred shadows can just
   // use the RGBA surface directly.
+#if defined(XP_MORPHOS) && !defined(MOZ_TREE_CAIRO)
+  // No tee surfaces in the system cairo.library (see CreateShadowDrawTarget),
+  // so shadow sources are plain surfaces and take the non-tee path.
+  blursurf = sourcesurf;
+  surf = sourcesurf;
+#else
   if (cairo_surface_get_type(sourcesurf) == CAIRO_SURFACE_TYPE_TEE) {
     blursurf = cairo_tee_surface_index(sourcesurf, 0);
     surf = cairo_tee_surface_index(sourcesurf, 1);
@@ -946,6 +959,7 @@ DrawTargetCairo::DrawSurfaceWithShadow(SourceSurface *aSurface,
     blursurf = sourcesurf;
     surf = sourcesurf;
   }
+#endif
 
   if (aSigma != 0.0f) {
     MOZ_ASSERT(cairo_surface_get_type(blursurf) == CAIRO_SURFACE_TYPE_IMAGE);
@@ -1094,7 +1108,8 @@ DrawTargetCairo::FillRect(const Rect &aRect,
 
   bool pathBoundsClip = false;
 
-  if (r.Contains(GetUserSpaceClip())) {
+  if (!IsOperatorBoundByMask(aOptions.mCompositionOp) &&
+      r.Contains(GetUserSpaceClip())) {
     pathBoundsClip = true;
   }
 
@@ -1948,6 +1963,18 @@ DrawTargetCairo::CreateShadowDrawTarget(const IntSize &aSize, SurfaceFormat aFor
     }
   }
 
+#if defined(XP_MORPHOS) && !defined(MOZ_TREE_CAIRO)
+  // The system cairo.library predates cairo_tee_surface_*: the blurred mask
+  // would need one, so hand back the plain surface instead and let the shadow
+  // be drawn unblurred (PORTING-NOTES.md, "System-library stub path").
+  {
+    RefPtr<DrawTargetCairo> target = new DrawTargetCairo();
+    if (target->InitAlreadyReferenced(similar, aSize)) {
+      return target.forget();
+    }
+    return nullptr;
+  }
+#else
   cairo_surface_t* blursurf = cairo_image_surface_create(CAIRO_FORMAT_A8,
                                                          aSize.width,
                                                          aSize.height);
@@ -1971,6 +1998,7 @@ DrawTargetCairo::CreateShadowDrawTarget(const IntSize &aSize, SurfaceFormat aFor
     return target.forget();
   }
   return nullptr;
+#endif
 }
 
 static inline pixman_format_code_t

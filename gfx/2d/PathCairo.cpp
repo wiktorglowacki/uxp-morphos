@@ -233,6 +233,11 @@ PathCairo::GetStrokedBounds(const StrokeOptions &aStrokeOptions,
 
   cairo_stroke_extents(mContainingContext, &x1, &y1, &x2, &y2);
   Rect bounds((Float)x1, (Float)y1, (Float)(x2 - x1), (Float)(y2 - y1));
+  // As PathSkia: stroking can overflow a finite path (or the narrowing to
+  // Float can); such bounds are empty, not infinite or NaN.
+  if (!bounds.IsFinite()) {
+    return Rect();
+  }
   return aTransform.TransformBounds(bounds);
 }
 
