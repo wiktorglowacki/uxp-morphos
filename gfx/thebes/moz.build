@@ -104,6 +104,20 @@ elif 'gtk' in CONFIG['MOZ_WIDGET_TOOLKIT']:
             'gfxXlibSurface.cpp',
         ]
 
+elif CONFIG['MOZ_WIDGET_TOOLKIT'] == 'morphos':
+    EXPORTS += [
+        'gfxFT2FontBase.h',
+        'gfxMorphOSFontList.h',
+        'gfxPlatformMorphOS.h',
+    ]
+    SOURCES += [
+        'gfxFT2FontBase.cpp',
+        'gfxFT2Utils.cpp',
+        'gfxMorphOSFontList.cpp',
+        'gfxPlatformMorphOS.cpp',
+    ]
+    CXXFLAGS += CONFIG['CAIRO_FT_CFLAGS']
+
 elif CONFIG['MOZ_WIDGET_TOOLKIT'] == 'windows':
     EXPORTS += [
         'gfxDWriteFonts.h',

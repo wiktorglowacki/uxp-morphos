@@ -60,6 +60,11 @@ SOURCES += [
     'pixman.c',
 ]
 
+# The scalar loops have exact native pixel coverage and a measured e5500 gain.
+if (CONFIG['OS_TARGET'] == 'MorphOS' and CONFIG['CC_TYPE'] == 'gcc' and
+        CONFIG['MOZ_OPTIMIZE']):
+    SOURCES['pixman-fast-path.c'].flags += ['-O2']
+
 # We allow warnings for third-party code that can be updated from upstream.
 ALLOW_COMPILER_WARNINGS = True
 

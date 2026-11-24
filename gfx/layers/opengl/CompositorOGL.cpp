@@ -1709,7 +1709,9 @@ CompositorOGL::CopyToTarget(DrawTarget* aTarget, const nsIntPoint& aTopLeft, con
     return;
   }
 
-  ReadPixelsIntoDataSurface(mGLContext, source);
+  if (!ReadPixelsIntoDataSurface(mGLContext, source)) {
+    return;
+  }
 
   // Map from GL space to Cairo space and reverse the world transform.
   Matrix glToCairoTransform = aTransform;

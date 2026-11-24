@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Graphics service regression</title>
+<pre id="result">RUNNING</pre>
+<script>
+let result = document.getElementById("result");
+try {
+  let contexts = 0;
+  for (let i = 0; i < 20; ++i) {
+    for (let type of ["webgl", "webgl2"]) {
+      for (let caveat of [false, true]) {
+        let canvas = document.createElement("canvas");
+        canvas.width = 300;
+        canvas.height = 150;
+        let gl = canvas.getContext(type, {failIfMajorPerformanceCaveat: caveat});
+        if (gl) {
+          ++contexts;
+          gl.getParameter(gl.VERSION);
+          let lose = gl.getExtension("WEBGL_lose_context");
+          if (lose) lose.loseContext();
+        }
+      }
+    }
+  }
+  result.textContent = "GFXINFO_SERVICE_PASS attempts=80 contexts=" + contexts;
+} catch (error) {
+  result.textContent = "GFXINFO_SERVICE_FAIL " + error;
+  throw error;
+}
+</script>

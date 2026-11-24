@@ -122,7 +122,8 @@ NotifySubdocumentInvalidation(Layer* aLayer, NotifySubDocInvalidationFunc aCallb
       {
         ContainerLayer* container = layer->AsContainerLayer();
         if (container) {
-          aCallback(container, container->GetLocalVisibleRegion().ToUnknownRegion());
+          nsIntRegion region = container->GetLocalVisibleRegion().ToUnknownRegion();
+          aCallback(container, &region);
         }
       });
 }
@@ -167,14 +168,16 @@ protected:
   LayerPropertiesBase& operator=(const LayerPropertiesBase& a) = delete;
 
 public:
-  virtual nsIntRegion ComputeDifferences(Layer* aRoot,
-                                         NotifySubDocInvalidationFunc aCallback,
-                                         bool* aGeometryChanged);
+  virtual bool ComputeDifferences(Layer* aRoot,
+                                  nsIntRegion& aOutRegion,
+                                  NotifySubDocInvalidationFunc aCallback,
+                                  bool* aGeometryChanged);
 
   virtual void MoveBy(const IntPoint& aOffset);
 
-  nsIntRegion ComputeChange(NotifySubDocInvalidationFunc aCallback,
-                            bool& aGeometryChanged)
+  bool ComputeChange(nsIntRegion& aOutRegion,
+                     NotifySubDocInvalidationFunc aCallback,
+                     bool& aGeometryChanged)
   {
     // Bug 1251615: This canary is sometimes hit. We're still not sure why.
     mCanary.Check();
@@ -194,6 +197,11 @@ public:
       }
     }
 
+    // Note that we don't bailout early in general since this function
+    // clears some persistent state at the end. Instead we set an overflow
+    // flag and check it right before returning.
+    bool areaOverflowed = false;
+
     Layer* otherMask = mLayer->GetMaskLayer();
     if ((mMaskLayer ? mMaskLayer->mLayer : nullptr) != otherMask ||
         ancestorMaskChanged ||
@@ -202,27 +210,42 @@ public:
         transformChanged)
     {
       aGeometryChanged = true;
-      result = OldTransformedBounds();
-      AddRegion(result, NewTransformedBounds());
+      Maybe<IntRect> oldBounds = OldTransformedBounds();
+      Maybe<IntRect> newBounds = NewTransformedBounds();
+      if (oldBounds && newBounds) {
+        result = oldBounds.value();
+        AddRegion(result, newBounds.value());
+      } else {
+        areaOverflowed = true;
+      }
 
       // We can't bail out early because we need to update mChildrenChanged.
     }
 
-    AddRegion(result, ComputeChangeInternal(aCallback, aGeometryChanged));
+    nsIntRegion internal;
+    if (!ComputeChangeInternal(internal, aCallback, aGeometryChanged)) {
+      areaOverflowed = true;
+    }
+    AddRegion(result, internal);
     AddTransformedRegion(result, mLayer->GetInvalidRegion().GetRegion(), mTransform);
 
     if (mMaskLayer && otherMask) {
-      AddTransformedRegion(result, mMaskLayer->ComputeChange(aCallback, aGeometryChanged),
-                           mTransform);
+      nsIntRegion mask;
+      if (!mMaskLayer->ComputeChange(mask, aCallback, aGeometryChanged)) {
+        areaOverflowed = true;
+      }
+      AddTransformedRegion(result, mask, mTransform);
     }
 
     for (size_t i = 0;
          i < std::min(mAncestorMaskLayers.Length(), mLayer->GetAncestorMaskLayerCount());
          i++)
     {
-      AddTransformedRegion(result,
-                           mAncestorMaskLayers[i]->ComputeChange(aCallback, aGeometryChanged),
-                           mTransform);
+      nsIntRegion mask;
+      if (!mAncestorMaskLayers[i]->ComputeChange(mask, aCallback, aGeometryChanged)) {
+        areaOverflowed = true;
+      }
+      AddTransformedRegion(result, mask, mTransform);
     }
 
     if (mUseClipRect && otherClip) {
@@ -235,7 +258,13 @@ public:
     }
 
     mLayer->ClearInvalidRect();
-    return result;
+
+    if (areaOverflowed) {
+      return false;
+    }
+
+    aOutRegion = Move(result);
+    return true;
   }
 
   void CheckCanary()
@@ -244,21 +273,32 @@ public:
     mLayer->CheckCanary();
   }
 
-  virtual IntRect NewTransformedBounds()
-  {
+  IntRect NewTransformedBoundsForLeaf() {
     return TransformRect(mLayer->GetLocalVisibleRegion().ToUnknownRegion().GetBounds(),
                          GetTransformForInvalidation(mLayer));
   }
 
-  virtual IntRect OldTransformedBounds()
-  {
+  IntRect OldTransformedBoundsForLeaf() {
     return TransformRect(mVisibleRegion.ToUnknownRegion().GetBounds(), mTransform);
   }
 
-  virtual nsIntRegion ComputeChangeInternal(NotifySubDocInvalidationFunc aCallback,
-                                            bool& aGeometryChanged)
+  virtual Maybe<IntRect> NewTransformedBounds()
   {
-    return IntRect();
+    return Some(NewTransformedBoundsForLeaf());
+  }
+
+  virtual Maybe<IntRect> OldTransformedBounds()
+  {
+    return Some(OldTransformedBoundsForLeaf());
+  }
+
+  // Returns false if a calculation overflowed; aOutRegion is then unset and
+  // the whole area of the layer must be treated as invalid.
+  virtual bool ComputeChangeInternal(nsIntRegion& aOutRegion,
+                                     NotifySubDocInvalidationFunc aCallback,
+                                     bool& aGeometryChanged)
+  {
+    return true;
   }
 
   RefPtr<Layer> mLayer;
@@ -292,8 +332,9 @@ protected:
   ContainerLayerProperties& operator=(const ContainerLayerProperties& a) = delete;
 
 public:
-  nsIntRegion ComputeChangeInternal(NotifySubDocInvalidationFunc aCallback,
-                                    bool& aGeometryChanged) override
+  bool ComputeChangeInternal(nsIntRegion& aOutRegion,
+                             NotifySubDocInvalidationFunc aCallback,
+                             bool& aGeometryChanged) override
   {
     // Make sure we got our virtual call right
     mSubtypeCanary.Check();
@@ -304,12 +345,19 @@ public:
     container->CheckCanary();
 
     bool childrenChanged = false;
+    bool areaOverflowed = false;
 
     if (mPreXScale != container->GetPreXScale() ||
         mPreYScale != container->GetPreYScale()) {
       aGeometryChanged = true;
-      invalidOfLayer = OldTransformedBounds();
-      AddRegion(invalidOfLayer, NewTransformedBounds());
+      Maybe<IntRect> oldBounds = OldTransformedBounds();
+      Maybe<IntRect> newBounds = NewTransformedBounds();
+      if (oldBounds && newBounds) {
+        invalidOfLayer = oldBounds.value();
+        AddRegion(invalidOfLayer, newBounds.value());
+      } else {
+        areaOverflowed = true;
+      }
       childrenChanged = true;
 
       // Can't bail out early, we need to update the child container layers
@@ -343,14 +391,21 @@ public:
             // rather than removed, we will invalidate their new area when we
             // encounter them in the new list):
             for (uint32_t j = i; j < childsOldIndex; ++j) {
-              AddRegion(result, mChildren[j]->OldTransformedBounds());
+              if (Maybe<IntRect> bounds = mChildren[j]->OldTransformedBounds()) {
+                AddRegion(result, bounds.value());
+              } else {
+                areaOverflowed = true;
+              }
               childrenChanged |= true;
             }
             if (childsOldIndex >= mChildren.Length()) {
               MOZ_CRASH("Out of bounds");
             }
             // Invalidate any regions of the child that have changed:
-            nsIntRegion region = mChildren[childsOldIndex]->ComputeChange(aCallback, aGeometryChanged);
+            nsIntRegion region;
+            if (!mChildren[childsOldIndex]->ComputeChange(region, aCallback, aGeometryChanged)) {
+              areaOverflowed = true;
+            }
             i = childsOldIndex + 1;
             if (!region.IsEmpty()) {
               AddRegion(result, region);
@@ -386,16 +441,25 @@ public:
     // Process remaining removed children.
     while (i < mChildren.Length()) {
       childrenChanged |= true;
-      AddRegion(result, mChildren[i]->OldTransformedBounds());
+      if (Maybe<IntRect> bounds = mChildren[i]->OldTransformedBounds()) {
+        AddRegion(result, bounds.value());
+      } else {
+        areaOverflowed = true;
+      }
       i++;
     }
 
     if (aCallback) {
-      aCallback(container, result);
+      aCallback(container, areaOverflowed ? nullptr : &result);
     }
 
-    if (childrenChanged) {
+    if (childrenChanged || areaOverflowed) {
       container->SetChildrenChanged(true);
+    }
+
+    // Safe to bail out early now, persistent state has been set.
+    if (areaOverflowed) {
+      return false;
     }
 
     if (!mLayer->Extend3DContext()) {
@@ -406,30 +470,47 @@ public:
 
     result.OrWith(invalidOfLayer);
 
-    return result;
+    aOutRegion = Move(result);
+    return true;
   }
 
-  IntRect NewTransformedBounds() override
+  Maybe<IntRect> NewTransformedBounds() override
   {
     if (mLayer->Extend3DContext()) {
       IntRect result;
       for (UniquePtr<LayerPropertiesBase>& child : mChildren) {
-        result = result.Union(child->NewTransformedBounds());
+        Maybe<IntRect> childBounds = child->NewTransformedBounds();
+        if (!childBounds) {
+          return Nothing();
+        }
+        Maybe<IntRect> combined = result.SafeUnion(childBounds.value());
+        if (!combined) {
+          return Nothing();
+        }
+        result = combined.value();
       }
-      return result;
+      return Some(result);
     }
 
     return LayerPropertiesBase::NewTransformedBounds();
   }
 
-  IntRect OldTransformedBounds() override
+  Maybe<IntRect> OldTransformedBounds() override
   {
     if (mLayer->Extend3DContext()) {
       IntRect result;
       for (UniquePtr<LayerPropertiesBase>& child : mChildren) {
-        result = result.Union(child->OldTransformedBounds());
+        Maybe<IntRect> childBounds = child->OldTransformedBounds();
+        if (!childBounds) {
+          return Nothing();
+        }
+        Maybe<IntRect> combined = result.SafeUnion(childBounds.value());
+        if (!combined) {
+          return Nothing();
+        }
+        result = combined.value();
       }
-      return result;
+      return Some(result);
     }
     return LayerPropertiesBase::OldTransformedBounds();
   }
@@ -454,23 +535,23 @@ protected:
   ColorLayerProperties& operator=(const ColorLayerProperties& a) = delete;
 
 public:
-  virtual nsIntRegion ComputeChangeInternal(NotifySubDocInvalidationFunc aCallback,
-                                            bool& aGeometryChanged)
+  bool ComputeChangeInternal(nsIntRegion& aOutRegion,
+                             NotifySubDocInvalidationFunc aCallback,
+                             bool& aGeometryChanged) override
   {
     ColorLayer* color = static_cast<ColorLayer*>(mLayer.get());
 
     if (mColor != color->GetColor()) {
       aGeometryChanged = true;
-      return NewTransformedBounds();
+      aOutRegion = NewTransformedBoundsForLeaf();
+      return true;
     }
 
     nsIntRegion boundsDiff;
     boundsDiff.Xor(mBounds, color->GetBounds());
 
-    nsIntRegion result;
-    AddTransformedRegion(result, boundsDiff, mTransform);
-
-    return result;
+    AddTransformedRegion(aOutRegion, boundsDiff, mTransform);
+    return true;
   }
 
   Color mColor;
@@ -505,16 +586,18 @@ struct ImageLayerProperties : public LayerPropertiesBase
     }
   }
 
-  virtual nsIntRegion ComputeChangeInternal(NotifySubDocInvalidationFunc aCallback,
-                                            bool& aGeometryChanged)
+  bool ComputeChangeInternal(nsIntRegion& aOutRegion,
+                             NotifySubDocInvalidationFunc aCallback,
+                             bool& aGeometryChanged) override
   {
     ImageLayer* imageLayer = static_cast<ImageLayer*>(mLayer.get());
 
     if (!imageLayer->GetLocalVisibleRegion().ToUnknownRegion().IsEqual(mVisibleRegion)) {
       aGeometryChanged = true;
-      IntRect result = NewTransformedBounds();
-      result = result.Union(OldTransformedBounds());
-      return result;
+      IntRect result = NewTransformedBoundsForLeaf();
+      result = result.Union(OldTransformedBoundsForLeaf());
+      aOutRegion = result;
+      return true;
     }
 
     ImageContainer* container = imageLayer->GetContainer();
@@ -539,12 +622,14 @@ struct ImageLayerProperties : public LayerPropertiesBase
           size = host->GetImageSize();
         }
         IntRect rect(0, 0, size.width, size.height);
-        return TransformRect(rect, GetTransformForInvalidation(mLayer));
+        aOutRegion = TransformRect(rect, GetTransformForInvalidation(mLayer));
+        return true;
       }
-      return NewTransformedBounds();
+      aOutRegion = NewTransformedBoundsForLeaf();
+      return true;
     }
 
-    return IntRect();
+    return true;
   }
 
   RefPtr<ImageContainer> mContainer;
@@ -566,8 +651,9 @@ struct CanvasLayerProperties : public LayerPropertiesBase
     mFrameID = mImageHost ? mImageHost->GetFrameID() : -1;
   }
 
-  virtual nsIntRegion ComputeChangeInternal(NotifySubDocInvalidationFunc aCallback,
-                                            bool& aGeometryChanged)
+  bool ComputeChangeInternal(nsIntRegion& aOutRegion,
+                             NotifySubDocInvalidationFunc aCallback,
+                             bool& aGeometryChanged) override
   {
     CanvasLayer* canvasLayer = static_cast<CanvasLayer*>(mLayer.get());
 
@@ -575,10 +661,11 @@ struct CanvasLayerProperties : public LayerPropertiesBase
     if (host && host->GetFrameID() != mFrameID) {
       aGeometryChanged = true;
 
-      return NewTransformedBounds();
+      aOutRegion = NewTransformedBoundsForLeaf();
+      return true;
     }
 
-    return IntRect();
+    return true;
   }
 
   RefPtr<ImageHost> mImageHost;
@@ -641,8 +728,9 @@ LayerProperties::ClearInvalidations(Layer *aLayer)
       );
 }
 
-nsIntRegion
-LayerPropertiesBase::ComputeDifferences(Layer* aRoot, NotifySubDocInvalidationFunc aCallback,
+bool
+LayerPropertiesBase::ComputeDifferences(Layer* aRoot, nsIntRegion& aOutRegion,
+                                        NotifySubDocInvalidationFunc aCallback,
                                         bool* aGeometryChanged = nullptr)
 {
   NS_ASSERTION(aRoot, "Must have a layer tree to compare against!");
@@ -652,20 +740,28 @@ LayerPropertiesBase::ComputeDifferences(Layer* aRoot, NotifySubDocInvalidationFu
     } else {
       ClearInvalidations(aRoot);
     }
-    IntRect result = TransformRect(aRoot->GetLocalVisibleRegion().ToUnknownRegion().GetBounds(),
-                                     aRoot->GetLocalTransform());
-    result = result.Union(OldTransformedBounds());
     if (aGeometryChanged != nullptr) {
       *aGeometryChanged = true;
     }
-    return result;
+    IntRect bounds = TransformRect(aRoot->GetLocalVisibleRegion().ToUnknownRegion().GetBounds(),
+                                   aRoot->GetLocalTransform());
+    Maybe<IntRect> oldBounds = OldTransformedBounds();
+    if (!oldBounds) {
+      return false;
+    }
+    Maybe<IntRect> result = bounds.SafeUnion(oldBounds.value());
+    if (!result) {
+      return false;
+    }
+    aOutRegion = result.value();
+    return true;
   } else {
     bool geometryChanged = (aGeometryChanged != nullptr) ? *aGeometryChanged : false;
-    nsIntRegion invalid = ComputeChange(aCallback, geometryChanged);
+    bool ok = ComputeChange(aOutRegion, aCallback, geometryChanged);
     if (aGeometryChanged != nullptr) {
       *aGeometryChanged = geometryChanged;
     }
-    return invalid;
+    return ok;
   }
 }
 

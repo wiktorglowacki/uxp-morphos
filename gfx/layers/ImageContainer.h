@@ -553,6 +553,25 @@ public:
   }
 
   /**
+   * For layer managers that paint the image themselves (no compositor, so no
+   * ImageCompositeNotification ever arrives): aImage has just been painted to
+   * the screen.  Counts it into GetPaintCount() the first time it is seen and
+   * records GetPaintDelay().  Can be called from any thread.
+   */
+  void NotifyPainted(Image* aImage);
+
+  /**
+   * True when the image a paint would pick now -- chosen by time stamp from
+   * the current list, the way AutoLockImage::GetImage(TimeStamp) does -- is
+   * the one NotifyPainted() saw last, i.e. a repaint would show the same
+   * picture.  Also true for an empty list.  A container that is painted by a
+   * manager NotifyPainted() does not count for (inactive, offscreen) answers
+   * false whenever it has an image: the caller then repaints, which is the
+   * safe direction.  Can be called from any thread.
+   */
+  bool IsDueImagePainted();
+
+  /**
    * An entry in the current image list "expires" when the entry has an
    * non-null timestamp, and in a SetCurrentImages call the new image list is
    * non-empty, the timestamp of the first new image is non-null and greater
@@ -609,6 +628,9 @@ private:
   // threadsafe.
   uint32_t mPaintCount;
 
+  // Serial of the image NotifyPainted() counted last; image serials start at 1.
+  int32_t mLastPaintedSerial;
+
   // See GetPaintDelay. Accessed only with mReentrantMonitor held.
   TimeDuration mPaintDelay;
 
@@ -659,6 +681,23 @@ public:
   Image* GetImage() const
   {
     return mImages.IsEmpty() ? nullptr : mImages[0].mImage.get();
+  }
+
+  Image* GetImage(TimeStamp aTimeStamp) const
+  {
+    if (mImages.IsEmpty()) {
+      return nullptr;
+    }
+
+    MOZ_ASSERT(!aTimeStamp.IsNull());
+    uint32_t chosenIndex = 0;
+
+    while (chosenIndex + 1 < mImages.Length() &&
+           mImages[chosenIndex + 1].mTimeStamp <= aTimeStamp) {
+      ++chosenIndex;
+    }
+
+    return mImages[chosenIndex].mImage.get();
   }
 
 private:
@@ -801,6 +840,16 @@ public:
   virtual size_t SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) const = 0;
 
   PlanarYCbCrImage* AsPlanarYCbCrImage() { return this; }
+
+  /**
+   * Prescale-aware variant of GetAsSourceSurface(): converts the YCbCr planes
+   * to RGB at aTargetSize (never larger than the frame), so a downscaled GPU
+   * video frame skips the full-resolution intermediate and the texture upload.
+   * Colour and orientation are unchanged: the caller draws the result through
+   * the layer's unscaled effective transform.
+   */
+  already_AddRefed<gfx::SourceSurface>
+  GetAsSourceSurfaceAtSize(const gfx::IntSize& aTargetSize);
 
 protected:
   already_AddRefed<gfx::SourceSurface> GetAsSourceSurface();

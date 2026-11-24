@@ -133,10 +133,7 @@ public:
 
   virtual void Clear() override { RotatedContentBuffer::Clear(); }
   virtual PaintState BeginPaintBuffer(PaintedLayer* aLayer,
-                                      uint32_t aFlags) override
-  {
-    return RotatedContentBuffer::BeginPaint(aLayer, aFlags);
-  }
+                                      uint32_t aFlags) override;
   virtual gfx::DrawTarget* BorrowDrawTargetForPainting(PaintState& aPaintState,
                                                        RotatedContentBuffer::DrawIterator* aIter = nullptr) override
   {
@@ -168,6 +165,8 @@ public:
 
 private:
   gfx::BackendType mBackend;
+  // The hardware window target, only while BeginPaintBuffer creates buffers.
+  gfx::DrawTarget* mGpuReference;
 };
 
 /**

@@ -303,8 +303,10 @@ static inline void FilterRows(uint8_t* ybuf, const uint8_t* y0_ptr,
 #endif
 
 #ifdef HAVE_ALTIVEC
-  FilterRows_VMX(ybuf, y0_ptr, y1_ptr, source_width, source_y_fraction);
-  return;
+  if (mozilla::supports_vmx()) {
+    FilterRows_VMX(ybuf, y0_ptr, y1_ptr, source_width, source_y_fraction);
+    return;
+  }
 #endif
 
   FilterRows_C(ybuf, y0_ptr, y1_ptr, source_width, source_y_fraction);

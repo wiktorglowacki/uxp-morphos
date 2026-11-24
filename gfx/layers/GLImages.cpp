@@ -98,7 +98,9 @@ GLImage::GetAsSourceSurface()
   }
 
   ScopedBindFramebuffer bind(sSnapshotContext, autoFBForTex.FB());
-  ReadPixelsIntoDataSurface(sSnapshotContext, source);
+  if (!ReadPixelsIntoDataSurface(sSnapshotContext, source)) {
+    return nullptr;
+  }
   return source.forget();
 }
 

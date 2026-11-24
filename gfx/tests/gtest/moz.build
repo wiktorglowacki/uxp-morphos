@@ -25,6 +25,8 @@ UNIFIED_SOURCES += [
     'TestSkipChars.cpp',
     # Hangs on linux in ApplyGdkScreenFontOptions
     #'gfxFontSelectionTest.cpp',
+    'TestSwizzle.cpp',
+    'TestSwizzleScalarLayout.cpp',
     'TestTextures.cpp',
     'TestTreeTraversal.cpp',
     # Test works but it doesn't assert anything

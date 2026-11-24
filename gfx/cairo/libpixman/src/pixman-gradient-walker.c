@@ -198,7 +198,13 @@ pixman_gradient_walker_pixel_32 (pixman_gradient_walker_t *walker,
     if (walker->need_reset || x < walker->left_x || x >= walker->right_x)
 	gradient_walker_reset (walker, x);
 
-    y = x * (1.0f / 65536.0f);
+#ifdef __MORPHOS__
+    /* Avoid the software int64-to-float conversion for common positions. */
+    if (x >= INT32_MIN && x <= INT32_MAX)
+        y = (int32_t)x * (1.0f / 65536.0f);
+    else
+#endif
+        y = x * (1.0f / 65536.0f);
 
     /* Instead of [0...1] for ARGB, we want [0...255],
      * multiply alpha with 255 and the color channels

@@ -135,7 +135,8 @@ struct nsFont {
   void CopyAlternates(const nsFont& aOther);
 
   // Add featureSettings into style
-  void AddFontFeaturesToStyle(gfxFontStyle *aStyle) const;
+  void AddFontFeaturesToStyle(gfxFontStyle *aStyle,
+                              bool aVertical) const;
 
 protected:
   void Init(); // helper method for initialization

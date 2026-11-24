@@ -124,15 +124,15 @@ ImageContainer::ImageContainer(Mode flag)
 : mReentrantMonitor("ImageContainer.mReentrantMonitor"),
   mGenerationCounter(++sGenerationCounter),
   mPaintCount(0),
+  mLastPaintedSerial(0),
   mDroppedImageCount(0),
   mImageFactory(new ImageFactory()),
   mRecycleBin(new BufferRecycleBin()),
+  mAsyncContainerID(sInvalidAsyncContainerId),
   mCurrentProducerID(-1)
 {
   if (flag == ASYNCHRONOUS) {
     EnsureImageClient(true);
-  } else {
-    mAsyncContainerID = sInvalidAsyncContainerId;
   }
 }
 
@@ -140,6 +140,7 @@ ImageContainer::ImageContainer(uint64_t aAsyncContainerID)
   : mReentrantMonitor("ImageContainer.mReentrantMonitor"),
   mGenerationCounter(++sGenerationCounter),
   mPaintCount(0),
+  mLastPaintedSerial(0),
   mDroppedImageCount(0),
   mImageFactory(nullptr),
   mRecycleBin(nullptr),
@@ -397,6 +398,49 @@ ImageContainer::NotifyCompositeInternal(const ImageCompositeNotification& aNotif
   }
 }
 
+bool
+ImageContainer::IsDueImagePainted()
+{
+  ReentrantMonitorAutoEnter mon(mReentrantMonitor);
+
+  if (mCurrentImages.IsEmpty()) {
+    return true;
+  }
+  // Same choice as AutoLockImage::GetImage(TimeStamp): the last image whose
+  // time has come (bug 1374548), not necessarily the front one.
+  TimeStamp now = TimeStamp::Now();
+  uint32_t i = 0;
+  while (i + 1 < mCurrentImages.Length() &&
+         mCurrentImages[i + 1].mTimeStamp <= now) {
+    ++i;
+  }
+  return mCurrentImages[i].mImage->GetSerial() == mLastPaintedSerial;
+}
+
+void
+ImageContainer::NotifyPainted(Image* aImage)
+{
+  ReentrantMonitorAutoEnter mon(mReentrantMonitor);
+
+  // Frames are painted in order, so "distinct" is "not the one counted last":
+  // a repaint of the same frame (expose, scroll, a second layer manager pass)
+  // does not count again.
+  if (aImage->GetSerial() == mLastPaintedSerial) {
+    return;
+  }
+  mLastPaintedSerial = aImage->GetSerial();
+  ++mPaintCount;
+
+  for (auto& img : mCurrentImages) {
+    if (img.mImage == aImage) {
+      if (!img.mTimeStamp.IsNull()) {
+        mPaintDelay = TimeStamp::Now() - img.mTimeStamp;
+      }
+      break;
+    }
+  }
+}
+
 #ifdef XP_WIN
 D3D11YCbCrRecycleAllocator*
 ImageContainer::GetD3D11YCbCrRecycleAllocator(KnowsCompositor* aAllocator)
@@ -569,16 +613,32 @@ RecyclingPlanarYCbCrImage::AllocateAndGetNewBuffer(uint32_t aSize)
 already_AddRefed<gfx::SourceSurface>
 PlanarYCbCrImage::GetAsSourceSurface()
 {
+  return GetAsSourceSurfaceAtSize(mSize);
+}
+
+already_AddRefed<gfx::SourceSurface>
+PlanarYCbCrImage::GetAsSourceSurfaceAtSize(const gfx::IntSize& aTargetSize)
+{
   if (mSourceSurface) {
     RefPtr<gfx::SourceSurface> surface(mSourceSurface);
     return surface.forget();
   }
 
-  gfx::IntSize size(mSize);
+  gfx::IntSize size(aTargetSize);
+  // Never prescale up: a target larger than the frame inflates the RGB
+  // intermediate and the texture upload, and the compositor upscales the
+  // full-resolution frame (filtered on the GPU) just as well.
+  if (size.width > mSize.width) {
+    size.width = mSize.width;
+  }
+  if (size.height > mSize.height) {
+    size.height = mSize.height;
+  }
+
   gfx::SurfaceFormat format = gfx::ImageFormatToSurfaceFormat(GetOffscreenFormat());
   gfx::GetYCbCrToRGBDestFormatAndSize(mData, format, size);
-  if (mSize.width > PlanarYCbCrImage::MAX_DIMENSION ||
-      mSize.height > PlanarYCbCrImage::MAX_DIMENSION) {
+  if (size.width > PlanarYCbCrImage::MAX_DIMENSION ||
+      size.height > PlanarYCbCrImage::MAX_DIMENSION) {
     NS_ERROR("Illegal image dest width or height");
     return nullptr;
   }
@@ -595,7 +655,12 @@ PlanarYCbCrImage::GetAsSourceSurface()
 
   gfx::ConvertYCbCrToRGB(mData, format, size, mapping.GetData(), mapping.GetStride());
 
-  mSourceSurface = surface;
+  // Only cache the canonical full-size conversion. A prescaled conversion
+  // (aTargetSize < mSize) must not replace mSourceSurface, or a later
+  // GetAsSourceSurface() would return the reduced image at the wrong size.
+  if (size == mSize) {
+    mSourceSurface = surface;
+  }
 
   return surface.forget();
 }

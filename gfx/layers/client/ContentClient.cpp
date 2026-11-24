@@ -131,7 +131,27 @@ ContentClientBasic::ContentClientBasic(gfx::BackendType aBackend)
   : ContentClient(nullptr)
   , RotatedContentBuffer(ContainsVisibleBounds)
   , mBackend(aBackend)
+  , mGpuReference(nullptr)
 {}
+
+RotatedContentBuffer::PaintState
+ContentClientBasic::BeginPaintBuffer(PaintedLayer* aLayer, uint32_t aFlags)
+{
+#ifdef XP_MORPHOS
+  // A CPU buffer composited onto a GPU window is uploaded whole after every
+  // change, so retained buffers share the window target's GPU context. Refresh
+  // paints validate without a target, so the window is asked (nsWindow.cpp).
+  BasicLayerManager* manager = aLayer->Manager()->AsBasicLayerManager();
+  nsIWidget* widget = manager ? manager->GetRetainerWidget() : nullptr;
+  if (widget) {
+    mGpuReference =
+      static_cast<DrawTarget*>(widget->GetNativeData(NS_NATIVE_GRAPHIC));
+  }
+#endif
+  PaintState state = RotatedContentBuffer::BeginPaint(aLayer, aFlags);
+  mGpuReference = nullptr;
+  return state;
+}
 
 void
 ContentClientBasic::CreateBuffer(ContentType aType,
@@ -146,6 +166,29 @@ ContentClientBasic::CreateBuffer(ContentType aType,
   }
 
   IntSize size(aRect.width, aRect.height);
+  RefPtr<DrawTarget> gpu;
+  if (mGpuReference) {
+    gpu = mGpuReference->CreateSimilarDrawTarget(size,
+      gfxPlatform::GetPlatform()->Optimal2DFormatForContent(aType));
+    // Skia quietly returns a raster target when the GPU one fails.
+    if (gpu && gpu->GetType() != DrawTargetType::HARDWARE_RASTER) {
+      gpu = nullptr;
+    }
+  }
+#ifdef XP_MORPHOS
+  // TEMP proof of where retained buffers live, GPU lane only.
+  static int sLogged;
+  if (gfxPlatform::MorphOSGPUAccelerationEnabled() && sLogged < 16) {
+    ++sLogged;
+    MorphOSTraceFile("bluefox-gpu.log", "retained-buffer: %s %dx%d reference=%d",
+                     gpu ? "gpu" : "cpu", size.width, size.height,
+                     mGpuReference != nullptr);
+  }
+#endif
+  if (gpu) {
+    *aBlackDT = gpu.forget();
+    return;
+  }
 #ifdef XP_WIN
   if (mBackend == BackendType::CAIRO && 
       (aType == gfxContentType::COLOR || aType == gfxContentType::COLOR_ALPHA)) {

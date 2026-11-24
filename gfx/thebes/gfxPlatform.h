@@ -455,6 +455,20 @@ public:
     // Are we in safe mode?
     static bool InSafeMode();
 
+#ifdef XP_MORPHOS
+    /**
+     * The Skia GPU window lane (WindowGPUMorphOS).  The user switch is the
+     * bool pref morphos.gpu.acceleration; the tester's MOZ_MORPHOS_SKIA_GPU
+     * overrides it ("1" on, "0" off).  Both are read once, so changing either
+     * needs a restart.  Every GPU-lane decision -- the window target and the
+     * layer-painting workarounds -- goes through this, so no consumer reads a
+     * pref or the environment itself.  True is only "the user asked for it":
+     * the admission self-tests still fall back to software on a driver that
+     * is not the R300-R500 TinyGL renderer.
+     */
+    static bool MorphOSGPUAccelerationEnabled();
+#endif
+
     static bool OffMainThreadCompositingEnabled();
 
     void UpdateCanUseHardwareVideoDecoding();

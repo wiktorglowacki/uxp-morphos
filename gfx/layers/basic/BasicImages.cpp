@@ -87,10 +87,13 @@ public:
 bool
 BasicPlanarYCbCrImage::CopyData(const Data& aData)
 {
-  RecyclingPlanarYCbCrImage::CopyData(aData);
+  if (!RecyclingPlanarYCbCrImage::CopyData(aData)) {
+    return false;
+  }
 
   if (mDelayedConversion) {
-    return false;
+    // The YCbCr copy is ready; GetAsSourceSurface converts it when needed.
+    return true;
   }
 
   // Do some sanity checks to prevent integer overflow

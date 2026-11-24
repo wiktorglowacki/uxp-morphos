@@ -969,7 +969,8 @@ size_t
 gfxFontEntry::FontTableHashEntry::SizeOfExcludingThis(mozilla::MallocSizeOf aMallocSizeOf) const
 {
     size_t n = 0;
-    if (mBlob) {
+    // Failed/empty font tables retain HarfBuzz's static singleton, not a heap block.
+    if (mBlob && mBlob != hb_blob_get_empty()) {
         n += aMallocSizeOf(mBlob);
     }
     if (mSharedBlobData) {

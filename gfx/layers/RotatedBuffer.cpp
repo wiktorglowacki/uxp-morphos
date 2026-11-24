@@ -28,11 +28,173 @@
 #include "gfx2DGlue.h"
 #include "nsLayoutUtils.h"              // for invalidation debugging
 
+#ifdef XP_MORPHOS
+#include <cstdlib>                      // for getenv
+#include <cstring>                      // for strcmp
+#include "mozilla/MorphOSCompat.h"      // for MorphOSTraceFile
+#if defined(USE_SKIA_GPU)
+#include "../2d/SourceSurfaceSkia.h"    // SourceSurfaceSkia::GetImage, for the readPixels readback
+#include "../2d/DrawTargetSkia.h"       // CopyRectOnGPU, the scroll keep-area copy
+#endif
+#endif
+
 namespace mozilla {
 
 using namespace gfx;
 
 namespace layers {
+
+#ifdef XP_MORPHOS
+namespace {
+
+// Decides whether the YouTube player control bar's missing buttons (play,
+// volume, time, fullscreen) are a composite offset -- the retained GPU buffer
+// already holds the pixels and they are drawn at the wrong place -- or a paint
+// failure -- the pixels were never rasterized into the buffer. Off unless
+// MOZ_MORPHOS_YTP_PROBE lists window-space probe points ("x,y" or
+// "x,y;x,y;...", up to 4). Bounded to 32 lines: one per composite quadrant
+// whose transformed fill rect covers a probe point.
+//
+// srcpix is read back from the snapshot with a 1x1 SkImage::readPixels into a
+// scratch buffer (the WidgetGPU PixelIs/LogColumn pattern). For the GPU path
+// the snapshot is a texture-backed Skia image, so this is a one-shot
+// glReadPixels that leaves the snapshot untouched. GetData()/GetDataSurface()
+// must NOT be used here: on a texture-backed image they readPixels and then
+// permanently replace mImage with the raster copy, downgrading the GPU surface
+// for its remaining life.
+struct YtpProbe
+{
+  bool active;
+  int32_t count;
+  int32_t logged;
+  int32_t x[4];
+  int32_t y[4];
+};
+
+static YtpProbe&
+YtpProbeState()
+{
+  static YtpProbe s = { false, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0} };
+  static bool sInit = false;
+  if (!sInit) {
+    sInit = true;
+    const char* env = getenv("MOZ_MORPHOS_YTP_PROBE");
+    while (env && s.count < 4) {
+      char* end = nullptr;
+      long x = strtol(env, &end, 10);
+      if (end == env || *end != ',') {
+        break;
+      }
+      char* end2 = nullptr;
+      long y = strtol(end + 1, &end2, 10);
+      if (end2 == end + 1) {
+        break;
+      }
+      s.x[s.count] = int32_t(x);
+      s.y[s.count] = int32_t(y);
+      ++s.count;
+      env = (*end2 == ';') ? end2 + 1 : nullptr;
+    }
+    s.active = s.count > 0;
+  }
+  return s;
+}
+
+static void
+YtpProbeComposite(const DrawTarget* aTarget,
+                  const IntRect& aFillRect,
+                  const IntPoint& aRotation,
+                  const Point& aQuadrantTranslation,
+                  const Rect& aSourceRect,
+                  SourceSurface* aSnapshot,
+                  CompositionOp aOperator,
+                  PaintedLayer* aLayer,
+                  int aClipRects)
+{
+  YtpProbe& probe = YtpProbeState();
+  if (!probe.active || probe.logged >= 32) {
+    return;
+  }
+
+  Matrix transform = aTarget->GetTransform();
+  Matrix inverse = transform;
+  if (!inverse.Invert()) {
+    return;
+  }
+  Rect windowRect = transform.TransformBounds(
+      Rect(float(aFillRect.x), float(aFillRect.y),
+           float(aFillRect.width), float(aFillRect.height)));
+
+  // Parent/layer geometry, only when threaded down (DrawTo; not the BeginPaint
+  // self-copy path). Lets the same line distinguish a shifted composite from a
+  // never-painted buffer.
+  int lx = 0, ly = 0, lw = 0, lh = 0;
+  float l11 = 0, l22 = 0, l41 = 0, l42 = 0;
+  if (aLayer) {
+    IntRect lb = aLayer->GetLocalVisibleRegion().ToUnknownRegion().GetBounds();
+    lx = lb.x; ly = lb.y; lw = lb.width; lh = lb.height;
+    const Matrix4x4& lt = aLayer->GetEffectiveTransform();
+    l11 = lt._11; l22 = lt._22; l41 = lt._41; l42 = lt._42;
+  }
+
+  int fmt = aSnapshot ? int(aSnapshot->GetFormat()) : int(SurfaceFormat::UNKNOWN);
+
+  for (int32_t i = 0; i < probe.count; ++i) {
+    Point pt(float(probe.x[i]) + 0.5f, float(probe.y[i]) + 0.5f);
+    if (!windowRect.Contains(pt)) {
+      continue;
+    }
+
+    Point local = inverse.TransformPoint(pt);
+    int32_t sx = int32_t(local.x) - aFillRect.x + int32_t(aSourceRect.x);
+    int32_t sy = int32_t(local.y) - aFillRect.y + int32_t(aSourceRect.y);
+
+    int a = -1, r = -1, g = -1, b = -1;
+#if defined(USE_SKIA_GPU)
+    // 1x1 readPixels into our own buffer; never GetData()/GetDataSurface().
+    // Use the lock form (empty Maybe) so GetImage does not call
+    // DrawTargetWillChange(): GetImage(nullptr) clears mDrawTarget, and the
+    // owning DrawTargetSkia only drops its raw mSnapshot pointer in the
+    // snapshot's destructor, so clearing the back-pointer would leave a
+    // dangling mSnapshot once the quadrant's RefPtr (the sole owner) is freed.
+    if (aSnapshot && aSnapshot->GetType() == SurfaceType::SKIA) {
+      auto* skia = static_cast<SourceSurfaceSkia*>(aSnapshot);
+      Maybe<MutexAutoLock> lock;
+      sk_sp<SkImage> image = skia->GetImage(&lock);
+      if (image) {
+        const SkImageInfo info =
+          SkImageInfo::Make(1, 1, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
+        uint8_t rgba[4] = {};
+        if (image->readPixels(info, rgba, 4, sx, sy)) {
+          r = rgba[0];
+          g = rgba[1];
+          b = rgba[2];
+          a = rgba[3];
+        }
+      }
+    }
+#endif
+
+    MorphOSTraceFile("bluefox-gpu.log",
+                     "ytp-probe: pt=%d,%d fill=%d,%d,%d,%d src=%g,%g,%g,%g "
+                     "rot=%d,%d tx=%g,%g fmt=%d op=%d clip=%d "
+                     "lay=%d,%d,%d,%d lt=%g,%g,%g,%g srcpix=%d,%d,%d,%d",
+                     probe.x[i], probe.y[i],
+                     aFillRect.x, aFillRect.y, aFillRect.width, aFillRect.height,
+                     aSourceRect.x, aSourceRect.y, aSourceRect.width, aSourceRect.height,
+                     aRotation.x, aRotation.y,
+                     aQuadrantTranslation.x, aQuadrantTranslation.y,
+                     fmt, int(aOperator), aClipRects,
+                     lx, ly, lw, lh, l11, l22, l41, l42,
+                     a, r, g, b);
+    if (++probe.logged >= 32) {
+      return;
+    }
+  }
+}
+
+} // namespace
+#endif
 
 IntRect
 RotatedBuffer::GetQuadrantRectangle(XSide aXSide, YSide aYSide) const
@@ -83,7 +245,9 @@ RotatedBuffer::DrawBufferQuadrant(gfx::DrawTarget* aTarget,
                                   float aOpacity,
                                   gfx::CompositionOp aOperator,
                                   gfx::SourceSurface* aMask,
-                                  const gfx::Matrix* aMaskTransform) const
+                                  const gfx::Matrix* aMaskTransform,
+                                  PaintedLayer* aLayer,
+                                  int aClipRects) const
 {
   // The rectangle that we're going to fill. Basically we're going to
   // render the buffer at mBufferRect + quadrantTranslation to get the
@@ -146,6 +310,11 @@ RotatedBuffer::DrawBufferQuadrant(gfx::DrawTarget* aTarget,
     aTarget->SetTransform(oldTransform);
   } else {
     DrawSurfaceOptions options;
+#ifdef XP_MORPHOS
+    YtpProbeComposite(aTarget, fillRect, mBufferRotation, quadrantTranslation,
+                      GetSourceRectangle(aXSide, aYSide), snapshot, aOperator,
+                      aLayer, aClipRects);
+#endif
     aTarget->DrawSurface(snapshot, IntRectToRect(fillRect),
                          GetSourceRectangle(aXSide, aYSide),
                          options,
@@ -160,7 +329,9 @@ RotatedBuffer::DrawBufferWithRotation(gfx::DrawTarget *aTarget, ContextSource aS
                                       float aOpacity,
                                       gfx::CompositionOp aOperator,
                                       gfx::SourceSurface* aMask,
-                                      const gfx::Matrix* aMaskTransform) const
+                                      const gfx::Matrix* aMaskTransform,
+                                      PaintedLayer* aLayer,
+                                      int aClipRects) const
 {
   PROFILER_LABEL("RotatedBuffer", "DrawBufferWithRotation",
     js::ProfileEntry::Category::GRAPHICS);
@@ -168,10 +339,10 @@ RotatedBuffer::DrawBufferWithRotation(gfx::DrawTarget *aTarget, ContextSource aS
   // See above, in Azure Repeat should always be a safe, even faster choice
   // though! Particularly on D2D Repeat should be a lot faster, need to look
   // into that. TODO[Bas]
-  DrawBufferQuadrant(aTarget, LEFT, TOP, aSource, aOpacity, aOperator, aMask, aMaskTransform);
-  DrawBufferQuadrant(aTarget, RIGHT, TOP, aSource, aOpacity, aOperator, aMask, aMaskTransform);
-  DrawBufferQuadrant(aTarget, LEFT, BOTTOM, aSource, aOpacity, aOperator, aMask, aMaskTransform);
-  DrawBufferQuadrant(aTarget, RIGHT, BOTTOM, aSource, aOpacity, aOperator,aMask, aMaskTransform);
+  DrawBufferQuadrant(aTarget, LEFT, TOP, aSource, aOpacity, aOperator, aMask, aMaskTransform, aLayer, aClipRects);
+  DrawBufferQuadrant(aTarget, RIGHT, TOP, aSource, aOpacity, aOperator, aMask, aMaskTransform, aLayer, aClipRects);
+  DrawBufferQuadrant(aTarget, LEFT, BOTTOM, aSource, aOpacity, aOperator, aMask, aMaskTransform, aLayer, aClipRects);
+  DrawBufferQuadrant(aTarget, RIGHT, BOTTOM, aSource, aOpacity, aOperator,aMask, aMaskTransform, aLayer, aClipRects);
 }
 
 already_AddRefed<SourceSurface>
@@ -212,6 +383,51 @@ RotatedContentBuffer::DrawTo(PaintedLayer* aLayer,
 
   bool clipped = false;
 
+#ifdef XP_MORPHOS
+  // Ganesh has no region clip: gfxUtils::ClipToRegion ends in
+  // SkCanvas::clipRegion, which hands the GPU clip stack rgn.getBounds(). A
+  // layer whose visible region shrank to a few separate rects (the YouTube
+  // chrome going visibility:hidden leaves three icon boxes) was therefore
+  // composited over their whole bounding box, and BeginPaint only clears
+  // inside the visible region, so the old pixels between the rects stayed on
+  // screen. Composite such a layer once per visible rect instead, as the
+  // software lane's region clip does. Same operator, no extra pixels drawn.
+  // FrameLayerBuilder keeps the region to a handful of rects
+  // (SimplifyOutward(4), plus occlusion cuts), each one scissored quad.
+  // MOZ_MORPHOS_VISCLIP=0 restores the bounding-box clip for an A/B.
+  {
+    static const bool sPerRect = [] {
+      return !MorphOSEnvValueIsZero(getenv("MOZ_MORPHOS_VISCLIP"));
+    }();
+    const nsIntRegion visible = aLayer->GetLocalVisibleRegion().ToUnknownRegion();
+    if (!aTarget->SupportsRegionClipping() && visible.GetNumRects() > 1 &&
+        aTarget->GetTransform().IsIntegerTranslation()) {
+      // TEMP for the hardware A/B: the first 8 multi-rect composites.
+      static int sLogged;
+      if (sLogged < 8) {
+        ++sLogged;
+        const IntRect b = visible.GetBounds();
+        MorphOSTraceFile("bluefox-gpu.log",
+                         "visclip: %s rects=%d area=%d bounds=%d,%d %dx%d buffer=%dx%d",
+                         sPerRect ? "per-rect" : "bounding box",
+                         int(visible.GetNumRects()), int(visible.Area()),
+                         b.x, b.y, b.width, b.height,
+                         BufferRect().width, BufferRect().height);
+      }
+      if (sPerRect) {
+        for (auto iter = visible.RectIter(); !iter.Done(); iter.Next()) {
+          aTarget->PushClipRect(IntRectToRect(iter.Get()));
+          DrawBufferWithRotation(aTarget, BUFFER_BLACK, aOpacity, aOp, aMask,
+                                 aMaskTransform, aLayer,
+                                 int(visible.GetNumRects()));
+          aTarget->PopClip();
+        }
+        return;
+      }
+    }
+  }
+#endif
+
   // If the entire buffer is valid, we can just draw the whole thing,
   // no need to clip. But we'll still clip if clipping is cheap ---
   // that might let us copy a smaller region of the buffer.
@@ -229,7 +445,9 @@ RotatedContentBuffer::DrawTo(PaintedLayer* aLayer,
     clipped = true;
   }
 
-  DrawBufferWithRotation(aTarget, BUFFER_BLACK, aOpacity, aOp, aMask, aMaskTransform);
+  DrawBufferWithRotation(aTarget, BUFFER_BLACK, aOpacity, aOp, aMask, aMaskTransform,
+                         aLayer,
+                         clipped ? int(aLayer->GetLocalVisibleRegion().ToUnknownRegion().GetNumRects()) : -1);
   if (clipped) {
     aTarget->PopClip();
   }
@@ -412,6 +630,37 @@ RotatedContentBuffer::FlushBuffers()
   }
 }
 
+#ifdef XP_MORPHOS
+// Scroll on the GPU lane. The default repaints the whole visible region
+// instead of self-copying the kept pixels (MOZ_MORPHOS_NOSELFCOPY, default
+// on), because the generic copy goes through Skia's copy-on-write and left
+// the kept area blank. A buffer that can take DrawTargetSkia's two-step GPU
+// copy (MOZ_MORPHOS_GPUCOPYRECT=1 and a passed self-test) keeps its pixels.
+static bool
+MorphOSRepaintInsteadOfSelfCopy(bool aGPULane, bool aNoSelfCopy, bool aGPUCopy)
+{
+  return aGPULane && aNoSelfCopy && !aGPUCopy;
+}
+
+#ifdef USE_SKIA_GPU
+// nullptr: this buffer takes the GPU copy now. Otherwise the reason.
+static const char*
+MorphOSGPUCopyRefusal(DrawTarget* aTarget)
+{
+  if (!aTarget || aTarget->GetBackendType() != BackendType::SKIA) {
+    return "not a Skia target";
+  }
+  return static_cast<DrawTargetSkia*>(aTarget)->GPUCopyRectRefusal();
+}
+
+static bool
+MorphOSGPUCopy(DrawTarget* aTarget, const IntRect& aSource, const IntPoint& aDest)
+{
+  return static_cast<DrawTargetSkia*>(aTarget)->CopyRectOnGPU(aSource, aDest);
+}
+#endif
+#endif
+
 RotatedContentBuffer::PaintState
 RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
                                  uint32_t aFlags)
@@ -421,6 +670,31 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
   // drawing, because we might sample across the rotation boundary.
   bool canHaveRotation = gfxPlatform::BufferRotationEnabled() &&
                          !(aFlags & (PAINT_WILL_RESAMPLE | PAINT_NO_ROTATION));
+#ifdef XP_MORPHOS
+  // Diagnostic: on the GPU lane, never move retained pixels by self-copy.
+  // A failed copy leaves the "kept" area blank while the layer still believes
+  // it is valid, which is the fast-scroll prefs stall. With this on, the whole
+  // visible region is repainted instead. Default on; MOZ_MORPHOS_NOSELFCOPY=0 disables.
+  static const bool sNoSelfCopy = [] {
+    return !MorphOSEnvValueIsZero(getenv("MOZ_MORPHOS_NOSELFCOPY"));
+  }();
+  const bool gpuLane = gfxPlatform::MorphOSGPUAccelerationEnabled();
+  bool gpuCopy = false;
+  const char* gpuCopyRefusal = nullptr;  // set only when the copy was asked for
+#ifdef USE_SKIA_GPU
+  if (gpuLane && DrawTargetSkia::GPUCopyRectRequested()) {
+    gpuCopyRefusal = MorphOSGPUCopyRefusal(mDTBuffer);
+    if (!gpuCopyRefusal && mDTBufferOnWhite) {
+      gpuCopyRefusal = MorphOSGPUCopyRefusal(mDTBufferOnWhite);
+    }
+    gpuCopy = !gpuCopyRefusal;
+  }
+#endif
+  const bool noSelfCopy =
+    MorphOSRepaintInsteadOfSelfCopy(gpuLane, sNoSelfCopy, gpuCopy);
+#else
+  const bool noSelfCopy = false;
+#endif
 
   nsIntRegion validRegion = aLayer->GetValidRegion();
 
@@ -523,6 +797,54 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
   NS_ASSERTION(destBufferRect.Contains(neededRegion.GetBounds()),
                "Destination rect doesn't contain what we need to paint");
 
+  if (noSelfCopy && HaveBuffer() &&
+      mBufferRect.TopLeft() != destBufferRect.TopLeft()) {
+    // The buffer would move: repaint the whole visible region instead of
+    // trusting a self-copy that can leave the kept area blank.
+    validRegion.SetEmpty();
+#ifdef XP_MORPHOS
+    // TEMP for the hardware A/B: why a requested GPU copy was not used.
+    static int sRefusals;
+    if (gpuCopyRefusal && sRefusals < 8) {
+      ++sRefusals;
+      MorphOSTraceFile("bluefox-gpu.log", "gpu-copyrect: full repaint, %s",
+                       gpuCopyRefusal);
+    }
+#endif
+  }
+#ifdef XP_MORPHOS
+  // With the GPU copy on, noSelfCopy is false for the whole function, which
+  // also brought back the other way pixels are kept: a buffer that has to be
+  // replaced (the visible bounds grew past it) gets the old buffer drawn into
+  // the new one further down. That draw is the generic snapshot one, not
+  // CopyRectOnGPU, and on TinyGL/R300 the kept area comes out blank while the
+  // valid region still covers it (R64: every blank frame follows a
+  // retained-buffer line, every pure same-buffer copy is right). So a
+  // replaced buffer is repainted whole, as it is with the copy off.
+  // MOZ_MORPHOS_GPUCOPYRECT_REALLOC=1 is the A/B arm: keep the pixels and
+  // flush the new buffer before the old one is released.
+  static const bool sReallocKeep = [] {
+    return MorphOSEnvValueIsOne(getenv("MOZ_MORPHOS_GPUCOPYRECT_REALLOC")) != 0;
+  }();
+  const bool gpuRealloc = gpuCopy && !canReuseBuffer && HaveBuffer();
+  if (gpuRealloc) {
+    if (!sReallocKeep) {
+      validRegion.SetEmpty();
+    }
+    // TEMP for the hardware A/B.
+    static int sReallocs;
+    if (sReallocs < 32) {
+      ++sReallocs;
+      MorphOSTraceFile("bluefox-gpu.log",
+                       "gpu-copyrect: realloc %dx%d at %d,%d -> %dx%d at %d,%d, %s",
+                       mBufferRect.width, mBufferRect.height,
+                       mBufferRect.x, mBufferRect.y,
+                       destBufferRect.width, destBufferRect.height,
+                       destBufferRect.x, destBufferRect.y,
+                       sReallocKeep ? "kept, flushed" : "full repaint");
+    }
+  }
+#endif
   result.mRegionToDraw.Sub(neededRegion, validRegion);
 
   if (result.mRegionToDraw.IsEmpty())
@@ -547,7 +869,7 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
       return result;
     }
     IntRect keepArea;
-    if (keepArea.IntersectRect(destBufferRect, mBufferRect)) {
+    if (!noSelfCopy && keepArea.IntersectRect(destBufferRect, mBufferRect)) {
       // Set mBufferRotation so that the pixels currently in mDTBuffer
       // will still be rendered in the right place when mBufferRect
       // changes to destBufferRect.
@@ -571,6 +893,34 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
           IntRect srcRect(IntPoint(0, 0), mBufferRect.Size());
           IntPoint dest = mBufferRect.TopLeft() - destBufferRect.TopLeft();
           MOZ_ASSERT(mDTBuffer && mDTBuffer->IsValid());
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+          if (gpuCopy) {
+            // TEMP for the hardware A/B: the first 16 copies.
+            static int sCopies;
+            const bool kept =
+              MorphOSGPUCopy(mDTBuffer, srcRect, dest) &&
+              (mode != SurfaceMode::SURFACE_COMPONENT_ALPHA ||
+               (EnsureBufferOnWhite() &&
+                MorphOSGPUCopy(mDTBufferOnWhite, srcRect, dest)));
+            if (kept) {
+              result.mDidSelfCopy = true;
+              mDidSelfCopy = true;
+            } else {
+              // Nothing usable was kept (no scratch surface): the full repaint
+              // after all. FinalizeFrame is a no-op for the basic client, so
+              // the regions may still change here.
+              result.mRegionToInvalidate = aLayer->GetValidRegion();
+              result.mRegionToDraw = neededRegion;
+            }
+            if (sCopies < 16) {
+              ++sCopies;
+              MorphOSTraceFile("bluefox-gpu.log", "gpu-copyrect: %s %dx%d by %d,%d",
+                               kept ? "kept" : "FAILED, full repaint",
+                               srcRect.width, srcRect.height, dest.x, dest.y);
+            }
+            mBufferRect = destBufferRect;
+          } else {
+#endif
           mDTBuffer->CopyRect(srcRect, dest);
           if (mode == SurfaceMode::SURFACE_COMPONENT_ALPHA) {
             if (!EnsureBufferOnWhite()) {
@@ -584,6 +934,9 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
           // Don't set destBuffer; we special-case self-copies, and
           // just did the necessary work above.
           mBufferRect = destBufferRect;
+#if defined(XP_MORPHOS) && defined(USE_SKIA_GPU)
+          }
+#endif
         } else {
           // With azure and a data surface perform an buffer unrotate
           // (SelfCopy).
@@ -678,6 +1031,13 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
       MOZ_ASSERT(mDTBuffer && mDTBuffer->IsValid(), "Have we got a Thebes buffer for some reason?");
       DrawBufferWithRotation(destDTBuffer, BUFFER_BLACK, 1.0, CompositionOp::OP_SOURCE);
       destDTBuffer->SetTransform(Matrix());
+#ifdef XP_MORPHOS
+      if (gpuRealloc && sReallocKeep) {
+        // A/B arm only: the read of the old buffer is issued while it is
+        // still alive, as CopySurfaceRectOnGPU does for its scratch draw.
+        destDTBuffer->Flush();
+      }
+#endif
 
       if (mode == SurfaceMode::SURFACE_COMPONENT_ALPHA) {
         if (!destDTBufferOnWhite || !EnsureBufferOnWhite()) {

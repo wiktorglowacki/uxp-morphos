@@ -71,7 +71,9 @@ public:
                               float aOpacity = 1.0,
                               gfx::CompositionOp aOperator = gfx::CompositionOp::OP_OVER,
                               gfx::SourceSurface* aMask = nullptr,
-                              const gfx::Matrix* aMaskTransform = nullptr) const;
+                              const gfx::Matrix* aMaskTransform = nullptr,
+                              PaintedLayer* aLayer = nullptr,
+                              int aClipRects = -1) const;
 
   /**
    * |BufferRect()| is the rect of device pixels that this
@@ -108,7 +110,9 @@ protected:
                           float aOpacity,
                           gfx::CompositionOp aOperator,
                           gfx::SourceSurface* aMask,
-                          const gfx::Matrix* aMaskTransform) const;
+                          const gfx::Matrix* aMaskTransform,
+                          PaintedLayer* aLayer,
+                          int aClipRects) const;
 
   /** The area of the PaintedLayer that is covered by the buffer as a whole */
   gfx::IntRect             mBufferRect;

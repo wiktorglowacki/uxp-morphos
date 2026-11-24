@@ -45,6 +45,8 @@
 #include "gfxPlatformGtk.h"
 #elif defined(ANDROID)
 #include "gfxAndroidPlatform.h"
+#elif defined(XP_MORPHOS)
+#include "gfxPlatformMorphOS.h"
 #endif
 
 #ifdef XP_WIN
@@ -527,6 +529,7 @@ static uint32_t GetSkiaGlyphCacheSize()
 void
 gfxPlatform::Init()
 {
+    MorphOSTrace("gfx-init enter");
     MOZ_RELEASE_ASSERT(!XRE_IsGPUProcess(), "GFX: Not allowed in GPU process.");
     MOZ_RELEASE_ASSERT(NS_IsMainThread(), "GFX: Not in main thread.");
 
@@ -577,22 +580,31 @@ gfxPlatform::Init()
     gPlatform = new gfxPlatformGtk;
 #elif defined(ANDROID)
     gPlatform = new gfxAndroidPlatform;
+#elif defined(XP_MORPHOS)
+    gPlatform = new gfxPlatformMorphOS;
+    MorphOSTrace("gfx-init: platform object created");
 #else
     #error "No gfxPlatform implementation available"
 #endif
+    MorphOSTrace("gfx-init: InitAcceleration");
     gPlatform->InitAcceleration();
+    MorphOSTrace("gfx-init: InitAcceleration done");
 
+    MorphOSTrace("gfx-init: GPU process check");
     if (gfxConfig::IsEnabled(Feature::GPU_PROCESS)) {
       GPUProcessManager* gpu = GPUProcessManager::Get();
       gpu->LaunchGPUProcess();
     }
+    MorphOSTrace("gfx-init: GPU process done");
 
     if (XRE_IsParentProcess()) {
+      MorphOSTrace("gfx-init: vsync");
       if (gfxPlatform::ForceSoftwareVsync()) {
         gPlatform->mVsyncSource = (gPlatform)->gfxPlatform::CreateHardwareVsyncSource();
       } else {
         gPlatform->mVsyncSource = gPlatform->CreateHardwareVsyncSource();
       }
+      MorphOSTrace("gfx-init: vsync done");
     }
 
 #ifdef USE_SKIA
@@ -606,14 +618,19 @@ gfxPlatform::Init()
     GLContext::StaticInit();
 #endif
 
+    MorphOSTrace("gfx-init: InitLayersIPC");
     InitLayersIPC();
-
+    MorphOSTrace("gfx-init: InitLayersIPC done");
     gPlatform->PopulateScreenInfo();
+    MorphOSTrace("gfx-init: PopulateScreenInfo done");
     gPlatform->ComputeTileSize();
+    MorphOSTrace("gfx-init: ComputeTileSize done");
 
+    MorphOSTrace("gfx-init: before font list");
     nsresult rv;
 
     rv = gfxPlatformFontList::Init();
+    MorphOSTrace("gfx-init: font list rv=%d", (int)rv);
     if (NS_FAILED(rv)) {
         NS_RUNTIMEABORT("Could not initialize gfxPlatformFontList");
     }
@@ -2003,7 +2020,9 @@ gfxPlatform::InitAcceleration()
     return;
   }
 
+  MorphOSTrace("accel: enter");
   InitCompositorAccelerationPrefs();
+  MorphOSTrace("accel: compositor prefs done");
 
   // If this is called for the first time on a non-main thread, we're screwed.
   // At the moment there's no explicit guarantee that the main thread calls
@@ -2012,18 +2031,26 @@ gfxPlatform::InitAcceleration()
   MOZ_ASSERT(NS_IsMainThread(), "can only initialize prefs on the main thread");
 
   gfxPrefs::GetSingleton();
+  MorphOSTrace("accel: gfxPrefs singleton");
 
   if (XRE_IsParentProcess()) {
+    MorphOSTrace("accel: offscreen format %d", (int)GetOffscreenFormat());
     gfxVars::SetOffscreenFormat(GetOffscreenFormat());
+    MorphOSTrace("accel: offscreen format set");
     gfxVars::SetRequiresAcceleratedGLContextForCompositorOGL(
               RequiresAcceleratedGLContextForCompositorOGL());
+    MorphOSTrace("accel: requires accelerated GL set");
   }
 
   nsCOMPtr<nsIGfxInfo> gfxInfo = services::GetGfxInfo();
   nsCString discardFailureId;
   int32_t status;
 
-  if (Preferences::GetBool("media.hardware-video-decoding.enabled", false) &&
+  /* Not every platform has a GfxInfo component (MorphOS has none), and a
+   * null dereference here kills gfx initialisation before the font list is
+   * even reached. */
+  if (gfxInfo &&
+      Preferences::GetBool("media.hardware-video-decoding.enabled", false) &&
 #ifdef XP_WIN
     Preferences::GetBool("media.windows-media-foundation.use-dxva", true) &&
 #endif
@@ -2034,9 +2061,11 @@ gfxPlatform::InitAcceleration()
     }
   }
 
+  MorphOSTrace("compacc: video decode check done");
   sLayersAccelerationPrefsInitialized = true;
 
   if (XRE_IsParentProcess()) {
+    MorphOSTrace("compacc: register video callback");
     Preferences::RegisterCallbackAndCall(VideoDecodingFailedChangedCallback,
                                          "media.hardware-video-decoding.failed",
                                          nullptr,
@@ -2075,9 +2104,12 @@ gfxPlatform::InitGPUProcessPrefs()
 void
 gfxPlatform::InitCompositorAccelerationPrefs()
 {
+  MorphOSTrace("compacc: enter");
   const char *acceleratedEnv = PR_GetEnv("MOZ_ACCELERATED");
+  MorphOSTrace("compacc: env=%d", acceleratedEnv ? 1 : 0);
 
   FeatureState& feature = gfxConfig::GetFeature(Feature::HW_COMPOSITING);
+  MorphOSTrace("compacc: feature");
 
   // Base value - does the platform allow acceleration?
   if (feature.SetDefault(AccelerateLayersByDefault(),
@@ -2103,6 +2135,7 @@ gfxPlatform::InitCompositorAccelerationPrefs()
     feature.UserForceEnable("Force-enabled by prefs");
   }
 
+  MorphOSTrace("compacc: pref checks done");
   // Safe mode trumps everything.
   if (InSafeMode()) {
     feature.ForceDisable(FeatureStatus::Blocked, "Acceleration blocked by safe-mode",

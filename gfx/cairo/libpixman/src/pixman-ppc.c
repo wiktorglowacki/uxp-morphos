@@ -107,6 +107,21 @@ pixman_have_vmx (void)
     return have_vmx;
 }
 
+#elif defined (__MORPHOS__)
+
+#include <exec/system.h>
+#include <proto/exec.h>
+
+static pixman_bool_t
+pixman_have_vmx (void)
+{
+    ULONG have_vmx = 0;
+    ULONG copied = NewGetSystemAttrsA (&have_vmx, sizeof (have_vmx),
+				      SYSTEMINFOTYPE_PPC_ALTIVEC, NULL);
+
+    return copied == sizeof (have_vmx) && have_vmx != 0;
+}
+
 #else /* !__APPLE__ && !__OpenBSD__ && !__linux__ */
 #include <signal.h>
 #include <setjmp.h>

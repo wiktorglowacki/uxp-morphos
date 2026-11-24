@@ -435,7 +435,12 @@ LayerManagerComposite::UpdateAndRender()
     // immediately use the resulting damage area, since ComputeDifferences
     // is also responsible for invalidates intermediate surfaces in
     // ContainerLayers.
-    nsIntRegion changed = mClonedLayerTreeProperties->ComputeDifferences(mRoot, nullptr, &mGeometryChanged);
+    nsIntRegion changed;
+    if (!mClonedLayerTreeProperties->ComputeDifferences(mRoot, changed, nullptr, &mGeometryChanged)) {
+      // ponytail: upstream uses mTargetBounds, which is empty when compositing
+      // to the window; the whole render area is the overflow fallback here.
+      changed = mRenderBounds;
+    }
 
     if (mTarget) {
       // Since we're composing to an external target, we're not going to use

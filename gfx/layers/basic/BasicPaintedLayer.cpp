@@ -11,6 +11,7 @@
 #include "RenderTrace.h"                // for RenderTraceInvalidateEnd, etc
 #include "BasicLayersImpl.h"            // for AutoMaskData, etc
 #include "gfxContext.h"                 // for gfxContext, etc
+#include "gfxPlatform.h"                // for MorphOSGPUAccelerationEnabled
 #include "gfxRect.h"                    // for gfxRect
 #include "gfxUtils.h"                   // for gfxUtils
 #include "mozilla/gfx/2D.h"             // for DrawTarget
@@ -26,6 +27,11 @@
 #include "nsTArray.h"                   // for nsTArray, nsTArray_Impl
 #include "AutoMaskData.h"
 #include "gfx2DGlue.h"
+
+#ifdef XP_MORPHOS
+#include <cstdlib>                      // for getenv
+#include <cstring>                      // for strcmp
+#endif
 
 namespace mozilla {
 namespace layers {
@@ -160,6 +166,60 @@ BasicPaintedLayer::Validate(LayerManager::DrawPaintedLayerCallback aCallback,
   if (mDrawAtomically) {
     flags |= RotatedContentBuffer::PAINT_NO_ROTATION;
   }
+#ifdef XP_MORPHOS
+  // Buffer rotation on a GPU retained target displays pixels rotated by the
+  // scroll delta next to a repaint at the new offset; when the two disagree
+  // the content lags the chrome by one or two frames (fast-scroll corruption).
+  // Default on the GPU lane: never rotate the retained buffer; MOZ_MORPHOS_NOROT=0
+  // restores rotation for an A/B.
+  {
+    static const bool sNoRot = [] {
+      return !MorphOSEnvValueIsZero(getenv("MOZ_MORPHOS_NOROT"));
+    }();
+    if (sNoRot && gfxPlatform::MorphOSGPUAccelerationEnabled()) {
+      flags |= RotatedContentBuffer::PAINT_NO_ROTATION;
+    }
+  }
+  // GPU painting used to accumulate the translucent chrome highlight: the
+  // opaque chrome buffer (a full-width layer a few dozen px tall) is not
+  // cleared on a partial repaint, so the highlight was OVER-composited again
+  // over the retained pixels. R28 forced that small chrome layer to repaint
+  // its whole visible region whenever anything in it changed, so the base is
+  // always restored under the highlight. The tall page content layer is not
+  // affected and the software path was already correct.
+  //
+  // R40 paints per rect with a scissor, which is inferred to bypass the mask
+  // that accumulated the highlight, so the block is probably dead weight now.
+  // MOZ_MORPHOS_R28=0 disables it for the X5000 chrome-band A/B; the default
+  // (and the only value exercised by a shipped build) stays on.
+  {
+    static const bool sR28 = [] {
+      const char* value = getenv("MOZ_MORPHOS_R28");
+      return !MorphOSEnvValueIsZero(value);
+    }();
+    if (sR28 && gfxPlatform::MorphOSGPUAccelerationEnabled()) {
+      const nsIntRegion visible = GetVisibleRegion().ToUnknownRegion();
+      const IntRect bounds = visible.GetBounds();
+      if (bounds.height > 0 && bounds.height < 200 &&
+          !mValidRegion.Contains(visible)) {
+        mValidRegion.SetEmpty();
+      }
+    }
+  }
+#endif
+#ifdef XP_MORPHOS
+  // Diagnostic (MOZ_MORPHOS_FULLREPAINT=1, GPU only): invalidate the whole
+  // visible region every paint so no retained pixel can be stale. Used to
+  // tell a retained-buffer fault from a compositing fault during fast scroll.
+  {
+    static const bool sFull = [] {
+      return MorphOSEnvValueIsOne(getenv("MOZ_MORPHOS_FULLREPAINT"));
+    }();
+    if (sFull && gfxPlatform::MorphOSGPUAccelerationEnabled()) {
+      mValidRegion.SetEmpty();
+    }
+  }
+#endif
   PaintState state =
     mContentClient->BeginPaintBuffer(this, flags);
   mValidRegion.Sub(mValidRegion, state.mRegionToInvalidate);
