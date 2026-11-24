@@ -52,3 +52,7 @@ if CONFIG['CPU_ARCH'] == 'arm' and CONFIG['BUILD_ARM_NEON']:
 # Suppress warnings in third-party code.
 if CONFIG['GNU_CC']:
     CFLAGS += ['-Wno-sign-compare']
+    if (CONFIG['OS_TARGET'] == 'MorphOS' and CONFIG['MOZ_OPTIMIZE'] and
+            not CONFIG['MOZ_SAMPLE_TYPE_S16']):
+        # Preserve the validated floating-point rounding at -O2.
+        SOURCES['resample.c'].flags += ['-O2', '-ffp-contract=off']

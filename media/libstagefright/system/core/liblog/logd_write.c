@@ -283,7 +283,7 @@ int __android_log_bwrite(int32_t tag, const void *payload, size_t len)
 {
     struct iovec vec[2];
 
-    vec[0].iov_base = &tag;
+    vec[0].iov_base = (void*)&tag;
     vec[0].iov_len = sizeof(tag);
     vec[1].iov_base = (void*)payload;
     vec[1].iov_len = len;
@@ -301,7 +301,7 @@ int __android_log_btwrite(int32_t tag, char type, const void *payload,
 {
     struct iovec vec[3];
 
-    vec[0].iov_base = &tag;
+    vec[0].iov_base = (void*)&tag;
     vec[0].iov_len = sizeof(tag);
     vec[1].iov_base = &type;
     vec[1].iov_len = sizeof(type);

@@ -218,7 +218,7 @@ if CONFIG['LIBJPEG_TURBO_ASFLAGS']:
             'simd/i386/jsimd.c',
             'simd/i386/jsimdcpu.asm',
         ]
-elif CONFIG['CPU_ARCH'].startswith('ppc'):
+elif CONFIG['CPU_ARCH'].startswith('ppc') and CONFIG['HAVE_ALTIVEC']:
     # PowerPC has no assembly files, but still needs its own headers.
     LOCAL_INCLUDES += ['/media/libjpeg/simd/powerpc']
 

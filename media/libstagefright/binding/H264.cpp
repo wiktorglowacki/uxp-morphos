@@ -95,6 +95,12 @@ H264::DecodeSPS(const mozilla::MediaByteBuffer* aSPS, SPSData& aDest)
   int32_t nextScale;
   int32_t deltaScale;
 
+  // Values this parser does not keep still take part in SPS comparison.
+  auto mix = [&aDest](uint32_t aValue) {
+    aDest.unparsed_hash = aDest.unparsed_hash * 31 + aValue + 1;
+    return aValue;
+  };
+
   aDest.profile_idc = br.ReadBits(8);
   aDest.constraint_set0_flag = br.ReadBit();
   aDest.constraint_set1_flag = br.ReadBit();
@@ -114,17 +120,18 @@ H264::DecodeSPS(const mozilla::MediaByteBuffer* aSPS, SPSData& aDest)
     if ((aDest.chroma_format_idc = br.ReadUE()) == 3) {
       aDest.separate_colour_plane_flag = br.ReadBit();
     }
-    br.ReadUE();  // bit_depth_luma_minus8
-    br.ReadUE();  // bit_depth_chroma_minus8
-    br.ReadBit(); // qpprime_y_zero_transform_bypass_flag
-    if (br.ReadBit()) { // seq_scaling_matrix_present_flag
+    mix(br.ReadUE());  // bit_depth_luma_minus8
+    mix(br.ReadUE());  // bit_depth_chroma_minus8
+    mix(br.ReadBit()); // qpprime_y_zero_transform_bypass_flag
+    if (mix(br.ReadBit())) { // seq_scaling_matrix_present_flag
       for (int idx = 0; idx < ((aDest.chroma_format_idc != 3) ? 8 : 12); ++idx) {
-        if (br.ReadBit()) { // Scaling list present
+        if (mix(br.ReadBit())) { // Scaling list present
           lastScale = nextScale = 8;
           int sl_n = (idx < 6) ? 16 : 64;
           for (int sl_i = 0; sl_i < sl_n; sl_i++) {
             if (nextScale) {
               deltaScale = br.ReadSE();
+              mix(deltaScale);
               nextScale = (lastScale + deltaScale + 256) % 256;
             }
             lastScale = (nextScale == 0) ? lastScale : nextScale;
@@ -147,8 +154,13 @@ H264::DecodeSPS(const mozilla::MediaByteBuffer* aSPS, SPSData& aDest)
     aDest.offset_for_non_ref_pic = br.ReadSE();
     aDest.offset_for_top_to_bottom_field = br.ReadSE();
     uint32_t num_ref_frames_in_pic_order_cnt_cycle = br.ReadUE();
+    if (num_ref_frames_in_pic_order_cnt_cycle > 255) {
+      // H.264 7.4.2.1.1: the value is in the range 0 to 255. Without this
+      // a crafted SPS makes the loop below run up to 2^32 times.
+      return false;
+    }
     for (uint32_t i = 0; i < num_ref_frames_in_pic_order_cnt_cycle; i++) {
-      br.ReadSE(); // offset_for_ref_frame[i]
+      mix(br.ReadSE()); // offset_for_ref_frame[i]
     }
   }
   aDest.max_num_ref_frames = br.ReadUE();
@@ -160,7 +172,7 @@ H264::DecodeSPS(const mozilla::MediaByteBuffer* aSPS, SPSData& aDest)
     aDest.pic_height_in_map_units *= 2;
     aDest.mb_adaptive_frame_field_flag = br.ReadBit();
   }
-  br.ReadBit(); // direct_8x8_inference_flag
+  mix(br.ReadBit()); // direct_8x8_inference_flag
   aDest.frame_cropping_flag = br.ReadBit();
   if (aDest.frame_cropping_flag) {
     aDest.frame_crop_left_offset = br.ReadUE();
@@ -516,13 +528,92 @@ H264::GetFrameType(const mozilla::MediaRawData* aSample)
     if (!p) {
       return FrameType::INVALID;
     }
-    if ((p[0] & 0x1f) == 5) {
+    uint8_t nalType = p[0] & 0x1f;
+    if (nalType == 5) {
       // IDR NAL.
       return FrameType::I_FRAME;
+    } else if (nalType == 6) {
+      // SEI NAL: a recovery point marks a frame decoding can start from.
+      RefPtr<mozilla::MediaByteBuffer> nal = new mozilla::MediaByteBuffer;
+      nal->AppendElements(p, nalLen);
+      RefPtr<mozilla::MediaByteBuffer> decodedNAL = DecodeNALUnit(nal);
+      SEIRecoveryData data;
+      if (DecodeRecoverySEI(decodedNAL, data)) {
+        return FrameType::I_FRAME;
+      }
     }
   }
 
   return FrameType::OTHER;
+}
+
+static inline bool
+ReadSEIInt(ByteReader& aBr, uint32_t& aOutput)
+{
+  uint8_t tmpByte;
+
+  aOutput = 0;
+  if (!aBr.CanRead8()) {
+    return false;
+  }
+  tmpByte = aBr.ReadU8();
+  while (tmpByte == 0xFF) {
+    aOutput += 255;
+    if (!aBr.CanRead8()) {
+      return false;
+    }
+    tmpByte = aBr.ReadU8();
+  }
+  aOutput += tmpByte;   // this is the last byte
+  return true;
+}
+
+/* static */ bool
+H264::DecodeRecoverySEI(const mozilla::MediaByteBuffer* aSEI,
+                        SEIRecoveryData& aDest)
+{
+  if (!aSEI) {
+    return false;
+  }
+  // sei_rbsp() as per 7.3.2.3 Supplemental enhancement information RBSP syntax
+  ByteReader br(aSEI);
+
+  do {
+    // sei_message() as per
+    // 7.3.2.3.1 Supplemental enhancement information message syntax
+    uint32_t payloadType = 0;
+    if (!ReadSEIInt(br, payloadType)) {
+      return false;
+    }
+
+    uint32_t payloadSize = 0;
+    if (!ReadSEIInt(br, payloadSize)) {
+      return false;
+    }
+
+    // sei_payload(payloadType, payloadSize) as per
+    // D.1 SEI payload syntax.
+    const uint8_t* p = br.Read(payloadSize);
+    if (!p) {
+      return false;
+    }
+    if (payloadType == 6) { // SEI_RECOVERY_POINT
+      if (payloadSize == 0) {
+        // Invalid content, ignore.
+        continue;
+      }
+      // D.1.7 Recovery point SEI message syntax.  This tree's BitReader
+      // takes its length in bytes and returns 0 for reads past the end.
+      BitReader bits(p, payloadSize);
+      aDest.recovery_frame_cnt = bits.ReadUE();
+      aDest.exact_match_flag = bits.ReadBit();
+      aDest.broken_link_flag = bits.ReadBit();
+      aDest.changing_slice_group_idc = bits.ReadBits(2);
+      return true;
+    }
+  } while (br.CanRead8() && br.PeekU8() != 0x80); // more_rbsp_data() msg[offset] != 0x80
+  // ignore the trailing bits rbsp_trailing_bits();
+  return false;
 }
 
 } // namespace mp4_demuxer

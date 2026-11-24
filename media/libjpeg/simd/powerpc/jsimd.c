@@ -17,6 +17,9 @@
 #ifdef __amigaos4__
 /* This must be defined first as it re-defines GLOBAL otherwise */
 #include <proto/exec.h>
+#elif defined(__MORPHOS__)
+#include <exec/system.h>
+#include <proto/exec.h>
 #endif
 
 #define JPEG_INTERNALS
@@ -147,7 +150,15 @@ init_simd(void)
 
   simd_support = 0;
 
-#if defined(__ALTIVEC__) && !defined(__APPLE__) && !defined(__MACH__)
+#if defined(__MORPHOS__)
+  {
+    ULONG altivec = 0;
+    if (NewGetSystemAttrsA(&altivec, sizeof(altivec),
+                          SYSTEMINFOTYPE_PPC_ALTIVEC, NULL) == sizeof(altivec) &&
+        altivec != 0)
+      simd_support |= JSIMD_ALTIVEC;
+  }
+#elif defined(__ALTIVEC__) && !defined(__APPLE__) && !defined(__MACH__)
   simd_support |= JSIMD_ALTIVEC;
 #elif defined(__APPLE__) && defined(__MACH__)
 #if !defined(MAC_OS_X_VERSION_10_5) || (MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_X_VERSION_10_5)

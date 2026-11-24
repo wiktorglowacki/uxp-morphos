@@ -325,7 +325,38 @@ struct SPSData
   uint32_t time_scale;
   bool fixed_frame_rate_flag;
 
+  // Hash of the values DecodeSPS reads but does not store (bit depths,
+  // scaling lists, offset_for_ref_frame, direct_8x8_inference_flag), so that
+  // comparing two SPSData notices a difference in them.
+  uint32_t unparsed_hash;
+
   SPSData();
+};
+
+struct SEIRecoveryData
+{
+  /*
+    recovery_frame_cnt specifies the recovery point of output pictures in output
+    order. All decoded pictures in output order are indicated to be correct or
+    approximately correct in content starting at the output order position of
+    the reference picture having the frame_num equal to the frame_num of the VCL
+    NAL units for the current access unit incremented by recovery_frame_cnt in
+    modulo MaxFrameNum arithmetic.
+  */
+  uint32_t recovery_frame_cnt = 0;
+  /*
+    exact_match_flag: 1 if pictures decoded from the recovery point match
+    exactly those decoded from a previous IDR access unit.
+  */
+  bool exact_match_flag = false;
+  /*
+    broken_link_flag indicates the presence or absence of a broken link in the
+    NAL unit stream at the location of the recovery point SEI message */
+  bool broken_link_flag = false;
+  /*
+    changing_slice_group_idc, see D.2.7.
+  */
+  uint8_t changing_slice_group_idc = 0;
 };
 
 class H264
@@ -358,10 +389,14 @@ public:
   };
 
   // Returns the frame type. Returns I_FRAME if the sample is an IDR
-  // (Instantaneous Decoding Refresh) Picture.
+  // (Instantaneous Decoding Refresh) Picture or carries a recovery point SEI.
   static FrameType GetFrameType(const mozilla::MediaRawData* aSample);
 
 private:
+  // Decode SEI payload and return true if the SEI NAL indicates a recovery
+  // point.
+  static bool DecodeRecoverySEI(const mozilla::MediaByteBuffer* aSEI,
+                                SEIRecoveryData& aDest);
   static void vui_parameters(BitReader& aBr, SPSData& aDest);
   // Read HRD parameters, all data is ignored.
   static void hrd_parameters(BitReader& aBr);

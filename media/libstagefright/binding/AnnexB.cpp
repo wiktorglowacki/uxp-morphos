@@ -7,6 +7,7 @@
 #include "mp4_demuxer/AnnexB.h"
 #include "mp4_demuxer/ByteReader.h"
 #include "mp4_demuxer/ByteWriter.h"
+#include "mp4_demuxer/H264.h"
 #include "MediaData.h"
 #include "nsAutoPtr.h"
 
@@ -241,18 +242,56 @@ AnnexB::ConvertSampleToAVCC(mozilla::MediaRawData* aSample)
     return false;
   }
   nsAutoPtr<MediaRawDataWriter> samplewriter(aSample->CreateWriter());
-  return samplewriter->Replace(nalu.begin(), nalu.length());
+  if (!samplewriter->Replace(nalu.begin(), nalu.length())) {
+    return false;
+  }
+  // Create the AVCC header.
+  RefPtr<mozilla::MediaByteBuffer> extradata = new mozilla::MediaByteBuffer;
+  static const uint8_t kFakeExtraData[] = {
+    1 /* version */,
+    0x64 /* profile (High) */,
+    0 /* profile compat (0) */,
+    40 /* level (40) */,
+    0xfc | 3 /* nal size - 1 */,
+    0xe0 /* num SPS (0) */,
+    0 /* num PPS (0) */
+  };
+  if (!extradata->AppendElements(kFakeExtraData, ArrayLength(kFakeExtraData))) {
+    return false;
+  }
+  aSample->mExtraData = extradata;
+  return true;
+}
+
+// Decode one SPS NAL for comparison. The timing information is cleared: it
+// is not relevant to the decoder and differs between otherwise identical SPS.
+static bool
+DecodeSPSNAL(const uint8_t* aPtr, size_t aLength, SPSData& aDest)
+{
+  RefPtr<mozilla::MediaByteBuffer> nal = new mozilla::MediaByteBuffer;
+  nal->AppendElements(aPtr, aLength);
+  RefPtr<mozilla::MediaByteBuffer> rbsp = H264::DecodeNALUnit(nal);
+  if (!rbsp || !H264::DecodeSPS(rbsp, aDest)) {
+    return false;
+  }
+  aDest.timing_info_present_flag = false;
+  aDest.num_units_in_tick = 0;
+  aDest.time_scale = 0;
+  aDest.fixed_frame_rate_flag = false;
+  return true;
+}
+
+// SPSData is zero-filled by its constructor, so padding compares equal.
+static bool
+SameSPS(const SPSData& a, const SPSData& b)
+{
+  return !memcmp(&a, &b, sizeof(SPSData));
 }
 
 already_AddRefed<mozilla::MediaByteBuffer>
 AnnexB::ExtractExtraData(const mozilla::MediaRawData* aSample)
 {
   RefPtr<mozilla::MediaByteBuffer> extradata = new mozilla::MediaByteBuffer;
-  if (HasSPS(aSample->mExtraData)) {
-    // We already have an explicit extradata, re-use it.
-    extradata = aSample->mExtraData;
-    return extradata.forget();
-  }
 
   if (IsAnnexB(aSample)) {
     // We can't extract data from AnnexB.
@@ -278,6 +317,12 @@ AnnexB::ExtractExtraData(const mozilla::MediaRawData* aSample)
   }
   ByteReader reader(aSample->Data(), aSample->Size());
 
+  nsTArray<SPSData> spsTable;
+  bool spsSeen[256] = {}; // indexed by the 8-bit SPS id
+  // If we encounter SPS with the same id but different content, we will stop
+  // attempting to detect duplicates.
+  bool checkDuplicate = true;
+
   // Find SPS and PPS NALUs in AVCC data
   while (reader.Remaining() > nalLenSize) {
     uint32_t nalLen;
@@ -294,6 +339,32 @@ AnnexB::ExtractExtraData(const mozilla::MediaRawData* aSample)
     }
 
     if (nalType == 0x7) { /* SPS */
+      SPSData data;
+      if (!DecodeSPSNAL(p, nalLen, data)) {
+        // Invalid SPS, ignore.
+        continue;
+      }
+      uint8_t spsId = data.seq_parameter_set_id;
+      if (spsId >= spsTable.Length()) {
+        if (!spsTable.SetLength(spsId + 1, fallible)) {
+          // OOM: report no in-band extradata.
+          extradata = new mozilla::MediaByteBuffer;
+          return extradata.forget();
+        }
+      }
+      if (checkDuplicate && spsSeen[spsId] &&
+          SameSPS(spsTable[spsId], data)) {
+        // Duplicate, ignore.
+        continue;
+      }
+      if (spsSeen[spsId]) {
+        // We already have detected a SPS with this Id. Just to be safe we
+        // disable SPS duplicate detection.
+        checkDuplicate = false;
+      } else {
+        spsTable[spsId] = data;
+        spsSeen[spsId] = true;
+      }
       numSps++;
       if (!spsw.WriteU16(nalLen)
           || !spsw.Write(p, nalLen)) {
@@ -307,6 +378,10 @@ AnnexB::ExtractExtraData(const mozilla::MediaRawData* aSample)
       }
     }
   }
+
+  // We ignore PPS data if we didn't find a SPS as we would be unable to
+  // decode it anyway.
+  numPps = numSps ? numPps : 0;
 
   if (numSps && sps.length() > 5) {
     extradata->AppendElement(1);        // version
@@ -403,8 +478,44 @@ bool
 AnnexB::CompareExtraData(const mozilla::MediaByteBuffer* aExtraData1,
                          const mozilla::MediaByteBuffer* aExtraData2)
 {
-  // Very crude comparison.
-  return aExtraData1 == aExtraData2 || *aExtraData1 == *aExtraData2;
+  if (aExtraData1 == aExtraData2) {
+    return true;
+  }
+  if (!aExtraData1 || !aExtraData2) {
+    return false;
+  }
+
+  // We only compare the SPS: the H264 decoders can deal with an in-band
+  // change of PPS. Two SPS are the same if their bytes are, or if they decode
+  // to the same parameters once the timing information is ignored.
+  ByteReader r1(aExtraData1);
+  ByteReader r2(aExtraData2);
+  if (!r1.Read(5) || !r2.Read(5)) {
+    return false;
+  }
+  uint8_t numSPS = r1.ReadU8() & 0x1f;
+  if (numSPS == 0 || numSPS != (r2.ReadU8() & 0x1f)) {
+    return false;
+  }
+  for (uint8_t i = 0; i < numSPS; i++) {
+    uint16_t len1 = r1.ReadU16();
+    uint16_t len2 = r2.ReadU16();
+    const uint8_t* p1 = r1.Read(len1);
+    const uint8_t* p2 = r2.Read(len2);
+    if (!p1 || !p2) {
+      return false;
+    }
+    if (len1 == len2 && !memcmp(p1, p2, len1)) {
+      continue;
+    }
+    SPSData sps1;
+    SPSData sps2;
+    if (!DecodeSPSNAL(p1, len1, sps1) || !DecodeSPSNAL(p2, len2, sps2) ||
+        !SameSPS(sps1, sps2)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 } // namespace mp4_demuxer
