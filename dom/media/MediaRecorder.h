@@ -131,6 +131,13 @@ protected:
   void RemoveSession(Session* aSession);
   // Functions for Session to query input source info.
   MediaStream* GetSourceMediaStream();
+  // Set the recorder state to inactive. This is needed to handle error states
+  // in the recorder where state must transition to inactive before full
+  // stoppage can be reached.
+  void ForceInactive();
+  // Stop the recorder and its internal session. This should be used by
+  // sessions that are in the process of being destroyed.
+  void StopForSessionDestruction();
   // DOM wrapper for source media stream. Will be null when input is audio node.
   RefPtr<DOMMediaStream> mDOMStream;
   // Source audio node. Will be null when input is a media stream.

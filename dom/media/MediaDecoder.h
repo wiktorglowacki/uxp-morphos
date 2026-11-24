@@ -77,7 +77,6 @@ public:
   private:
     /* MediaResourceCallback functions */
     MediaDecoderOwner* GetMediaOwner() const override;
-    void SetInfinite(bool aInfinite) override;
     void NotifyNetworkError() override;
     void NotifyDecodeError() override;
     void NotifyDataArrived() override;
@@ -193,6 +192,7 @@ public:
 
   virtual void SetPlaybackRate(double aPlaybackRate);
   void SetPreservesPitch(bool aPreservesPitch);
+  void SetLooping(bool aLooping);
 
   // Directs the decoder to not preroll extra samples until the media is
   // played. This reduces the memory overhead of media elements that may
@@ -220,7 +220,7 @@ public:
   // Return the duration of the video in seconds.
   virtual double GetDuration();
 
-  // Return true if the stream is infinite (see SetInfinite).
+  // Return true if the stream is infinite.
   bool IsInfinite() const;
 
   // Called by MediaResource when some data has been received.
@@ -367,6 +367,10 @@ private:
 
   // Called from HTMLMediaElement when owner document activity changes
   virtual void SetElementVisibility(bool aIsVisible);
+
+  // Mark the decoder as tainted, meaning suspend-video-decoder is disabled.
+  // Also recomputes the visibility, so it is called for every new decoder.
+  void SetSuspendTaint(bool aTaint);
 
   // Force override the visible state to hidden.
   // Called from HTMLMediaElement when testing of video decode suspend from mochitests.
@@ -605,9 +609,6 @@ protected:
   // from jumping around. Read/Write on the main thread only.
   bool mIgnoreProgressData;
 
-  // True if the stream is infinite (e.g. a webradio).
-  bool mInfiniteStream;
-
   // Ensures our media stream has been pinned.
   void PinForSeek();
 
@@ -617,6 +618,8 @@ protected:
   const char* PlayStateStr();
 
   void OnMetadataUpdate(TimedMetadata&& aMetadata);
+
+  bool ShouldThrottleDownload();
 
   // This should only ever be accessed from the main thread.
   // It is set in the constructor and cleared in Shutdown when the element goes
@@ -671,6 +674,10 @@ protected:
   // If true, forces the decoder to be considered hidden.
   bool mForcedHidden;
 
+  // True if the decoder has a suspend taint - meaning suspend-video-decoder is
+  // disabled.
+  bool mHasSuspendTaint = false;
+
   // A listener to receive metadata updates from MDSM.
   MediaEventListener mTimedMetadataListener;
 
@@ -714,6 +721,8 @@ protected:
   double mPlaybackRate = 1;
 
   Canonical<bool> mPreservesPitch;
+
+  Canonical<bool> mLooping;
 
   // Media duration according to the demuxer's current estimate.
   // Note that it's quite bizarre for this to live on the main thread - it would
@@ -771,6 +780,10 @@ public:
   AbstractCanonical<bool>* CanonicalPreservesPitch() {
     return &mPreservesPitch;
   }
+  AbstractCanonical<bool>* CanonicalLooping()
+  {
+    return &mLooping;
+  }
   AbstractCanonical<media::NullableTimeUnit>* CanonicalEstimatedDuration() {
     return &mEstimatedDuration;
   }
@@ -810,16 +823,6 @@ private:
   void NotifyAudibleStateChanged();
 
   /* Functions called by ResourceCallback */
-
-  // A media stream is assumed to be infinite if the metadata doesn't
-  // contain the duration, and range requests are not supported, and
-  // no headers give a hint of a possible duration (Content-Length,
-  // Content-Duration, and variants), and we cannot seek in the media
-  // stream to determine the duration.
-  //
-  // When the media stream ends, we can know the duration, thus the stream is
-  // no longer considered to be infinite.
-  void SetInfinite(bool aInfinite);
 
   // Called by MediaResource when the principal of the resource has
   // changed. Called on main thread only.

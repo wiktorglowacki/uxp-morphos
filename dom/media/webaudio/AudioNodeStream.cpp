@@ -607,6 +607,18 @@ AudioNodeStream::ProcessInput(GraphTime aFrom, GraphTime aTo, uint32_t aFlags)
   }
 }
 
+bool
+AudioNodeStream::ConsumersMuteBlock(GraphTime aFrom)
+{
+  for (MediaInputPort* port : mConsumers) {
+    AudioNodeStream* dest = port->GetDestination()->AsAudioNodeStream();
+    if (!dest || !dest->mEngine || !dest->mEngine->MutesBlock(aFrom)) {
+      return false;
+    }
+  }
+  return !mConsumers.IsEmpty();
+}
+
 void
 AudioNodeStream::ProduceOutputBeforeInput(GraphTime aFrom)
 {

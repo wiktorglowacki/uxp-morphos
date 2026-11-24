@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "repetitions": 3,
+  "warmups": 1,
+  "audioContextSampleRate": 48000,
+  "fixtures": [
+    {
+      "name": "r11025_u8_c1.wav",
+      "kind": "audio",
+      "mime": "audio/wav",
+      "bytes": 11069,
+      "sha256": "ebc4d54a6577c2a86a8ec360fe889457f394d2976254497c3fe615724e275e99"
+    },
+    {
+      "name": "small-shot.ogg",
+      "kind": "audio",
+      "mime": "audio/ogg",
+      "bytes": 6416,
+      "sha256": "9707ddb8f7ca1ed334546f5981a11c5a92ca8fdfc9c33b194d1dfdd55370d685"
+    },
+    {
+      "name": "test-1-mono.opus",
+      "kind": "audio",
+      "mime": "audio/ogg; codecs=opus",
+      "bytes": 4086,
+      "sha256": "2cb783441788a20d05ec43b7972e971fd01204a2f1dcb0305386b9fe788baf00"
+    },
+    {
+      "name": "small-shot.mp3",
+      "kind": "audio",
+      "mime": "audio/mpeg",
+      "bytes": 6825,
+      "sha256": "2731abcbc701c9b41a470446944af0695005d682b780f492d5183093f1a191fc"
+    },
+    {
+      "name": "small-shot.m4a",
+      "kind": "audio",
+      "mime": "audio/mp4",
+      "bytes": 2710,
+      "sha256": "aeff183001da24b2a7c62a06ae234389dd457239b641d919c5e86aa017b3dfa4"
+    },
+    {
+      "name": "seek.webm",
+      "kind": "video",
+      "mime": "video/webm",
+      "bytes": 215529,
+      "sha256": "2a10078f059fc4fbdb1b5349bffe9fa0389a4770455c2a02d30d0287b1ff919a",
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "vp9.webm",
+      "kind": "video",
+      "mime": "video/webm; codecs=vp9",
+      "bytes": 97465,
+      "sha256": "10f28950d0eb80065e7547a8635c16bca7a11ecad207086fa58d6176d7fb5440",
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "gizmo-noaudio.mp4",
+      "kind": "video",
+      "mime": "video/mp4",
+      "bytes": 342980,
+      "sha256": "55a479c952372ab990ebcb80221630d85dee9d681a9dfecf36d5c9004222b421",
+      "width": 560,
+      "height": 320
+    },
+    {
+      "name": "seek.ogv",
+      "kind": "video",
+      "mime": "video/ogg",
+      "bytes": 285310,
+      "sha256": "ea4373d0fe2a6a5b03762b5984ed94d117e218f635a5ea8ef6a5ddf5cf2f8f20",
+      "width": 320,
+      "height": 240
+    }
+  ]
+}

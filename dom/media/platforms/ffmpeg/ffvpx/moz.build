@@ -39,4 +39,12 @@ if CONFIG['_MSC_VER']:
 DEFINES['FFVPX_VERSION'] = 46465650
 DEFINES['USING_MOZFFVPX'] = True
 
+if CONFIG['OS_TARGET'] == 'MorphOS':
+    # mozavutil/mozavcodec are folded into libxul; FFVPXRuntimeLinker and
+    # FFmpegLibWrapper bind their symbols directly (DSO-AUDIT.md 4.11).
+    USE_LIBS += [
+        'mozavcodec',
+        'mozavutil',
+    ]
+
 FINAL_LIBRARY = 'xul'

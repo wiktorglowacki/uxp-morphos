@@ -23,7 +23,7 @@ function startTest() {
     is(callbackStep, 0, 'should fired onstop callback');
     is(e.name, 'GenericError', 'error name should be GenericError');
     is(mediaRecorder.mimeType, '', 'mimetype should be empty');
-    is(mediaRecorder.state, 'recording', 'state is recording');
+    is(mediaRecorder.state, 'inactive', 'state is inactive');
     info('onerror callback fired');
     callbackStep = 1;
   };

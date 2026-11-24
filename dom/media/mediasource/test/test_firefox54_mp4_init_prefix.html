@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MSE MP4 initialization consumes prefixes and adjacent segments</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+(function() {
+  "use strict";
+  var type = 'video/mp4; codecs="avc1.4d4015"', completed = 0;
+  function load() {
+    return new Promise(function(resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("GET", "bipbop/bipbop_videoinit.mp4", true);
+      xhr.responseType = "arraybuffer"; xhr.timeout = 10000;
+      xhr.onload = function() {
+        if (xhr.status === 200) resolve(xhr.response);
+        else reject(new Error("MP4 fixture HTTP " + xhr.status));
+      };
+      xhr.onerror = xhr.ontimeout = function() { reject(new Error("MP4 fixture request failed")); };
+      xhr.send();
+    });
+  }
+  function run(label, chunks) {
+    return new Promise(function(resolve, reject) {
+      var video = document.createElement("video"), source = new MediaSource();
+      var url, finished = false;
+      video.preload = "auto"; video.muted = true;
+      var watchdog = setTimeout(function() { finish(new Error(label + " timed out")); }, 8000);
+      function finish(error) {
+        if (finished) return;
+        finished = true; clearTimeout(watchdog); video.onerror = null;
+        video.removeAttribute("src"); video.load(); video.remove();
+        if (url) URL.revokeObjectURL(url);
+        if (error) reject(error); else resolve();
+      }
+      function once(target, name) {
+        return new Promise(function(done) {
+          target.addEventListener(name, function hit() {
+            target.removeEventListener(name, hit); done();
+          });
+        });
+      }
+      video.onerror = function() { finish(new Error(label + " media error " + video.error.code)); };
+      var opened = once(source, "sourceopen"), metadata = once(video, "loadedmetadata");
+      document.body.appendChild(video); url = URL.createObjectURL(source); video.src = url;
+      opened.then(function() {
+        var buffer = source.addSourceBuffer(type), chain = Promise.resolve();
+        buffer.onerror = function() { finish(new Error(label + " append failed")); };
+        chunks.forEach(function(chunk, index) {
+          chain = chain.then(function() {
+            if (finished) return;
+            var updated = once(buffer, "updateend"); buffer.appendBuffer(chunk);
+            return updated.then(function() {
+              if (!finished && index + 1 < chunks.length)
+                is(video.readyState, video.HAVE_NOTHING, label + ": incomplete prefix waits for moov");
+            });
+          });
+        });
+        return Promise.all([chain, metadata]);
+      }).then(function() {
+        if (finished) return;
+        is(video.videoWidth, 400, label + ": actual metadata width");
+        is(video.videoHeight, 300, label + ": actual metadata height");
+        is(video.readyState, video.HAVE_METADATA, label + ": initialization has no decoded frame");
+        completed++; finish();
+      }).catch(finish);
+    });
+  }
+  Promise.resolve().then(function() {
+    var supported = typeof MediaSource === "function" && MediaSource.isTypeSupported(type);
+    ok(supported, "native MP4 MSE support is available");
+    if (!supported) throw new Error("MP4 MSE unavailable");
+    return load();
+  }).then(function(bytes) {
+    var ftyp = new DataView(bytes).getUint32(0), adjacent = new Uint8Array(bytes.byteLength * 2);
+    adjacent.set(new Uint8Array(bytes)); adjacent.set(new Uint8Array(bytes), bytes.byteLength);
+    var cases = [
+      ["complete init", [bytes]],
+      ["split moov", [bytes.slice(0, ftyp + 4), bytes.slice(ftyp + 4)]],
+      ["adjacent init", [adjacent]],
+      ["ftyp prefix", [bytes.slice(0, ftyp), bytes]],
+      ["ignored free prefix", [new Uint8Array([0, 0, 0, 8, 102, 114, 101, 101]), bytes]]
+    ];
+    var chain = Promise.resolve();
+    cases.forEach(function(test) { chain = chain.then(function() { return run(test[0], test[1]); }); });
+    return chain;
+  }).then(function() { is(completed, 5, "all native initialization cases completed"); })
+    .catch(function(error) { ok(false, "MP4 initialization: " + error); })
+    .then(function() { SimpleTest.finish(); });
+})();
+</script>

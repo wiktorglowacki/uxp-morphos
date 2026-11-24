@@ -1,0 +1,186 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox 54 media baseline</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<body><pre id="progress">Loading media baseline</pre>
+<script>
+SimpleTest.waitForExplicitFinish();
+(function() {
+  "use strict";
+  var results = [], total = 0, failures = 0;
+  var progress = document.getElementById("progress");
+  var TIMEOUT = 30000;
+  function status(message) { progress.textContent = message; }
+  function check(pass, message) { total++; if (!pass) failures++; ok(pass, message); }
+  function get(url) {
+    return new Promise(function(resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("GET", url, true);
+      xhr.responseType = "arraybuffer";
+      xhr.timeout = TIMEOUT;
+      xhr.onload = function() {
+        if (xhr.status !== 200) reject(new Error(url + ": HTTP " + xhr.status));
+        else resolve(xhr.response);
+      };
+      xhr.onerror = xhr.ontimeout = function() { reject(new Error(url + ": transfer failed")); };
+      xhr.send();
+    });
+  }
+  function event(element, name) {
+    var cancel;
+    var promise = new Promise(function(resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function() { finish(new Error(name + " timeout")); }, TIMEOUT);
+      cancel = function() {
+        clearTimeout(timer);
+        element.removeEventListener(name, done);
+        element.removeEventListener("error", failed);
+        settled = true;
+      };
+      function finish(error) {
+        if (settled) return;
+        cancel();
+        if (error) reject(error); else resolve(performance.now());
+      }
+      function done() { finish(); }
+      function failed() { finish(new Error(name + ": media error " + (element.error && element.error.code))); }
+      element.addEventListener(name, done);
+      element.addEventListener("error", failed);
+    });
+    promise.cancel = cancel;
+    (element._mediaBaselineWaits || (element._mediaBaselineWaits = [])).push(promise);
+    return promise;
+  }
+  function bounded(promise, label) {
+    return new Promise(function(resolve, reject) {
+      var timer = setTimeout(function() { reject(new Error(label + " timeout")); }, TIMEOUT);
+      promise.then(function(value) { clearTimeout(timer); resolve(value); },
+                   function(error) { clearTimeout(timer); reject(error); });
+    });
+  }
+  function pcm(buffer) {
+    var hash = 2166136261, energy = 0, count = 0, finite = true;
+    for (var channel = 0; channel < buffer.numberOfChannels; channel++) {
+      var data = buffer.getChannelData(channel);
+      for (var i = 0; i < data.length; i++) {
+        var value = data[i];
+        finite = finite && isFinite(value);
+        energy += value * value; count++;
+        var integer = Math.round(value * 32768);
+        hash = Math.imul(hash ^ (integer & 255), 16777619);
+        hash = Math.imul(hash ^ ((integer >>> 8) & 255), 16777619);
+      }
+    }
+    return {channels: buffer.numberOfChannels, frames: buffer.length,
+      sampleRate: buffer.sampleRate, duration: buffer.duration, finite: finite,
+      rms: Math.sqrt(energy / count), quantizedFNV: ("00000000" + (hash >>> 0).toString(16)).slice(-8)};
+  }
+  async function audio(fixture, bytes, repetitions, warmups) {
+    var context = new OfflineAudioContext(2, 1, 48000), samples = [];
+    for (var run = -warmups; run < repetitions; run++) {
+      var input = bytes.slice(0);
+      var start = performance.now();
+      var decoded = await bounded(new Promise(function(resolve, reject) {
+        var pending = context.decodeAudioData(input, resolve, reject);
+        if (pending && typeof pending.catch === "function") pending.catch(function() {});
+      }), fixture.name + " decode");
+      var elapsed = performance.now() - start;
+      var signature = pcm(decoded); // Signature work is outside decode timing.
+      if (run >= 0) samples.push({run: run, decodeMs: elapsed, pcm: signature});
+      if (!signature.finite || !signature.frames || !(signature.rms > 0)) {
+        throw new Error(fixture.name + ": invalid or silent decoded PCM");
+      }
+    }
+    return samples;
+  }
+  async function video(fixture, bytes, repetitions, warmups) {
+    var samples = [];
+    for (var run = -warmups; run < repetitions; run++) {
+      var element = document.createElement("video");
+      element.muted = true;
+      element.preload = "auto";
+      element.width = 320; element.height = 240;
+      document.body.appendChild(element);
+      var url = URL.createObjectURL(new Blob([bytes], {type: fixture.mime}));
+      try {
+        var ready = event(element, "loadeddata"), start = performance.now();
+        element.src = url;
+        await ready;
+        var startup = performance.now() - start;
+        if (element.videoWidth !== fixture.width || element.videoHeight !== fixture.height ||
+            !isFinite(element.duration) || !(element.duration > 1)) {
+          throw new Error(fixture.name + ": metadata differs from the pinned fixture");
+        }
+        var seeked = event(element, "seeked");
+        var target = element.duration * 0.5;
+        start = performance.now(); element.currentTime = target;
+        await seeked;
+        var seek = performance.now() - start;
+        if (Math.abs(element.currentTime - target) > 0.25) throw new Error("seek position differs");
+        var ended = event(element, "ended");
+        start = performance.now();
+        var playing = element.play();
+        if (playing && typeof playing.then === "function") await bounded(playing, "play");
+        await ended;
+        var eos = performance.now() - start;
+        if (!element.ended || element.currentTime < element.duration - 0.25) {
+          throw new Error(fixture.name + ": playback did not reach EOS");
+        }
+        var quality = element.getVideoPlaybackQuality ? element.getVideoPlaybackQuality() : null;
+        var sample = {run: run, startupToLoadedDataMs: startup, seekMs: seek,
+          seekTarget: target, playToEOSMs: eos, duration: element.duration,
+          width: element.videoWidth, height: element.videoHeight,
+          decodedFrames: typeof element.mozDecodedFrames === "number" ? element.mozDecodedFrames : null,
+          totalVideoFrames: quality ? quality.totalVideoFrames : null,
+          droppedVideoFrames: quality ? quality.droppedVideoFrames : null,
+          backendLogRequested: typeof element.mozDumpDebugInfo === "function"};
+        if (sample.backendLogRequested) {
+          if (typeof dump === "function") dump("MEDIA54 BACKEND " + fixture.name + " run=" + run + "\n");
+          element.mozDumpDebugInfo();
+        }
+        var emptied = event(element, "emptied");
+        start = performance.now(); element.pause(); element.removeAttribute("src"); element.load();
+        await emptied;
+        sample.resetToEmptiedMs = performance.now() - start;
+        if (element.readyState !== 0) throw new Error("reset did not clear readyState");
+        if (run >= 0) samples.push(sample);
+      } finally {
+        (element._mediaBaselineWaits || []).forEach(function(wait) { wait.cancel(); });
+        element.pause(); element.removeAttribute("src"); element.load(); element.remove();
+        URL.revokeObjectURL(url);
+      }
+    }
+    return samples;
+  }
+  async function run() {
+    var manifestBytes = await get("firefox54-media-fixtures.json");
+    var manifest = JSON.parse(new TextDecoder("utf-8").decode(manifestBytes));
+    for (var i = 0; i < manifest.fixtures.length; i++) {
+      var fixture = manifest.fixtures[i];
+      status((i + 1) + "/" + manifest.fixtures.length + " " + fixture.name);
+      var row = {fixture: fixture.name, kind: fixture.kind, sha256: fixture.sha256,
+        backend: null, networkExcludedFromTimings: true};
+      try {
+        var bytes = await get("../" + fixture.name);
+        if (bytes.byteLength !== fixture.bytes) throw new Error("fixture length mismatch");
+        row.samples = fixture.kind === "audio" ?
+          await audio(fixture, bytes, manifest.repetitions, manifest.warmups) :
+          await video(fixture, bytes, manifest.repetitions, manifest.warmups);
+        row.pass = row.samples.length === manifest.repetitions;
+      } catch (error) {
+        row.pass = false; row.error = String(error && error.message || error);
+      }
+      results.push(row);
+      check(row.pass, "MEDIA54 " + JSON.stringify(row));
+    }
+    window.mediaBaselineResult = {schema: 1, complete: true, pass: failures === 0,
+      userAgent: navigator.userAgent, repetitions: manifest.repetitions,
+      warmups: manifest.warmups, fixtures: results};
+    check(results.length === manifest.fixtures.length, "All pinned media fixtures ran");
+    check(total === manifest.fixtures.length + 1, "All media result assertions ran");
+    status(failures ? "Media baseline has failures; inspect JSON receipts" : "Media baseline complete");
+  }
+  run().catch(function(error) { check(false, "Media baseline setup: " + error); })
+       .then(function() { SimpleTest.finish(); });
+})();
+</script>

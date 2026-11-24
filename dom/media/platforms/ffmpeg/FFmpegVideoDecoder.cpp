@@ -9,6 +9,7 @@
 #include "ImageContainer.h"
 
 #include "MediaInfo.h"
+#include "MediaPrefs.h"
 #include "VPXDecoder.h"
 #include "MP4Decoder.h"
 #include "mozilla/layers/KnowsCompositor.h"
@@ -17,6 +18,7 @@
 #include "FFmpegLog.h"
 #include "FFmpegUtils.h"
 #include "mozilla/PodOperations.h"
+#include "mozilla/ScopeExit.h"
 #include "prsystem.h" // for PR_GetNumberOfProcessors
 
 #include "libavutil/pixfmt.h"
@@ -100,15 +102,16 @@ FFmpegVideoDecoder<LIBAV_VER>::PtsCorrectionContext::Reset()
 }
 
 FFmpegVideoDecoder<LIBAV_VER>::FFmpegVideoDecoder(FFmpegLibWrapper* aLib,
-  TaskQueue* aTaskQueue, MediaDataDecoderCallback* aCallback,
+  TaskQueue* aTaskQueue,
   const VideoInfo& aConfig,
-  KnowsCompositor* aAllocator, ImageContainer* aImageContainer)
-  : FFmpegDataDecoder(aLib, aTaskQueue, aCallback, GetCodecId(aConfig.mMimeType))
+  KnowsCompositor* aAllocator, ImageContainer* aImageContainer, bool aLowLatency)
+  : FFmpegDataDecoder(aLib, aTaskQueue, GetCodecId(aConfig.mMimeType))
   , mImageAllocator(aAllocator)
   , mImageContainer(aImageContainer)
   , mInfo(aConfig)
   , mCodecParser(nullptr)
   , mLastInputDts(INT64_MIN)
+  , mLowLatency(aLowLatency)
 {
   MOZ_COUNT_CTOR(FFmpegVideoDecoder);
   // Use a new MediaByteBuffer as the object will be modified during initialization.
@@ -144,11 +147,38 @@ FFmpegVideoDecoder<LIBAV_VER>::InitCodecContext()
     decode_threads = 2;
   }
 
-  decode_threads = std::min(decode_threads, PR_GetNumberOfProcessors() - 1);
-  decode_threads = std::max(decode_threads, 1);
-  mCodecContext->thread_count = decode_threads;
-  if (decode_threads > 1) {
-    mCodecContext->thread_type = FF_THREAD_SLICE | FF_THREAD_FRAME;
+  if (mLowLatency) {
+    mCodecContext->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    mCodecContext->thread_type = FF_THREAD_SLICE;
+  } else {
+    decode_threads = std::min(decode_threads, PR_GetNumberOfProcessors() - 1);
+    decode_threads = std::max(decode_threads, 1);
+    mCodecContext->thread_count = decode_threads;
+    if (decode_threads > 1) {
+      mCodecContext->thread_type = FF_THREAD_SLICE | FF_THREAD_FRAME;
+    }
+  }
+
+  // Optional loop-filter (deblocking) skip, off by default. The value is an
+  // AVDiscard number: 8 non-reference frames, 16 bidirectional, 32 non-key,
+  // 48 all. Honoured by the H.264 and VP8 decoders; read once per decoder.
+  int32_t skipLoopFilter = MediaPrefs::PDMFFVPXSkipLoopFilter();
+#ifdef XP_MORPHOS
+  // Above 480p one e5500 core runs out of time (720p60 H.264: ~27 frames/s),
+  // and deblocking is a fifth to a third of H.264 decode time. With no level
+  // set above, sources above the pref skip it on every frame but the IDR
+  // frames (FFmpeg's H.264 NONKEY test; the error this leaves is reset at each
+  // IDR, which starts every YouTube segment). The test is on the short side,
+  // which is what YouTube's level names count: portrait 480x854 and 360x640
+  // are 480p and 360p and keep the full filter like 854x480.
+  int32_t aboveHeight = MediaPrefs::MorphOSSkipLoopFilterAboveHeight();
+  if (skipLoopFilter == 0 && aboveHeight > 0 &&
+      std::min(mInfo.mImage.width, mInfo.mImage.height) > aboveHeight) {
+    skipLoopFilter = AVDISCARD_NONKEY;
+  }
+#endif
+  if (skipLoopFilter != 0) {
+    mCodecContext->skip_loop_filter = static_cast<AVDiscard>(skipLoopFilter);
   }
 
   // FFmpeg will call back to this to negotiate a video pixel format.
@@ -160,20 +190,107 @@ FFmpegVideoDecoder<LIBAV_VER>::InitCodecContext()
   }
 }
 
-MediaResult
-FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample)
+#ifdef XP_MORPHOS
+// media.morphos.skip-nonref-above-fps: is a sample of this duration (us) from
+// a stream above aMaxFps + 1 frames/s?  d * (max + 1) < 1000000 without the
+// multiplication, which a crafted duration could overflow.  30 fps samples
+// (33333 us, 33367 us at 29.97) are never at or below 999999 / 31 = 32258.
+static bool
+MorphOSAboveFps(int64_t aDuration, int32_t aMaxFps)
 {
+  return aMaxFps > 0 && aDuration > 0 &&
+         aDuration <= 999999 / (int64_t(aMaxFps) + 1);
+}
+
+// True when an AVCC sample (NAL units behind aLengthSize-byte big-endian
+// lengths) has at least one slice NAL (type 1 or 5) and every one of them has
+// nal_ref_idc 0: FFmpeg's H.264 decoder then skips all of them under
+// AVDISCARD_NONREF (decode_nal_units: ref_idc == 0 and not SEI) and the sample
+// yields no picture.  Anything malformed answers false.
+static bool
+MorphOSOnlyNonRefSlices(const uint8_t* aData, size_t aSize, size_t aLengthSize)
+{
+  bool slice = false;
+  while (aSize) {
+    if (aSize < aLengthSize) {
+      return false;
+    }
+    size_t length = 0;
+    for (size_t i = 0; i < aLengthSize; i++) {
+      length = (length << 8) | aData[i];
+    }
+    aData += aLengthSize;
+    aSize -= aLengthSize;
+    if (!length || length > aSize) {
+      return false;
+    }
+    uint8_t type = aData[0] & 0x1f;
+    if (type == 1 || type == 5) {
+      if (aData[0] & 0x60) {
+        return false;
+      }
+      slice = true;
+    }
+    aData += length;
+    aSize -= length;
+  }
+  return slice;
+}
+#endif
+
+RefPtr<MediaDataDecoder::DecodePromise>
+FFmpegVideoDecoder<LIBAV_VER>::ProcessDecode(MediaRawData* aSample)
+{
+  DecodedData results;
   bool gotFrame = false;
-  return DoDecode(aSample, &gotFrame);
+  MediaResult rv = DoDecode(aSample, &gotFrame, results);
+  if (NS_FAILED(rv)) {
+    return DecodePromise::CreateAndReject(rv, __func__);
+  }
+  return DecodePromise::CreateAndResolve(Move(results), __func__);
 }
 
 MediaResult
-FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample, bool* aGotFrame)
+FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample, bool* aGotFrame,
+                                            DecodedData& aResults)
 {
   uint8_t* inputData = const_cast<uint8_t*>(aSample->Data());
   size_t inputSize = aSample->Size();
 
-  {
+#ifdef XP_MORPHOS
+  // One e5500 core decodes 720p60 H.264 at ~27 frames/s, so every frame came
+  // out late and was dropped. Above the pref's rate the decoder discards the
+  // non-reference frames instead (never output; the reference chain stays
+  // intact), roughly halving the work. The rate comes from the sample's own
+  // duration: the container's (MP4 trun/tfhd, as MoofParser turns them into
+  // composition ranges), since VideoInfo carries no frame rate. Decided per
+  // sample, so a stream switch or the pref follows at once.
+  //
+  // MFR counts every sample in (mSizeOfQueue, mNumSamplesInput) and only an
+  // output takes it out again; a sample whose slices are all discarded never
+  // yields one, and the next skip-to-keyframe would report every such sample
+  // as dropped. So it yields a NullData, which MFR counts as an output and
+  // drops before the sink. The NAL length size is avcC's lengthSizeMinusOne
+  // (byte 4) + 1; FFmpeg is fed AVCC (kNeedAVCC) with this avcC as extradata.
+  bool nullOutput = false;
+  if (mCodecID == AV_CODEC_ID_H264 && aSample->mDuration > 0) {
+    bool skip = MorphOSAboveFps(aSample->mDuration,
+                                MediaPrefs::MorphOSSkipNonRefAboveFps());
+    mCodecContext->skip_frame = skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    nullOutput = skip && mExtraData && mExtraData->Length() >= 7 &&
+                 (*mExtraData)[0] == 1 &&
+                 MorphOSOnlyNonRefSlices(inputData, inputSize,
+                                         ((*mExtraData)[4] & 3) + 1);
+  }
+  auto nullData = MakeScopeExit([&]() {
+    if (nullOutput) {
+      aResults.AppendElement(new NullData(aSample->mOffset, aSample->mTime,
+                                          aSample->mDuration));
+    }
+  });
+#endif
+
+  if (mCodecParser && inputSize) {
     while (inputSize) {
       uint8_t* data = inputData;
       int size = inputSize;
@@ -188,7 +305,7 @@ FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample, bool* aGotFrame)
       inputSize -= len;
       if (size) {
         bool gotFrame = false;
-        MediaResult rv = DoDecode(aSample, data, size, &gotFrame);
+        MediaResult rv = DoDecode(aSample, data, size, &gotFrame, aResults);
         if (NS_FAILED(rv)) {
           return rv;
         }
@@ -199,7 +316,7 @@ FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample, bool* aGotFrame)
     }
     return NS_OK;
   }
-  return DoDecode(aSample, inputData, inputSize, aGotFrame);
+  return DoDecode(aSample, inputData, inputSize, aGotFrame, aResults);
 }
 
 static int64_t GetFramePts(AVFrame* aFrame) {
@@ -213,7 +330,7 @@ static int64_t GetFramePts(AVFrame* aFrame) {
 MediaResult
 FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample,
                                         uint8_t* aData, int aSize,
-                                        bool* aGotFrame)
+                                        bool* aGotFrame, DecodedData& aResults)
 {
   AVPacket* packet;
 
@@ -237,6 +354,9 @@ FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample,
 
   packet->duration = aSample->mDuration;
   int res = mLib->avcodec_send_packet(mCodecContext, packet);
+  if (res == AVERROR_EOF && !aData && !aSize) {
+    return NS_ERROR_DOM_MEDIA_END_OF_STREAM;
+  }
   if (res < 0) {
     // In theory, avcodec_send_packet could sent -EAGAIN should its internal
     // buffers be full. In practice this can't happen as we only feed one frame
@@ -267,7 +387,7 @@ FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample,
                          RESULT_DETAIL("avcodec_receive_frame error: %d", res));
     }
     MediaResult rv = CreateImage(mFrame->pkt_pos, GetFramePts(mFrame),
-                                 Duration(mFrame));
+                                 Duration(mFrame), aResults);
     if (NS_FAILED(rv)) {
       return rv;
     }
@@ -279,7 +399,7 @@ FFmpegVideoDecoder<LIBAV_VER>::DoDecode(MediaRawData* aSample,
 
 MediaResult
 FFmpegVideoDecoder<LIBAV_VER>::CreateImage(int64_t aOffset, int64_t aPts,
-                                           int64_t aDuration)
+                                           int64_t aDuration, DecodedData& aResults)
 {
   FFMPEG_LOG("Got one frame output with pts=%lld dts=%lld duration=%lld",
               aPts, mFrame->pkt_dts, aDuration);
@@ -358,26 +478,37 @@ FFmpegVideoDecoder<LIBAV_VER>::CreateImage(int64_t aOffset, int64_t aPts,
     return MediaResult(NS_ERROR_OUT_OF_MEMORY,
                        RESULT_DETAIL("image allocation error"));
   }
-  mCallback->Output(v);
+  aResults.AppendElement(Move(v));
   return NS_OK;
 }
 
-void
+RefPtr<MediaDataDecoder::DecodePromise>
 FFmpegVideoDecoder<LIBAV_VER>::ProcessDrain()
 {
-  RefPtr<MediaRawData> empty(new MediaRawData());
+  DecodedData results;
+  if (mDrainComplete) {
+    return DecodePromise::CreateAndResolve(Move(results), __func__);
+  }
+  RefPtr<MediaRawData> empty = new MediaRawData;
   empty->mTimecode = mLastInputDts;
   bool gotFrame = false;
-  while (NS_SUCCEEDED(DoDecode(empty, &gotFrame)) && gotFrame);
-  mCallback->DrainComplete();
+  // Bypass the parser: an empty codec packet starts draining delayed frames.
+  MediaResult rv = DoDecode(empty, nullptr, 0, &gotFrame, results);
+  if (rv == NS_ERROR_DOM_MEDIA_END_OF_STREAM) {
+    mDrainComplete = true;
+  } else if (NS_FAILED(rv)) {
+    return DecodePromise::CreateAndReject(rv, __func__);
+  }
+  return DecodePromise::CreateAndResolve(Move(results), __func__);
 }
 
-void
+RefPtr<MediaDataDecoder::FlushPromise>
 FFmpegVideoDecoder<LIBAV_VER>::ProcessFlush()
 {
   mPtsContext.Reset();
   mDurationMap.Clear();
-  FFmpegDataDecoder::ProcessFlush();
+  mDrainComplete = false;
+  return FFmpegDataDecoder::ProcessFlush();
 }
 
 FFmpegVideoDecoder<LIBAV_VER>::~FFmpegVideoDecoder()

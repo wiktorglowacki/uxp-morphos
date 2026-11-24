@@ -17,8 +17,7 @@ namespace dom {
 
 class KnowsCompositorVideo;
 
-class VideoDecoderParent final : public PVideoDecoderParent,
-                                 public MediaDataDecoderCallback
+class VideoDecoderParent final : public PVideoDecoderParent
 {
 public:
   // We refcount this class since the task queue can have runnables
@@ -41,15 +40,12 @@ public:
 
   void ActorDestroy(ActorDestroyReason aWhy) override;
 
-  // MediaDataDecoderCallback
-  void Output(MediaData* aData) override;
-  void Error(const MediaResult& aError) override;
-  void InputExhausted() override;
-  void DrainComplete() override;
-  bool OnReaderTaskQueue() override;
 
 private:
   ~VideoDecoderParent();
+  bool OnManagerThread();
+  void Error(const MediaResult& aError);
+  void ProcessDecodedData(const MediaDataDecoder::DecodedData& aData);
 
   RefPtr<VideoDecoderManagerParent> mParent;
   RefPtr<VideoDecoderParent> mIPDLSelfRef;

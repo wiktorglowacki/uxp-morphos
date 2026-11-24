@@ -64,6 +64,12 @@ public:
     mRv = aRv;
   }
 
+  template <ErrNum errorNumber>
+  void ThrowTypeError(const nsAString&)
+  {
+    mRv = NS_ERROR_TYPE_ERR;
+  }
+
   operator nsresult() const
   {
     return mRv;
@@ -191,11 +197,11 @@ TEST(AudioEventTimeline, InvalidEvents)
   timeline.SetValueCurveAtTime(nullptr, 0, 1.0, 1.0, rv);
   is(rv, NS_ERROR_DOM_SYNTAX_ERR, "Correct error code returned");
   timeline.SetValueCurveAtTime(badCurve1, ArrayLength(badCurve1), 1.0, 1.0, rv);
-  is(rv, NS_ERROR_DOM_SYNTAX_ERR, "Correct error code returned");
+  is(rv, NS_ERROR_TYPE_ERR, "Correct error code returned");
   timeline.SetValueCurveAtTime(badCurve2, ArrayLength(badCurve2), 1.0, 1.0, rv);
-  is(rv, NS_ERROR_DOM_SYNTAX_ERR, "Correct error code returned");
+  is(rv, NS_ERROR_TYPE_ERR, "Correct error code returned");
   timeline.SetValueCurveAtTime(badCurve3, ArrayLength(badCurve3), 1.0, 1.0, rv);
-  is(rv, NS_ERROR_DOM_SYNTAX_ERR, "Correct error code returned");
+  is(rv, NS_ERROR_TYPE_ERR, "Correct error code returned");
   timeline.SetValueCurveAtTime(curve, ArrayLength(curve), NaN, 1.0, rv);
   is(rv, NS_ERROR_DOM_SYNTAX_ERR, "Correct error code returned");
   timeline.SetValueCurveAtTime(curve, ArrayLength(curve), Infinity, 1.0, rv);
@@ -436,3 +442,58 @@ TEST(AudioEventTimeline, SettingValueCurveTwice)
   is(rv, NS_OK, "SetValueCurveAtTime succeeded");
 }
 
+TEST(AudioEventTimeline, ConstantTickVectorThenTarget)
+{
+  Timeline timeline(0.125f);
+  AudioTimelineEvent event(AudioTimelineEvent::SetValueAtTime, 0.0, 0.25f);
+  event.SetTimeInTicks(128);
+  timeline.InsertEvent<int64_t>(event);
+  float values[128];
+  timeline.GetValuesAtTime(int64_t(129), values, ArrayLength(values));
+  for (float value : values) {
+    EXPECT_FLOAT_EQ(value, 0.25f);
+  }
+
+  AudioTimelineEvent target(AudioTimelineEvent::SetTarget, 0.0, 0.75f, 16.0);
+  target.SetTimeInTicks(512);
+  timeline.InsertEvent<int64_t>(target);
+  EXPECT_FLOAT_EQ(timeline.GetValueAtTime(int64_t(512)), 0.25f);
+  EXPECT_NEAR(timeline.GetValueAtTime(int64_t(513)),
+              0.75f - 0.5f * expf(-1.0f / 16.0f), 0.00001f);
+}
+
+TEST(AudioEventTimeline, ConstantVectorThenCancelAndTarget)
+{
+  Timeline timeline(0.125f);
+  ErrorResultMock rv;
+  timeline.SetValueAtTime(0.25f, 10.0, rv);
+  float values[128];
+  timeline.GetValuesAtTime(11.0, values, ArrayLength(values));
+  for (float value : values) {
+    EXPECT_FLOAT_EQ(value, 0.25f);
+  }
+  timeline.LinearRampToValueAtTime(0.5f, 200.0, rv);
+  timeline.CancelScheduledValues(139.0);
+  timeline.SetTargetAtTime(0.75f, 140.0, 16.0, rv);
+  EXPECT_EQ(nsresult(rv), NS_OK);
+  EXPECT_FLOAT_EQ(timeline.GetValueAtTime(140.0), 0.25f);
+  EXPECT_NEAR(timeline.GetValueAtTime(141.0),
+              0.75f - 0.5f * expf(-1.0f / 16.0f), 0.00001f);
+}
+
+TEST(AudioEventTimeline, ConstantVectorAfterLoneRamp)
+{
+  Timeline timeline(0.125f);
+  ErrorResultMock rv;
+  timeline.SetValueAtTime(0.25f, 10.0, rv);
+  timeline.LinearRampToValueAtTime(1.0f, 20.0, rv);
+  float values[128];
+  timeline.GetValuesAtTime(25.0, values, ArrayLength(values));
+  for (float value : values) {
+    EXPECT_FLOAT_EQ(value, 1.0f);
+  }
+  timeline.SetValueAtTime(0.5f, 200.0, rv);
+  EXPECT_EQ(nsresult(rv), NS_OK);
+  EXPECT_FLOAT_EQ(timeline.GetValueAtTime(199.0), 1.0f);
+  EXPECT_FLOAT_EQ(timeline.GetValueAtTime(201.0), 0.5f);
+}

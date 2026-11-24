@@ -103,6 +103,7 @@ public:
   // releasing it or queuing it for later processing.
   virtual bool DecodeHeader(ogg_packet* aPacket)
   {
+    ReleasePacket(aPacket);
     return (mDoneReadingHeaders = true);
   }
 

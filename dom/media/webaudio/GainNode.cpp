@@ -5,6 +5,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "GainNode.h"
+#include <algorithm>
 #include "mozilla/dom/GainNodeBinding.h"
 #include "AlignmentUtils.h"
 #include "AudioNodeEngine.h"
@@ -76,14 +77,28 @@ public:
       // First, compute a vector of gains for each track tick based on the
       // timeline at hand, and then for each channel, multiply the values
       // in the buffer with the gain vector.
-      aOutput->AllocateChannels(aInput.ChannelCount());
-
       // Compute the gain values for the duration of the input AudioChunk
       StreamTime tick = mDestination->GraphTimeToStreamTime(aFrom);
       float computedGain[WEBAUDIO_BLOCK_SIZE + 4];
       float* alignedComputedGain = ALIGNED16(computedGain);
       ASSERT_ALIGNED16(alignedComputedGain);
       mGain.GetValuesAtTime(tick, alignedComputedGain, WEBAUDIO_BLOCK_SIZE);
+
+      // A block of one gain value takes the simple-value path.
+      float gain = alignedComputedGain[0];
+      if (std::all_of(alignedComputedGain + 1,
+                      alignedComputedGain + WEBAUDIO_BLOCK_SIZE,
+                      [gain](float aGain) { return aGain == gain; })) {
+        if (gain == 0.0f) {
+          aOutput->SetNull(WEBAUDIO_BLOCK_SIZE);
+        } else {
+          *aOutput = aInput;
+          aOutput->mVolume *= gain;
+        }
+        return;
+      }
+
+      aOutput->AllocateChannels(aInput.ChannelCount());
 
       for (size_t counter = 0; counter < WEBAUDIO_BLOCK_SIZE; ++counter) {
         alignedComputedGain[counter] *= aInput.mVolume;
@@ -96,6 +111,13 @@ public:
         AudioBlockCopyChannelWithScale(inputBuffer, alignedComputedGain, buffer);
       }
     }
+  }
+
+  bool MutesBlock(GraphTime aFrom) override
+  {
+    float gain;
+    return mGain.GetConstantValue(mDestination->GraphTimeToStreamTime(aFrom),
+                                  &gain) && gain == 0.0f;
   }
 
   size_t SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) const override

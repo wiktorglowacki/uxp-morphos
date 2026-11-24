@@ -1,0 +1,95 @@
+<!DOCTYPE HTML>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Scheduled sources and BaseAudioContext</title>
+  <script src="/tests/SimpleTest/SimpleTest.js"></script>
+  <link rel="stylesheet" href="/tests/SimpleTest/test.css">
+</head>
+<body>
+<pre id="test"></pre>
+<script>
+"use strict";
+SimpleTest.waitForExplicitFinish();
+
+const RATE = 8192;
+const LENGTH = 512;
+const scheduled = AudioScheduledSourceNode.prototype;
+
+function throwsName(name, callback, message) {
+  let caught;
+  try { callback(); } catch (error) { caught = error; }
+  is(caught && caught.name, name, message);
+}
+
+function makeBufferSource(context) {
+  let buffer = context.createBuffer(1, 256, RATE);
+  let samples = buffer.getChannelData(0);
+  for (let i = 0; i < samples.length; ++i) samples[i] = i / 256;
+  return new AudioBufferSourceNode(context, { buffer });
+}
+
+function renderCase(label, createSource, schedule, expected) {
+  let context = new OfflineAudioContext(1, LENGTH, RATE);
+  ok(context instanceof BaseAudioContext, label + ": offline context is a BaseAudioContext");
+  ok(!(context instanceof AudioContext), label + ": offline context is not realtime");
+  is(typeof context.close, "undefined", label + ": offline context has no realtime close");
+  let source = createSource(context);
+  ok(source instanceof AudioScheduledSourceNode, label + ": scheduled source hierarchy");
+  ok(source instanceof AudioNode, label + ": AudioNode hierarchy");
+  is(source.context, context, label + ": source retains its offline context");
+  is(source.onended, null, label + ": inherited onended starts null");
+  throwsName("InvalidStateError", () => scheduled.stop.call(source), label + ": stop before start");
+  throwsName("TypeError", () => scheduled.start.call(source, Infinity), label + ": nonfinite start rejected");
+  let ended = new Promise(resolve => { source.onended = resolve; });
+  source.connect(context.destination);
+  schedule(source);
+  throwsName("InvalidStateError", () => scheduled.start.call(source), label + ": repeated start rejected");
+  return Promise.all([context.startRendering(), ended]).then(results => {
+    let samples = results[0].getChannelData(0);
+    is(samples.length, LENGTH, label + ": rendered length");
+    is(results[1].target, source, label + ": ended event target");
+    let maximumError = 0;
+    for (let i = 0; i < samples.length; ++i)
+      maximumError = Math.max(maximumError, Math.abs(samples[i] - expected(i)));
+    ok(maximumError < 0.0001, label + ": every rendered sample matches scheduling; max error=" + maximumError);
+  });
+}
+
+Promise.resolve().then(() => {
+  is(Object.getPrototypeOf(AudioContext.prototype), BaseAudioContext.prototype,
+     "Realtime contexts inherit BaseAudioContext");
+  is(Object.getPrototypeOf(OfflineAudioContext.prototype), BaseAudioContext.prototype,
+     "Offline contexts inherit BaseAudioContext");
+  is(Object.getPrototypeOf(scheduled), AudioNode.prototype,
+     "Scheduled sources inherit AudioNode");
+  for (let constructor of [ConstantSourceNode, AudioBufferSourceNode, OscillatorNode])
+    is(Object.getPrototypeOf(constructor.prototype), scheduled, constructor.name + " inherits scheduled source");
+  ok(Object.prototype.hasOwnProperty.call(scheduled, "onended"), "onended belongs to scheduled source");
+  ok(Object.prototype.hasOwnProperty.call(AudioBufferSourceNode.prototype, "start"),
+     "Buffer source keeps its extended start overload");
+  throwsName("TypeError", () => new BaseAudioContext(), "BaseAudioContext cannot be constructed");
+  throwsName("TypeError", () => new AudioScheduledSourceNode(), "AudioScheduledSourceNode cannot be constructed");
+  throwsName("TypeError", () => scheduled.start.call({}), "Base start rejects an invalid receiver");
+  return renderCase("constant", context => new ConstantSourceNode(context, { offset: 0.25 }), source => {
+    scheduled.start.call(source, 128 / RATE);
+    scheduled.stop.call(source, 384 / RATE);
+  }, i => i >= 128 && i < 384 ? 0.25 : 0);
+}).then(() => renderCase("buffer base start", makeBufferSource, source => {
+  scheduled.start.call(source, 128 / RATE);
+  scheduled.stop.call(source, 384 / RATE);
+}, i => i >= 128 && i < 384 ? (i - 128) / 256 : 0))
+.then(() => renderCase("oscillator", context => new OscillatorNode(context, { frequency: 256 }), source => {
+  scheduled.start.call(source, 128 / RATE);
+  scheduled.stop.call(source, 384 / RATE);
+}, i => i >= 128 && i < 384 ? Math.sin(2 * Math.PI * (i - 128) / 32) : 0))
+.then(() => renderCase("buffer offset and duration", makeBufferSource, source => {
+  source.start(64 / RATE, 32 / RATE, 96 / RATE);
+}, i => i >= 64 && i < 160 ? (i - 64 + 32) / 256 : 0))
+.then(() => SimpleTest.finish(), error => {
+  ok(false, "Unexpected audio failure: " + error);
+  SimpleTest.finish();
+});
+</script>
+</body>
+</html>

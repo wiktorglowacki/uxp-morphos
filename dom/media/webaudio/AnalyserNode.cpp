@@ -7,8 +7,10 @@
 #include "mozilla/dom/AnalyserNodeBinding.h"
 #include "AudioNodeEngine.h"
 #include "AudioNodeStream.h"
+#include "mozilla/Move.h"
 #include "mozilla/Mutex.h"
 #include "mozilla/PodOperations.h"
+#include <limits>
 
 namespace mozilla {
 
@@ -40,7 +42,7 @@ class AnalyserNodeEngine final : public AudioNodeEngine
       RefPtr<AnalyserNode> node =
         static_cast<AnalyserNode*>(mStream->Engine()->NodeMainThread());
       if (node) {
-        node->AppendChunk(mChunk);
+        node->AppendChunk(Move(mChunk));
       }
       return NS_OK;
     }
@@ -84,7 +86,12 @@ public:
 
     RefPtr<TransferBuffer> transfer =
       new TransferBuffer(aStream, aInput.AsAudioChunk());
+#ifdef XP_MORPHOS
+    // Batch main-thread delivery with graph updates, preserving every chunk.
+    aStream->Graph()->DispatchToMainThreadAfterStreamStateUpdate(transfer.forget());
+#else
     NS_DispatchToMainThread(transfer);
+#endif
   }
 
   virtual bool IsActive() const override
@@ -244,7 +251,8 @@ AnalyserNode::GetFloatFrequencyData(const Float32Array& aArray)
   size_t length = std::min(size_t(aArray.Length()), mOutputBuffer.Length());
 
   for (size_t i = 0; i < length; ++i) {
-    buffer[i] = WebAudioUtils::ConvertLinearToDecibels(mOutputBuffer[i], mMinDecibels);
+    buffer[i] = WebAudioUtils::ConvertLinearToDecibels(
+      mOutputBuffer[i], -std::numeric_limits<float>::infinity());
   }
 }
 
@@ -290,7 +298,7 @@ AnalyserNode::GetByteTimeDomainData(const Uint8Array& aArray)
 
   size_t length = std::min(aArray.Length(), FftSize());
 
-  AlignedTArray<float> tmpBuffer;
+  AlignedAutoTArray<float, 512> tmpBuffer;
   if (!tmpBuffer.SetLength(length, fallible)) {
     return;
   }
@@ -364,14 +372,14 @@ AnalyserNode::AllocateBuffer()
 }
 
 void
-AnalyserNode::AppendChunk(const AudioChunk& aChunk)
+AnalyserNode::AppendChunk(AudioChunk&& aChunk)
 {
   if (mChunks.Length() == 0) {
     return;
   }
 
   ++mCurrentChunk;
-  mChunks[mCurrentChunk & (CHUNK_COUNT - 1)] = aChunk;
+  mChunks[mCurrentChunk & (CHUNK_COUNT - 1)] = Move(aChunk);
 }
 
 // Reads into aData the oldest aLength samples of the fftSize most recent

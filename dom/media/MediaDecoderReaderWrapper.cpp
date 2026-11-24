@@ -139,8 +139,7 @@ private:
 
 MediaDecoderReaderWrapper::MediaDecoderReaderWrapper(AbstractThread* aOwnerThread,
                                                      MediaDecoderReader* aReader)
-  : mForceZeroStartTime(aReader->ForceZeroStartTime())
-  , mOwnerThread(aOwnerThread)
+  : mOwnerThread(aOwnerThread)
   , mReader(aReader)
 {}
 
@@ -393,7 +392,7 @@ MediaDecoderReaderWrapper::OnMetadataRead(MetadataHolder* aMetadata)
   if (!mStartTimeRendezvous) {
     mStartTimeRendezvous = new StartTimeRendezvous(
       mOwnerThread, aMetadata->mInfo.HasAudio(),
-      aMetadata->mInfo.HasVideo(), mForceZeroStartTime);
+      aMetadata->mInfo.HasVideo(), mReader->ForceZeroStartTime());
 
     RefPtr<MediaDecoderReaderWrapper> self = this;
     mStartTimeRendezvous->AwaitStartTime()->Then(

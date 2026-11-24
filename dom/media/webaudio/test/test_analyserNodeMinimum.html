@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Silent analyser frequency data</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<script>
+SimpleTest.waitForExplicitFinish();
+var context = new OfflineAudioContext(1, 256, 8192);
+var analyser = context.createAnalyser();
+analyser.fftSize = 32;
+analyser.smoothingTimeConstant = 0;
+function checkSilence(label) {
+  var count = analyser.frequencyBinCount;
+  var floats = new Float32Array(count + 3).fill(7);
+  analyser.getFloatFrequencyData(floats);
+  ok(floats.subarray(0, count).every(function(v) { return v === -Infinity; }),
+     label + ': silent float bins are negative infinity');
+  ok(floats.subarray(count).every(function(v) { return v === 7; }),
+     label + ': float tail is untouched');
+  var small = new Float32Array(3);
+  analyser.getFloatFrequencyData(small);
+  ok(small.every(function(v) { return v === -Infinity; }), label + ': short array');
+  var bytes = new Uint8Array(count + 3).fill(217);
+  analyser.getByteFrequencyData(bytes);
+  ok(bytes.subarray(0, count).every(function(v) { return v === 0; }),
+     label + ': byte bins still clamp to zero');
+  ok(bytes.subarray(count).every(function(v) { return v === 217; }),
+     label + ': byte tail is untouched');
+}
+checkSilence('before rendering');
+analyser.maxDecibels = -10;
+analyser.minDecibels = -80;
+checkSilence('changed decibel range');
+var source = context.createConstantSource();
+source.offset.value = 0;
+source.connect(analyser);
+analyser.connect(context.destination);
+source.start();
+context.startRendering().then(function(buffer) {
+  ok(buffer.getChannelData(0).every(function(v) { return v === 0; }),
+     'rendered output is silent');
+  checkSilence('after rendering');
+}).catch(function(error) {
+  ok(false, 'render failed: ' + error);
+}).then(function() { SimpleTest.finish(); });
+</script>

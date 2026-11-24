@@ -289,7 +289,7 @@ MediaSourceDecoder::NextFrameBufferedStatus()
     currentPosition,
     currentPosition
     + media::TimeUnit::FromMicroseconds(DEFAULT_NEXT_FRAME_AVAILABLE_BUFFERED));
-  return buffered.ContainsStrict(ClampIntervalToEnd(interval))
+  return buffered.ContainsWithStrictEnd(ClampIntervalToEnd(interval))
     ? MediaDecoderOwner::NEXT_FRAME_AVAILABLE
     : MediaDecoderOwner::NEXT_FRAME_UNAVAILABLE;
 }
@@ -309,10 +309,7 @@ MediaSourceDecoder::CanPlayThrough()
   }
   TimeUnit duration = TimeUnit::FromSeconds(mMediaSource->Duration());
   TimeUnit currentPosition = TimeUnit::FromMicroseconds(CurrentPosition());
-  if (duration.IsInfinite()) {
-    // We can't make an informed decision and just assume that it's a live stream
-    return true;
-  } else if (duration <= currentPosition) {
+  if (duration <= currentPosition) {
     return true;
   }
   // If we have data up to the mediasource's duration or 30s ahead, we can
@@ -322,7 +319,7 @@ MediaSourceDecoder::CanPlayThrough()
   TimeUnit timeAhead =
     std::min(duration, currentPosition + TimeUnit::FromSeconds(30));
   TimeInterval interval(currentPosition, timeAhead);
-  return buffered.ContainsStrict(ClampIntervalToEnd(interval));
+  return buffered.ContainsWithStrictEnd(ClampIntervalToEnd(interval));
 }
 
 void
@@ -352,6 +349,16 @@ MediaSourceDecoder::ClampIntervalToEnd(const TimeInterval& aInterval)
   return TimeInterval(aInterval.mStart,
                       std::min(aInterval.mEnd, duration),
                       aInterval.mFuzz);
+}
+
+void
+MediaSourceDecoder::NotifyInitDataArrived()
+{
+  MOZ_ASSERT(NS_IsMainThread());
+
+  if (mDemuxer) {
+    mDemuxer->NotifyInitDataArrived();
+  }
 }
 
 #undef MSE_DEBUG

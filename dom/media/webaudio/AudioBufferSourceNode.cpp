@@ -8,6 +8,7 @@
 #include "mozilla/dom/AudioBufferSourceNodeBinding.h"
 #include "mozilla/dom/AudioParam.h"
 #include "mozilla/FloatingPoint.h"
+#include "mozilla/Preferences.h"
 #include "nsContentUtils.h"
 #include "nsMathUtils.h"
 #include "AlignmentUtils.h"
@@ -21,13 +22,13 @@
 namespace mozilla {
 namespace dom {
 
-NS_IMPL_CYCLE_COLLECTION_INHERITED(AudioBufferSourceNode, AudioNode, mBuffer, mPlaybackRate, mDetune)
+NS_IMPL_CYCLE_COLLECTION_INHERITED(AudioBufferSourceNode, AudioScheduledSourceNode, mBuffer, mPlaybackRate, mDetune)
 
 NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(AudioBufferSourceNode)
-NS_INTERFACE_MAP_END_INHERITING(AudioNode)
+NS_INTERFACE_MAP_END_INHERITING(AudioScheduledSourceNode)
 
-NS_IMPL_ADDREF_INHERITED(AudioBufferSourceNode, AudioNode)
-NS_IMPL_RELEASE_INHERITED(AudioBufferSourceNode, AudioNode)
+NS_IMPL_ADDREF_INHERITED(AudioBufferSourceNode, AudioScheduledSourceNode)
+NS_IMPL_RELEASE_INHERITED(AudioBufferSourceNode, AudioScheduledSourceNode)
 
 /**
  * Media-thread playback engine for AudioBufferSourceNode.
@@ -53,7 +54,8 @@ public:
     mDestination(aDestination->Stream()),
     mPlaybackRateTimeline(1.0f),
     mDetuneTimeline(0.0f),
-    mLoop(false)
+    mLoop(false),
+    mSkipMuted(Preferences::GetBool("bluefox.webaudio.skipMuted", true))
   {}
 
   ~AudioBufferSourceNodeEngine()
@@ -443,7 +445,8 @@ public:
 
   int32_t ComputeFinalOutSampleRate(float aPlaybackRate, float aDetune)
   {
-    float computedPlaybackRate = aPlaybackRate * pow(2, aDetune / 1200.f);
+    float computedPlaybackRate = aDetune == 0.0f ? aPlaybackRate :
+      aPlaybackRate * pow(2, aDetune / 1200.f);
     // Make sure the playback rate and the doppler shift are something
     // our resampler can work with.
     int32_t rate = WebAudioUtils::
@@ -493,6 +496,33 @@ public:
     uint32_t channels = mBuffer ? mBuffer->GetChannels() : 0;
 
     UpdateSampleRateIfNeeded(channels, streamPosition);
+
+    // Every consumer drops this block: advance without resampling. Not exact:
+    // the resampler keeps its pre-mute history and phase, and the tail is
+    // dropped, so ended can fire up to one block early.
+    if (mSkipMuted && mResampler && BegunResampling() &&
+        !mRemainingResamplerTail && mStop - streamPosition >= WEBAUDIO_BLOCK_SIZE &&
+        (mLoop || mBufferPosition < mBufferEnd) &&
+        aStream->ConsumersMuteBlock(aFrom)) {
+      StreamTime end = streamPosition + WEBAUDIO_BLOCK_SIZE;
+      int64_t position = mBufferPosition +
+        end * mBufferSampleRate / mResamplerOutRate -
+        streamPosition * mBufferSampleRate / mResamplerOutRate;
+      if (mLoop) {
+        if (position >= mLoopEnd) {
+          position = mLoopStart + (position - mLoopStart) % (mLoopEnd - mLoopStart);
+        }
+      } else if (position >= mBufferEnd) {
+        position = mBufferEnd;
+        *aFinished = true;
+      }
+      mBufferPosition = position;
+      if (end >= mStop) {
+        *aFinished = true;
+      }
+      aOutput->SetNull(WEBAUDIO_BLOCK_SIZE);
+      return;
+    }
 
     uint32_t written = 0;
     while (written < WEBAUDIO_BLOCK_SIZE) {
@@ -588,10 +618,11 @@ public:
   AudioParamTimeline mPlaybackRateTimeline;
   AudioParamTimeline mDetuneTimeline;
   bool mLoop;
+  const bool mSkipMuted;
 };
 
 AudioBufferSourceNode::AudioBufferSourceNode(AudioContext* aContext)
-  : AudioNode(aContext,
+  : AudioScheduledSourceNode(aContext,
               2,
               ChannelCountMode::Max,
               ChannelInterpretation::Speakers)
@@ -712,6 +743,12 @@ AudioBufferSourceNode::Start(double aWhen, double aOffset,
   if (aWhen > 0.0) {
     ns->SetDoubleParameter(START, aWhen);
   }
+}
+
+void
+AudioBufferSourceNode::Start(double aWhen, ErrorResult& aRv)
+{
+  Start(aWhen, 0, Optional<double>(), aRv);
 }
 
 void

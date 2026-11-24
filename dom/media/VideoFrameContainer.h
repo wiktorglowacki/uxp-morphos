@@ -98,6 +98,10 @@ public:
 protected:
   void SetCurrentFramesLocked(const gfx::IntSize& aIntrinsicSize,
                               const nsTArray<ImageContainer::NonOwningImage>& aImages);
+  // The picture to paint has changed: note it for the next Invalidate() and
+  // make sure one is on its way to the main thread (at most one is pending).
+  // aDelayMs > 0 (main thread only) queues it that much later instead.
+  void FrameChangedLocked(uint32_t aDelayMs = 0);
 
   // Non-addreffed pointer to the element. The element calls ForgetElement
   // to clear this reference when the element is destroyed.
@@ -132,6 +136,14 @@ protected:
   // frame is fully invalidated instead of just invalidating for the image change
   // in the ImageLayer.
   bool mImageSizeChanged;
+  // True when the front image of the container, the one a paint without a
+  // compositor shows, has changed since the last call to Invalidate().
+  bool mFrameChanged;
+  // True while the runnable dispatched by FrameChangedLocked() is pending.
+  bool mInvalidatePending;
+  // When Invalidate() last repainted for a changed frame; only kept while
+  // media.morphos.min-repaint-interval-ms is set.
+  TimeStamp mLastFrameInvalidate;
   // The last PrincipalHandle we notified mElement about.
   PrincipalHandle mLastPrincipalHandle;
   // The PrincipalHandle the client has notified us is changing with FrameID

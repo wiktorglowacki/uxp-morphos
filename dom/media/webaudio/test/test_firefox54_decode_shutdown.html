@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>WebAudio decode cleanup with asynchronous reader shutdown</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<script>
+SimpleTest.waitForExplicitFinish();
+var context = new OfflineAudioContext(1, 1, 48000);
+function load(name) {
+  return new Promise(function(resolve, reject) {
+    var xhr = new XMLHttpRequest();
+    xhr.open("GET", name);
+    xhr.responseType = "arraybuffer";
+    xhr.onload = function() { is(xhr.status, 200, name + " loaded"); resolve(xhr.response); };
+    xhr.onerror = reject;
+    xhr.send();
+  });
+}
+function decode(bytes, valid, label) {
+  var successes = 0, failures = 0;
+  var promise = context.decodeAudioData(bytes.slice(0),
+    function() { successes++; }, function() { failures++; });
+  ok(promise instanceof Promise, label + " returns a promise");
+  return promise.then(function(buffer) {
+    ok(valid, label + " resolves only for valid audio");
+    ok(buffer instanceof AudioBuffer && buffer.length > 0, label + " returns decoded samples");
+  }, function(error) {
+    ok(!valid, label + " rejects invalid or audio-free input");
+    ok(error !== null && error !== undefined, label + " reports an error");
+  }).then(function() {
+    is(successes, valid ? 1 : 0, label + " success callback count");
+    is(failures, valid ? 0 : 1, label + " failure callback count");
+  });
+}
+Promise.all([load("ting-44.1k-1ch.ogg"), load("noaudio.webm")]).then(function(data) {
+  var malformed = new Uint8Array(256);
+  malformed.set([79, 103, 103, 83]); // Ogg container signature, invalid pages.
+  var chain = Promise.resolve();
+  for (var cycle = 0; cycle < 3; cycle++) {
+    [
+      [data[0], true, "valid before failure"],
+      [malformed.buffer, false, "invalid Ogg metadata"],
+      [data[1], false, "video with no audio"],
+      [data[0], true, "valid after failure"]
+    ].forEach(function(test) {
+      chain = chain.then(function() { return decode(test[0], test[1], test[2]); });
+    });
+  }
+  return chain;
+}).then(function() {
+  ok(true, "completed twelve success/failure decode lifecycles");
+  SimpleTest.finish();
+}, function(error) {
+  ok(false, "unexpected lifecycle failure: " + error);
+  SimpleTest.finish();
+});
+</script>

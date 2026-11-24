@@ -135,6 +135,8 @@ public:
    * the output.  This is used only for DelayNodeEngine in a feedback loop.
    */
   void ProduceOutputBeforeInput(GraphTime aFrom);
+  // Graph thread: every consumer silences the block at aFrom.
+  bool ConsumersMuteBlock(GraphTime aFrom);
   bool IsAudioParamStream() const
   {
     return mAudioParamStream;

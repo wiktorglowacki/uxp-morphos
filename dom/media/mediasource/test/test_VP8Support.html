@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MSE accepts explicit VP8 independently of the VP9 speed gate</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<script>
+ok(MediaSource.isTypeSupported('video/webm; codecs="vp8"'), 'VP8 is supported');
+ok(MediaSource.isTypeSupported('video/webm; codecs="vp8.0"'), 'VP8 alias is supported');
+ok(MediaSource.isTypeSupported('video/webm; codecs="vp8, vorbis"'),
+   'VP8 with audio is supported');
+ok(MediaSource.isTypeSupported('video/webm; codecs="vorbis, vp8"'),
+   'VP8 need not be the first codec');
+ok(!MediaSource.isTypeSupported('video/webm; codecs="notvp8"'),
+   'an unsupported codec containing vp8 is rejected');
+ok(!MediaSource.isTypeSupported('video/webm; codecs="vp8, invalid"'),
+   'VP8 does not bypass codec validation');
+</script>

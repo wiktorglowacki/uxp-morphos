@@ -64,12 +64,13 @@ NS_IMPL_QUERY_INTERFACE0(MediaResource)
 ChannelMediaResource::ChannelMediaResource(MediaResourceCallback* aCallback,
                                            nsIChannel* aChannel,
                                            nsIURI* aURI,
-                                           const nsACString& aContentType)
+                                           const nsACString& aContentType,
+                                           bool aIsPrivateBrowsing)
   : BaseMediaResource(aCallback, aChannel, aURI, aContentType),
     mOffset(0),
     mReopenOnError(false),
     mIgnoreClose(false),
-    mCacheStream(this),
+    mCacheStream(this, aIsPrivateBrowsing),
     mLock("ChannelMediaResource.mLock"),
     mIgnoreResume(false),
     mSuspendAgent(mChannel)
@@ -148,6 +149,14 @@ ChannelMediaResource::Listener::GetInterface(const nsIID & aIID, void **aResult)
   return QueryInterface(aIID, aResult);
 }
 
+static bool
+IsPayloadCompressed(nsIHttpChannel* aChannel)
+{
+  nsAutoCString encoding;
+  aChannel->GetResponseHeader(NS_LITERAL_CSTRING("Content-Encoding"), encoding);
+  return encoding.Length() > 0;
+}
+
 nsresult
 ChannelMediaResource::OnStartRequest(nsIRequest* aRequest)
 {
@@ -216,24 +225,17 @@ ChannelMediaResource::OnStartRequest(nsIRequest* aRequest)
     hc->GetResponseHeader(NS_LITERAL_CSTRING("Accept-Ranges"),
                           ranges);
     bool acceptsRanges = ranges.EqualsLiteral("bytes");
-    // True if this channel will not return an unbounded amount of data
-    bool dataIsBounded = false;
 
     int64_t contentLength = -1;
-    hc->GetContentLength(&contentLength);
-    if (contentLength >= 0 &&
-        (responseStatus == HTTP_OK_CODE ||
-         responseStatus == HTTP_PARTIAL_RESPONSE_CODE)) {
-      // "OK" status means Content-Length is for the whole resource.
-      // Since that's bounded, we know we have a finite-length resource.
-      dataIsBounded = true;
+    const bool isCompressed = IsPayloadCompressed(hc);
+    if (!isCompressed) {
+      hc->GetContentLength(&contentLength);
     }
 
-    // Assume Range requests have a bounded upper limit unless the
-    // Content-Range header tells us otherwise.
-    bool boundedSeekLimit = true;
     // Check response code for byte-range requests (seeking, chunk requests).
-    if (responseStatus == HTTP_PARTIAL_RESPONSE_CODE) {
+    // We don't expect to get a 206 response for a compressed stream, but
+    // double check just to be sure.
+    if (!isCompressed && responseStatus == HTTP_PARTIAL_RESPONSE_CODE) {
       // Parse Content-Range header.
       int64_t rangeStart = 0;
       int64_t rangeEnd = 0;
@@ -248,9 +250,7 @@ ChannelMediaResource::OnStartRequest(nsIRequest* aRequest)
         // Notify media cache about the length and start offset of data received.
         // Note: If aRangeTotal == -1, then the total bytes is unknown at this stage.
         //       For now, tell the decoder that the stream is infinite.
-        if (rangeTotal == -1) {
-          boundedSeekLimit = false;
-        } else {
+        if (rangeTotal != -1) {
           contentLength = std::max(contentLength, rangeTotal);
         }
         // Give some warnings if the ranges are unexpected.
@@ -258,8 +258,15 @@ ChannelMediaResource::OnStartRequest(nsIRequest* aRequest)
         NS_WARNING_ASSERTION(
           mOffset == rangeStart,
           "response range start does not match current offset");
+        if (NS_FAILED(mCacheStream.NotifyDataStarted(rangeStart))) {
+          // The range starts beyond what the media cache can address.  Treat
+          // it like an HTTP-level error: report it and drop the channel, so
+          // that none of its data reaches the cache.
+          mCallback->NotifyNetworkError();
+          CloseChannel();
+          return NS_OK;
+        }
         mOffset = rangeStart;
-        mCacheStream.NotifyDataStarted(rangeStart);
       }
       acceptsRanges = gotRangeHeader;
     } else if (mOffset > 0 && responseStatus == HTTP_OK_CODE) {
@@ -282,15 +289,8 @@ ChannelMediaResource::OnStartRequest(nsIRequest* aRequest)
 
     // If we get an HTTP_OK_CODE response to our byte range request,
     // and the server isn't sending Accept-Ranges:bytes then we don't
-    // support seeking.
-    seekable = acceptsRanges;
-    if (seekable && boundedSeekLimit) {
-      // If range requests are supported, and we did not see an unbounded
-      // upper range limit, we assume the resource is bounded.
-      dataIsBounded = true;
-    }
-
-    mCallback->SetInfinite(!dataIsBounded);
+    // support seeking. We also can't seek in compressed streams.
+    seekable = !isCompressed && acceptsRanges;
   }
   mCacheStream.SetTransportSeekable(seekable);
 
@@ -381,15 +381,19 @@ ChannelMediaResource::OnStopRequest(nsIRequest* aRequest, nsresult aStatus)
   // cases where we don't need to reopen are when *we* closed the stream.
   // But don't reopen if we need to seek and we don't think we can... that would
   // cause us to just re-read the stream, which would be really bad.
-  if (mReopenOnError &&
-      aStatus != NS_ERROR_PARSED_DATA_CACHED && aStatus != NS_BINDING_ABORTED &&
-      (mOffset == 0 || mCacheStream.IsTransportSeekable())) {
-    // If the stream did close normally, then if the server is seekable we'll
-    // just seek to the end of the resource and get an HTTP 416 error because
-    // there's nothing there, so this isn't bad.
+  if (mReopenOnError && aStatus != NS_ERROR_PARSED_DATA_CACHED &&
+      aStatus != NS_BINDING_ABORTED &&
+      (mOffset == 0 || (GetLength() > 0 && mOffset != GetLength() &&
+                        mCacheStream.IsTransportSeekable()))) {
+    // If the stream did close normally, restart the channel if we're either
+    // at the start of the resource, or if the server is seekable and we're
+    // not at the end of stream. We don't restart the stream if we're at the
+    // end because not all web servers handle this case consistently; see:
+    // https://bugzilla.mozilla.org/show_bug.cgi?id=1373618#c36
     nsresult rv = CacheClientSeek(mOffset, false);
-    if (NS_SUCCEEDED(rv))
+    if (NS_SUCCEEDED(rv)) {
       return rv;
+    }
     // If the reopen/reseek fails, just fall through and treat this
     // error as fatal.
   }
@@ -523,7 +527,7 @@ nsresult ChannelMediaResource::OpenChannel(nsIStreamListener** aStreamListener)
   // that expect to know the length of a resource can get it before
   // OnStartRequest() fires.
   nsCOMPtr<nsIHttpChannel> hc = do_QueryInterface(mChannel);
-  if (hc) {
+  if (hc && !IsPayloadCompressed(hc)) {
     int64_t cl = -1;
     if (NS_SUCCEEDED(hc->GetContentLength(&cl)) && cl != -1) {
       mCacheStream.NotifyDataLength(cl);
@@ -702,6 +706,12 @@ ChannelMediaResource::MediaReadAt(int64_t aOffset, uint32_t aCount)
   }
   bytes->SetLength(curr - start);
   return bytes.forget();
+}
+
+void
+ChannelMediaResource::ThrottleReadahead(bool bThrottle)
+{
+  mCacheStream.ThrottleReadahead(bThrottle);
 }
 
 int64_t ChannelMediaResource::Tell()
@@ -1483,7 +1493,8 @@ int64_t FileMediaResource::Tell()
 }
 
 already_AddRefed<MediaResource>
-MediaResource::Create(MediaResourceCallback* aCallback, nsIChannel* aChannel)
+MediaResource::Create(MediaResourceCallback* aCallback,
+                      nsIChannel* aChannel, bool aIsPrivateBrowsing)
 {
   NS_ASSERTION(NS_IsMainThread(),
                "MediaResource::Open called on non-main thread");
@@ -1503,7 +1514,8 @@ MediaResource::Create(MediaResourceCallback* aCallback, nsIChannel* aChannel)
   if (fc || IsBlobURI(uri)) {
     resource = new FileMediaResource(aCallback, aChannel, uri, contentType);
   } else {
-    resource = new ChannelMediaResource(aCallback, aChannel, uri, contentType);
+    resource = new ChannelMediaResource(aCallback, aChannel, uri, contentType,
+                                        aIsPrivateBrowsing);
   }
   return resource.forget();
 }
@@ -1595,6 +1607,10 @@ MediaResourceIndex::Read(char* aBuffer, uint32_t aCount, uint32_t* aBytes)
     return rv;
   }
   mOffset += *aBytes;
+  if (mOffset < 0) {
+    // Very unlikely overflow; just return to position 0.
+    mOffset = 0;
+  }
   return NS_OK;
 }
 
@@ -1603,6 +1619,12 @@ MediaResourceIndex::ReadAt(int64_t aOffset, char* aBuffer,
                            uint32_t aCount, uint32_t* aBytes) const
 {
   *aBytes = 0;
+
+  const int64_t endOffset = aOffset + aCount;
+  if (aOffset < 0 || endOffset < aOffset) {
+    return NS_ERROR_ILLEGAL_VALUE;
+  }
+
   while (aCount > 0) {
     uint32_t bytesRead = 0;
     nsresult rv = mResource->ReadAt(aOffset, aBuffer, aCount, &bytesRead);
@@ -1640,6 +1662,9 @@ MediaResourceIndex::Seek(int32_t aWhence, int64_t aOffset)
       return NS_ERROR_FAILURE;
   }
 
+  if (aOffset < 0) {
+    return NS_ERROR_ILLEGAL_VALUE;
+  }
   mOffset = aOffset;
 
   return NS_OK;

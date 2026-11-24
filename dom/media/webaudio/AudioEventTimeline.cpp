@@ -69,6 +69,13 @@ AudioEventTimeline::GetValuesAtTimeHelper(TimeType aTime, float* aBuffer,
   // Let's remove old events except the last one: we need it to calculate some curves.
   CleanupEventsOlderThan(aTime);
 
+  float constant;
+  if (aSize && !mEvents.IsEmpty() && GetConstantValue(aTime, &constant)) {
+    mComputedValue = constant;
+    std::fill_n(aBuffer, aSize, mComputedValue);
+    return;
+  }
+
   for (size_t bufferIndex = 0; bufferIndex < aSize; ++bufferIndex, ++aTime) {
 
     bool timeMatchesEventIndex = false;

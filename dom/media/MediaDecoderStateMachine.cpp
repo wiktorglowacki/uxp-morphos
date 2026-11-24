@@ -105,16 +105,11 @@ static const int64_t AMPLE_AUDIO_USECS = 2000000;
 
 } // namespace detail
 
-// If we have fewer than LOW_VIDEO_FRAMES decoded frames, and
-// we're not "prerolling video", we'll skip the video up to the next keyframe
-// which is at or after the current playback position.
+// With fewer than LOW_VIDEO_FRAMES decoded frames (times the playback rate)
+// the decoded video counts as low, see HasLowDecodedVideo(). The state
+// machine no longer asks for a skip to the next keyframe on that condition
+// (bug 1371188); the reader decides from the time threshold of the request.
 static const uint32_t LOW_VIDEO_FRAMES = 2;
-
-// Threshold in usecs that used to check if we are low on decoded video.
-// If the last video frame's end time |mDecodedVideoEndTime| is more than
-// |LOW_VIDEO_THRESHOLD_USECS*mPlaybackRate| after the current clock in
-// Advanceframe(), the video decode is lagging, and we skip to next keyframe.
-static const int32_t LOW_VIDEO_THRESHOLD_USECS = 60000;
 
 // Arbitrary "frame duration" when playing only audio.
 static const int AUDIO_DURATION_USECS = 40000;
@@ -205,7 +200,10 @@ public:
 
   virtual void HandleVideoSuspendTimeout() = 0;
 
-  virtual void HandleResumeVideoDecoding();
+  virtual void HandleResumeVideoDecoding()
+  {
+    ResumeVideoDecodingAt(mMaster->GetMediaTime());
+  }
 
   virtual void HandlePlayStateChanged(MediaDecoder::PlayState aPlayState) {}
 
@@ -224,6 +222,9 @@ protected:
 
   using Master = MediaDecoderStateMachine;
   explicit StateObject(Master* aPtr) : mMaster(aPtr) {}
+
+  // Leave video-decode suspend with a video-only seek to aTargetUsecs.
+  void ResumeVideoDecodingAt(int64_t aTargetUsecs);
   TaskQueue* OwnerThread() const { return mMaster->mTaskQueue; }
   MediaResource* Resource() const { return mMaster->mResource; }
   MediaDecoderReaderWrapper* Reader() const { return mMaster->mReader; }
@@ -725,9 +726,20 @@ public:
     // Create a new SeekTask instance for the incoming seek task.
     if (mSeekJob.mTarget.IsAccurate() ||
         mSeekJob.mTarget.IsFast()) {
-      mSeekTask = new AccurateSeekTask(
+      RefPtr<AccurateSeekTask> task = new AccurateSeekTask(
         mMaster->mDecoderID, OwnerThread(), Reader(), mSeekJob.mTarget,
         Info(), mMaster->Duration(), mMaster->GetMediaTime());
+      if (mSeekJob.mTarget.IsVideoOnly()) {
+        // Audio keeps playing during a video-only seek: let the task drop
+        // video up to the playback position instead of the seek target.
+        // The task is discarded when this state exits, before mMaster goes.
+        Master* master = mMaster;
+        task->SetPlaybackClock([master] () {
+          return master->mMediaSink->IsStarted() ? master->GetClock()
+                                                 : int64_t(-1);
+        });
+      }
+      mSeekTask = task.forget();
     } else if (mSeekJob.mTarget.IsNextFrame()) {
       mSeekTask = new NextFrameSeekTask(
         mMaster->mDecoderID, OwnerThread(), Reader(), mSeekJob.mTarget,
@@ -961,8 +973,11 @@ public:
 
   void Enter()
   {
-    // We've decoded all samples. We don't need decoders anymore.
-    Reader()->ReleaseResources();
+    if (!mMaster->mLooping) {
+      // We've decoded all samples.
+      // We don't need decoders anymore if not looping.
+      Reader()->ReleaseResources();
+    }
 
     bool hasNextFrame = (!mMaster->HasAudio() || !mMaster->mAudioCompleted)
       && (!mMaster->HasVideo() || !mMaster->mVideoCompleted);
@@ -1007,6 +1022,22 @@ public:
     if (mMaster->mPlayState == MediaDecoder::PLAY_STATE_PLAYING &&
         !mSentPlaybackEndedEvent) {
       int64_t clockTime = std::max(mMaster->AudioEndTime(), mMaster->VideoEndTime());
+      if (clockTime < 0) {
+        // The media sink was not started (e.g. after a seek to the end):
+        // playback must not go backwards from the current position.
+        clockTime = mMaster->GetMediaTime();
+      }
+      if (mMaster->Duration().IsInfinite()) {
+        // We have a finite duration when playback reaches the end.
+        mMaster->mDuration = Some(TimeUnit::FromMicroseconds(clockTime));
+        if (mMaster->Info().mMetadataDuration.isSome() &&
+            mMaster->Info().mMetadataDuration->IsInfinite()) {
+          // Ogg live streams report an infinite metadata duration; replace it
+          // so a later RecomputeDuration cannot write Infinity back.
+          mMaster->mInfo->mMetadataDuration =
+            Some(TimeUnit::FromMicroseconds(clockTime));
+        }
+      }
       clockTime = std::max(int64_t(0), std::max(clockTime, mMaster->Duration().ToMicroseconds()));
       mMaster->UpdatePlaybackPosition(clockTime);
 
@@ -1036,6 +1067,13 @@ public:
   void HandleVideoSuspendTimeout() override
   {
     // Do nothing since no decoding is going on.
+  }
+
+  void HandleResumeVideoDecoding() override
+  {
+    // Resume the video decoder and seek to the last video frame.
+    // This triggers a video-only seek which won't update the playback position.
+    ResumeVideoDecodingAt(mMaster->mDecodedVideoEndTime);
   }
 
   void HandlePlayStateChanged(MediaDecoder::PlayState aPlayState) override
@@ -1119,18 +1157,27 @@ StateObject::HandleShutdown()
 
 void
 MediaDecoderStateMachine::
-StateObject::HandleResumeVideoDecoding()
+StateObject::ResumeVideoDecodingAt(int64_t aTargetUsecs)
 {
   MOZ_ASSERT(mMaster->mVideoDecodeSuspended);
 
-  // Start video-only seek to the current time.
+  // Start video-only seek to the target time.
   SeekJob seekJob;
 
-  const SeekTarget::Type type = mMaster->HasAudio()
-                                ? SeekTarget::Type::Accurate
-                                : SeekTarget::Type::PrevSyncPoint;
+  // We use fastseek to optimize the resuming time.
+  // FastSeek is only used for video-only media since we don't need to worry
+  // about A/V sync.
+  // Don't use fastSeek if we want to seek to the end because it might seek to a
+  // keyframe before the last frame (if the last frame itself is not a keyframe)
+  // and we always want to present the final frame to the user when seeking to
+  // the end.
+  const SeekTarget::Type type =
+    mMaster->HasAudio() ||
+    aTargetUsecs == mMaster->Duration().ToMicroseconds()
+    ? SeekTarget::Type::Accurate
+    : SeekTarget::Type::PrevSyncPoint;
 
-  seekJob.mTarget = SeekTarget(mMaster->GetMediaTime(),
+  seekJob.mTarget = SeekTarget(aTargetUsecs,
                                type,
                                true /* aVideoOnly */);
 
@@ -1522,6 +1569,7 @@ ShutdownState::Enter()
   master->mNextPlayState.DisconnectIfConnected();
   master->mVolume.DisconnectIfConnected();
   master->mPreservesPitch.DisconnectIfConnected();
+  master->mLooping.DisconnectIfConnected();
   master->mSameOriginMedia.DisconnectIfConnected();
   master->mMediaPrincipalHandle.DisconnectIfConnected();
   master->mPlaybackBytesPerSecond.DisconnectIfConnected();
@@ -1590,6 +1638,7 @@ MediaDecoderStateMachine::MediaDecoderStateMachine(MediaDecoder* aDecoder,
   INIT_MIRROR(mNextPlayState, MediaDecoder::PLAY_STATE_PAUSED),
   INIT_MIRROR(mVolume, 1.0),
   INIT_MIRROR(mPreservesPitch, true),
+  INIT_MIRROR(mLooping, false),
   INIT_MIRROR(mSameOriginMedia, false),
   INIT_MIRROR(mMediaPrincipalHandle, PRINCIPAL_HANDLE_NONE),
   INIT_MIRROR(mPlaybackBytesPerSecond, 0.0),
@@ -1645,6 +1694,7 @@ MediaDecoderStateMachine::InitializationTask(MediaDecoder* aDecoder)
   mNextPlayState.Connect(aDecoder->CanonicalNextPlayState());
   mVolume.Connect(aDecoder->CanonicalVolume());
   mPreservesPitch.Connect(aDecoder->CanonicalPreservesPitch());
+  mLooping.Connect(aDecoder->CanonicalLooping());
   mSameOriginMedia.Connect(aDecoder->CanonicalSameOriginMedia());
   mMediaPrincipalHandle.Connect(aDecoder->CanonicalMediaPrincipalHandle());
   mPlaybackBytesPerSecond.Connect(aDecoder->CanonicalPlaybackBytesPerSecond());
@@ -1667,6 +1717,12 @@ MediaDecoderStateMachine::InitializationTask(MediaDecoder* aDecoder)
 
   // Configure MediaDecoderReaderWrapper.
   SetMediaDecoderReaderWrapperCallback();
+
+  MOZ_ASSERT(mState == DECODER_STATE_DECODING_METADATA);
+  MOZ_ASSERT(!mStateObj);
+  auto* s = new DecodeMetadataState(this);
+  mStateObj.reset(s);
+  s->Enter();
 }
 
 void
@@ -1762,62 +1818,6 @@ MediaDecoderStateMachine::NeedToDecodeVideo()
          mState != DECODER_STATE_SEEKING &&
          ((!mSentFirstFrameLoadedEvent && VideoQueue().GetSize() == 0) ||
           (!mMinimizePreroll && !HaveEnoughDecodedVideo()));
-}
-
-bool
-MediaDecoderStateMachine::NeedToSkipToNextKeyframe()
-{
-  MOZ_ASSERT(OnTaskQueue());
-  // Don't skip when we're still decoding first frames.
-  if (!mSentFirstFrameLoadedEvent) {
-    return false;
-  }
-  MOZ_ASSERT(mState == DECODER_STATE_DECODING ||
-             mState == DECODER_STATE_BUFFERING ||
-             mState == DECODER_STATE_SEEKING);
-
-  // Since GetClock() can only be called after starting MediaSink, we return
-  // false quickly if it is not started because we won't fall behind playback
-  // when not consuming media data.
-  if (!mMediaSink->IsStarted()) {
-    return false;
-  }
-
-  // We are in seeking or buffering states, don't skip frame.
-  if (!IsVideoDecoding() || mState == DECODER_STATE_BUFFERING ||
-      mState == DECODER_STATE_SEEKING) {
-    return false;
-  }
-
-  // Don't skip frame for video-only decoded stream because the clock time of
-  // the stream relies on the video frame.
-  if (mAudioCaptured && !HasAudio()) {
-    return false;
-  }
-
-  // We'll skip the video decode to the next keyframe if we're low on
-  // audio, or if we're low on video, provided we're not running low on
-  // data to decode. If we're running low on downloaded data to decode,
-  // we won't start keyframe skipping, as we'll be pausing playback to buffer
-  // soon anyway and we'll want to be able to display frames immediately
-  // after buffering finishes. We ignore the low audio calculations for
-  // readers that are async, as since their audio decode runs on a different
-  // task queue it should never run low and skipping won't help their decode.
-  bool isLowOnDecodedAudio = !mReader->IsAsync() &&
-                             IsAudioDecoding() &&
-                             (GetDecodedAudioDuration() <
-                              mLowAudioThresholdUsecs * mPlaybackRate);
-  bool isLowOnDecodedVideo = (GetClock() - mDecodedVideoEndTime) * mPlaybackRate >
-                             LOW_VIDEO_THRESHOLD_USECS;
-  bool lowBuffered = HasLowBufferedData();
-
-  if ((isLowOnDecodedAudio || isLowOnDecodedVideo) && !lowBuffered) {
-    DECODER_LOG("Skipping video decode to the next keyframe lowAudio=%d lowVideo=%d lowUndecoded=%d async=%d",
-                isLowOnDecodedAudio, isLowOnDecodedVideo, lowBuffered, mReader->IsAsync());
-    return true;
-  }
-
-  return false;
 }
 
 bool
@@ -2035,7 +2035,7 @@ nsresult MediaDecoderStateMachine::Init(MediaDecoder* aDecoder)
   // Dispatch initialization that needs to happen on that task queue.
   nsCOMPtr<nsIRunnable> r = NewRunnableMethod<RefPtr<MediaDecoder>>(
     this, &MediaDecoderStateMachine::InitializationTask, aDecoder);
-  mTaskQueue->Dispatch(r.forget());
+  mTaskQueue->DispatchStateChange(r.forget());
 
   mAudioQueueListener = AudioQueue().PopEvent().Connect(
     mTaskQueue, this, &MediaDecoderStateMachine::OnAudioPopped);
@@ -2051,15 +2051,6 @@ nsresult MediaDecoderStateMachine::Init(MediaDecoder* aDecoder)
 
   nsresult rv = mReader->Init();
   NS_ENSURE_SUCCESS(rv, rv);
-
-  RefPtr<MediaDecoderStateMachine> self = this;
-  OwnerThread()->Dispatch(NS_NewRunnableFunction([self] () {
-    MOZ_ASSERT(self->mState == DECODER_STATE_DECODING_METADATA);
-    MOZ_ASSERT(!self->mStateObj);
-    auto s = new DecodeMetadataState(self);
-    self->mStateObj.reset(s);
-    s->Enter();
-  }));
 
   return NS_OK;
 }
@@ -2214,8 +2205,14 @@ void MediaDecoderStateMachine::RecomputeDuration()
     duration = TimeUnit::FromSeconds(d);
   } else if (mEstimatedDuration.Ref().isSome()) {
     duration = mEstimatedDuration.Ref().ref();
-  } else if (Info().mMetadataDuration.isSome()) {
+  } else if (mInfo.isSome() && Info().mMetadataDuration.isSome()) {
+    // mInfo is checked because mObservedDuration can change (buffered ranges)
+    // before the metadata has been read.
     duration = Info().mMetadataDuration.ref();
+  } else if (mInfo.isSome() && mObservedDuration.Ref() > TimeUnit()) {
+    // No duration in the metadata (e.g. MediaRecorder WebM): use the end of
+    // the buffered data or the playback position, whichever is larger.
+    duration = mObservedDuration;
   } else {
     return;
   }
@@ -2489,19 +2486,17 @@ MediaDecoderStateMachine::RequestVideoData()
   MOZ_ASSERT(OnTaskQueue());
   MOZ_ASSERT(mState != DECODER_STATE_SEEKING);
 
-  bool skipToNextKeyFrame = NeedToSkipToNextKeyframe();
-
   media::TimeUnit currentTime = media::TimeUnit::FromMicroseconds(GetMediaTime());
 
-  SAMPLE_LOG("Queueing video task - queued=%i, decoder-queued=%o, skip=%i, time=%lld",
-             VideoQueue().GetSize(), mReader->SizeOfVideoQueueInFrames(), skipToNextKeyFrame,
+  SAMPLE_LOG("Queueing video task - queued=%i, decoder-queued=%o, time=%lld",
+             VideoQueue().GetSize(), mReader->SizeOfVideoQueueInFrames(),
              currentTime.ToMicroseconds());
 
   // MediaDecoderReaderWrapper::RequestVideoData() records the decoding start
   // time and sent it back to MDSM::OnVideoDecoded() so that if the decoding is
   // slow, we can increase our low audio threshold to reduce the chance of an
   // audio underrun while we're waiting for a video decode to complete.
-  mReader->RequestVideoData(skipToNextKeyFrame, currentTime);
+  mReader->RequestVideoData(false, currentTime);
 }
 
 void
@@ -2674,6 +2669,12 @@ MediaDecoderStateMachine::FinishDecodeFirstFrame()
   DECODER_LOG("FinishDecodeFirstFrame");
 
   mMediaSink->Redraw(Info().mVideo);
+
+  // Pick up a duration estimated from the buffered ranges before the
+  // metadata was read.
+  if (mDuration.Ref().isNothing()) {
+    RecomputeDuration();
+  }
 
   // If we don't know the duration by this point, we assume infinity, per spec.
   if (mDuration.Ref().isNothing()) {

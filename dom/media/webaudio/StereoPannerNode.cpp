@@ -131,10 +131,9 @@ public:
         float gainL, gainR;
 
         GetGainValuesForPanning(panning, monoToStereo, gainL, gainR);
-        ApplyStereoPanning(aInput, aOutput,
-                           gainL * aInput.mVolume,
-                           gainR * aInput.mVolume,
-                           panning <= 0);
+        ApplyStereoPanning(aInput, aOutput, gainL, gainR, panning <= 0);
+        // The stereo dry side also needs the input volume.
+        aOutput->mVolume = aInput.mVolume;
       }
     } else {
       float computedGain[2*WEBAUDIO_BLOCK_SIZE + 4];
@@ -146,17 +145,20 @@ public:
 
       float* alignedComputedGain = ALIGNED16(computedGain);
       ASSERT_ALIGNED16(alignedComputedGain);
+      float left, right;
       for (size_t counter = 0; counter < WEBAUDIO_BLOCK_SIZE; ++counter) {
-        float left, right;
-        GetGainValuesForPanning(values[counter], monoToStereo, left, right);
+        if (counter == 0 || values[counter] != values[counter - 1]) {
+          GetGainValuesForPanning(values[counter], monoToStereo, left, right);
+        }
 
-        alignedComputedGain[counter] = left * aInput.mVolume;
-        alignedComputedGain[WEBAUDIO_BLOCK_SIZE + counter] = right * aInput.mVolume;
+        alignedComputedGain[counter] = left;
+        alignedComputedGain[WEBAUDIO_BLOCK_SIZE + counter] = right;
         onLeft[counter] = values[counter] <= 0;
       }
 
       // Apply the gain to the output buffer
       ApplyStereoPanning(aInput, aOutput, alignedComputedGain, &alignedComputedGain[WEBAUDIO_BLOCK_SIZE], onLeft);
+      aOutput->mVolume = aInput.mVolume;
     }
   }
 

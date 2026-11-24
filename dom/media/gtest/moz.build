@@ -24,6 +24,9 @@ UNIFIED_SOURCES += [
     'TestWebMBuffered.cpp',
 ]
 
+if CONFIG['MOZ_OGG']:
+    UNIFIED_SOURCES += ['TestOggOwnership.cpp']
+
 if CONFIG['MOZ_GMP']:
     UNIFIED_SOURCES += [
         'TestGMPCrossOrigin.cpp',

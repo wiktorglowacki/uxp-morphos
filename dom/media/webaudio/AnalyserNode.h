@@ -75,7 +75,7 @@ private:
   ~AnalyserNode() = default;
 
   friend class AnalyserNodeEngine;
-  void AppendChunk(const AudioChunk& aChunk);
+  void AppendChunk(AudioChunk&& aChunk);
   bool AllocateBuffer();
   bool FFTAnalysis();
   void ApplyBlackmanWindow(float* aBuffer, uint32_t aSize);

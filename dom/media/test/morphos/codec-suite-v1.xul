@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        xmlns:html="http://www.w3.org/1999/xhtml"
+        title="MorphOS codec controls" width="680" height="470"
+        onload="runCodecSuite()">
+  <description id="result" value="Loading codec controls..."/>
+  <html:video id="video" width="560" height="320" controls="controls"/>
+  <script src="codec-suite-v1.js"/>
+</window>

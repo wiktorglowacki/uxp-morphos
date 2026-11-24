@@ -100,13 +100,11 @@ function expectedBufferForStereo(gain) {
                                                   length: BUF_SIZE,
                                                   sampleRate: SR });
   var gainPanning = gainForPanningStereoToStereo(PANNING);
-  gainPanning[0] *= gain;
-  gainPanning[1] *= gain;
   for (var i = 0; i < BUF_SIZE; i++) {
     var values = [ sine(i), sine(i) ];
     var processed = applyStereoToStereoPanning(values[0], values[1], gainPanning, PANNING);
-    expectedBuffer.getChannelData(0)[i] = processed[0];
-    expectedBuffer.getChannelData(1)[i] = processed[1];
+    expectedBuffer.getChannelData(0)[i] = processed[0] * gain;
+    expectedBuffer.getChannelData(1)[i] = processed[1] * gain;
   }
   return expectedBuffer;
 }
@@ -128,8 +126,49 @@ function expectedBufferForMono(gain) {
   return expectedBuffer;
 }
 
+function panAtSample(i) {
+  return [-1, -0.25, 0, 0.75][Math.floor(i / 32)];
+}
+
+function expectedBufferForPanSteps(mono, gain) {
+  gain = gain === undefined ? 1.0 : gain;
+  var expected = new AudioBuffer(context, { numberOfChannels: 2,
+                                           length: BUF_SIZE,
+                                           sampleRate: SR });
+  for (var i = 0; i < BUF_SIZE; i++) {
+    var pan = panAtSample(i);
+    var gains = mono ? gainForPanningMonoToStereo(pan) :
+                       gainForPanningStereoToStereo(pan);
+    var output = mono ? applyMonoToStereoPanning(sine(i), gains) :
+                        applyStereoToStereoPanning(sine(i), sine(i), gains, pan);
+    expected.getChannelData(0)[i] = output[0] * gain;
+    expected.getChannelData(1)[i] = output[1] * gain;
+  }
+  return expected;
+}
+
 // Actual test cases
 var tests = [
+  function monoPanningSteps(ctx, panner) {
+    var source = ctx.createBufferSource();
+    source.buffer = monoBuffer;
+    source.connect(panner);
+    for (var i = 0; i < BUF_SIZE; i += 32) {
+      panner.pan.setValueAtTime(panAtSample(i), i / SR);
+    }
+    source.start(0);
+    return expectedBufferForPanSteps(true);
+  },
+  function stereoPanningSteps(ctx, panner) {
+    var source = ctx.createBufferSource();
+    source.buffer = stereoBuffer;
+    source.connect(panner);
+    for (var i = 0; i < BUF_SIZE; i += 32) {
+      panner.pan.setValueAtTime(panAtSample(i), i / SR);
+    }
+    source.start(0);
+    return expectedBufferForPanSteps(false);
+  },
   function monoPanningNoop(ctx, panner) {
     var monoSource = ctx.createBufferSource();
     monoSource.connect(panner);
@@ -241,6 +280,24 @@ var tests = [
     return expectedBufferForStereo(GAIN);
   }
 ];
+
+[false, true].forEach(function(mono) {
+  [-0.5, 0.25].forEach(function(volume) {
+    tests.push(function metadataVolumePanSteps(ctx, panner) {
+      var source = ctx.createBufferSource();
+      var gain = ctx.createGain();
+      source.buffer = mono ? monoBuffer : stereoBuffer;
+      gain.gain.value = volume;
+      source.connect(gain);
+      gain.connect(panner);
+      for (var i = 0; i < BUF_SIZE; i += 32) {
+        panner.pan.setValueAtTime(panAtSample(i), i / SR);
+      }
+      source.start(0);
+      return expectedBufferForPanSteps(mono, volume);
+    });
+  });
+});
 
 var finished = 0;
 function finish() {

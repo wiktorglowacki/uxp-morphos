@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include <initializer_list>
 #include "gtest/gtest.h"
 #include "OpusTrackEncoder.h"
 
@@ -22,6 +23,23 @@ public:
     return false;
   }
 
+  nsresult TestEncodeSilence(StreamTime aDuration, EncodedFrameContainer& aData)
+  {
+    mRawSegment.AppendNullData(aDuration);
+    NotifyEndOfStream();
+    return GetEncodedTrack(aData);
+  }
+
+  bool TestOpusTryCreation(const AudioSegment& aSegment, int aSamplingRate)
+  {
+    if (TryInit(aSegment, aSamplingRate) == NS_OK) {
+      if (GetPacketDuration()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Return the sample rate of data to be fed to the Opus encoder, could be
   // re-sampled if it was not one of the Opus supported sampling rates.
   // Init() is expected to be called first.
@@ -30,6 +48,20 @@ public:
     return mInitialized ? GetOutputSampleRate() : 0;
   }
 };
+
+static AudioSegment
+CreateTestSegment()
+{
+  RefPtr<SharedBuffer> dummyBuffer = SharedBuffer::Create(2);
+  AutoTArray<const int16_t*, 1> channels;
+  const int16_t* channelData = static_cast<const int16_t*>(dummyBuffer->Data());
+  channels.AppendElement(channelData);
+
+  AudioSegment testSegment;
+  testSegment.AppendFrames(
+    dummyBuffer.forget(), channels, 1 /* #samples */, PRINCIPAL_HANDLE_NONE);
+  return testSegment;
+}
 
 static bool
 TestOpusInit(int aChannels, int aSamplingRate)
@@ -77,6 +109,69 @@ TEST(Media, OpusEncoder_Init)
   EXPECT_FALSE(TestOpusInit(2, 200000));
 }
 
+TEST(Media, OpusEncoder_TryInit)
+{
+  {
+    // The encoder does not normally recieve enough info from null data to
+    // init. However, multiple attempts to do so, with sufficiently long
+    // duration segments, should result in a best effort attempt. The first
+    // attempt should never do this though, even if the duration is long:
+    TestOpusTrackEncoder encoder;
+    AudioSegment testSegment;
+    testSegment.AppendNullData(48000 * 100);
+    EXPECT_FALSE(encoder.TestOpusTryCreation(testSegment, 48000));
+
+    // Multiple init attempts should result in best effort init:
+    EXPECT_TRUE(encoder.TestOpusTryCreation(testSegment, 48000));
+  }
+
+  {
+    // If the duration of the segments given to the encoder is not long then
+    // we shouldn't try a best effort init:
+    TestOpusTrackEncoder encoder;
+    AudioSegment testSegment;
+    testSegment.AppendNullData(1);
+    EXPECT_FALSE(encoder.TestOpusTryCreation(testSegment, 48000));
+    EXPECT_FALSE(encoder.TestOpusTryCreation(testSegment, 48000));
+  }
+
+  {
+    // For non-null segments we should init immediately
+    TestOpusTrackEncoder encoder;
+    AudioSegment testSegment = CreateTestSegment();
+    EXPECT_TRUE(encoder.TestOpusTryCreation(testSegment, 48000));
+  }
+
+  {
+    // Test low sample rate bound
+    TestOpusTrackEncoder encoder;
+    AudioSegment testSegment = CreateTestSegment();
+    EXPECT_FALSE(encoder.TestOpusTryCreation(testSegment, 7999));
+  }
+
+  {
+    // Test low sample rate bound
+    TestOpusTrackEncoder encoder;
+    AudioSegment testSegment = CreateTestSegment();
+    EXPECT_FALSE(encoder.TestOpusTryCreation(testSegment, 7999));
+    EXPECT_TRUE(encoder.TestOpusTryCreation(testSegment, 8000));
+  }
+
+  {
+    // Test high sample rate bound
+    TestOpusTrackEncoder encoder;
+    AudioSegment testSegment = CreateTestSegment();
+    EXPECT_FALSE(encoder.TestOpusTryCreation(testSegment, 192001));
+  }
+
+  {
+    // Test high sample rate bound
+    TestOpusTrackEncoder encoder;
+    AudioSegment testSegment = CreateTestSegment();
+    EXPECT_TRUE(encoder.TestOpusTryCreation(testSegment, 192000));
+  }
+}
+
 TEST(Media, OpusEncoder_Resample)
 {
   // Sampling rates of data to be fed to Opus encoder, should remain unchanged
@@ -91,4 +186,24 @@ TEST(Media, OpusEncoder_Resample)
   // Otherwise, it should be resampled to 48kHz by resampler.
   EXPECT_FALSE(TestOpusResampler(1, 9600) == 9600);
   EXPECT_FALSE(TestOpusResampler(1, 44100) == 44100);
+}
+
+TEST(Media, OpusEncoder_SilenceAtEndOfStream)
+{
+  for (int channels : {1, 2}) {
+    for (int rate : {8000, 44100, 48000, 192000}) {
+      TestOpusTrackEncoder encoder;
+      ASSERT_TRUE(encoder.TestOpusCreation(channels, rate));
+      EncodedFrameContainer data;
+      ASSERT_EQ(NS_OK, encoder.TestEncodeSilence(rate / 100, data));
+      EXPECT_TRUE(encoder.IsEncodingComplete());
+      ASSERT_FALSE(data.GetEncodedFrames().IsEmpty());
+      EXPECT_EQ(uint64_t(0), data.GetEncodedFrames()[0]->GetTimeStamp());
+      for (const auto& frame : data.GetEncodedFrames()) {
+        EXPECT_EQ(EncodedFrame::OPUS_AUDIO_FRAME, frame->GetFrameType());
+        EXPECT_FALSE(frame->GetFrameData().IsEmpty());
+        EXPECT_LE(frame->GetDuration(), uint64_t(960));
+      }
+    }
+  }
 }

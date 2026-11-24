@@ -323,9 +323,8 @@ public:
   MediaResult IsInitSegmentPresent(MediaByteBuffer* aData) override
   {
     ContainerParser::IsInitSegmentPresent(aData);
-    // Each MP4 atom has a chunk size and chunk type. The root chunk in an MP4
-    // file is the 'ftyp' atom followed by a file type. We just check for a
-    // vaguely valid 'ftyp' atom.
+    // Wait for a movie box. A file-type box alone does not identify the
+    // initialization segment boundary.
     if (aData->Length() < 8) {
       return NS_ERROR_NOT_AVAILABLE;
     }
@@ -359,7 +358,7 @@ private:
     {
       const nsCString mType(aType); // for logging macro.
       mp4_demuxer::ByteReader reader(aData);
-      mp4_demuxer::AtomType initAtom("ftyp");
+      mp4_demuxer::AtomType initAtom("moov");
       mp4_demuxer::AtomType mediaAtom("moof");
 
       // Valid top-level boxes defined in ISO/IEC 14496-12 (Table 1)

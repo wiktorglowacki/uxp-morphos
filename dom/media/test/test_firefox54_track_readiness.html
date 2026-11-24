@@ -1,0 +1,81 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text tracks gate media readiness and release it on completion or removal</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+(async function() {
+  "use strict";
+  var serial = 0, completed = 0;
+  function wait(element, name) {
+    return new Promise(function(resolve, reject) {
+      var timer = setTimeout(function() { cleanup(); reject(new Error(name + " timed out")); }, 30000);
+      function cleanup() { clearTimeout(timer); element.removeEventListener(name, done); }
+      function done() { cleanup(); resolve(); }
+      (element._readinessWaits || (element._readinessWaits = [])).push(cleanup);
+      element.addEventListener(name, done);
+    });
+  }
+  function get(url) {
+    return new Promise(function(resolve, reject) {
+      var xhr = new XMLHttpRequest(); xhr.open("GET", url, true); xhr.timeout = 30000;
+      xhr.onload = function() { if (xhr.status === 200) resolve(xhr.responseText); else reject(new Error("HTTP " + xhr.status)); };
+      xhr.onerror = xhr.ontimeout = function() { reject(new Error("request failed")); };
+      xhr.send();
+    });
+  }
+  for (var action of ["load", "fail", "remove", "disabled", "missing-src"]) {
+    var video = document.createElement("video"), track = document.createElement("track");
+    var id = String(Date.now()) + "-" + (++serial);
+    var endpoint = "firefox54-pending-track.sjs?id=" + id;
+    var pending = action === "load" || action === "fail" || action === "remove";
+    var canplay = 0, released = !pending;
+    video.muted = true; video.preload = "auto";
+    video.addEventListener("canplay", function() { canplay++; });
+    if (pending) track.src = endpoint + "&action=open";
+    else if (action === "disabled") track.src = "basic.vtt";
+    video.appendChild(track); document.body.appendChild(video);
+    track.track.mode = action === "disabled" ? "disabled" : "hidden";
+    try {
+      var ready = wait(video, pending ? "loadeddata" : "canplaythrough");
+      video.src = "seek.webm"; await ready;
+      if (pending) {
+        var deadline = Date.now() + 30000;
+        while (await get(endpoint + "&action=status") !== "pending") {
+          if (Date.now() > deadline) throw new Error("track request did not arrive");
+          await new Promise(function(resolve) { setTimeout(resolve, 10); });
+        }
+        is(track.readyState, 1, action + ": track is still loading");
+        is(video.readyState, 2, action + ": enabled loading track holds HAVE_CURRENT_DATA");
+        is(canplay, 0, action + ": no premature canplay event");
+        var playable = wait(video, "canplaythrough");
+        if (action === "remove") {
+          video.removeChild(track);
+          await get(endpoint + "&action=load"); released = true;
+        } else {
+          var trackDone = wait(track, action === "load" ? "load" : "error");
+          await get(endpoint + "&action=" + action); released = true; await trackDone;
+        }
+        await playable;
+        ok(video.readyState >= 3, action + ": media readiness resumes");
+        if (action === "remove") is(video.textTracks.length, 0, "removed track no longer blocks");
+        else is(track.readyState, action === "load" ? 2 : 3, action + ": track reached terminal state");
+      } else {
+        ok(video.readyState >= 3, action + ": nonblocking track permits readiness");
+        if (action === "disabled") is(track.track.mode, "disabled", "disabled track remains disabled");
+        else ok(!track.hasAttribute("src"), "missing-src track has no resource to block readiness");
+      }
+      completed++;
+    } finally {
+      try { if (!released) await get(endpoint + "&action=load"); }
+      finally {
+        (video._readinessWaits || []).concat(track._readinessWaits || []).forEach(function(cleanup) { cleanup(); });
+        video.pause(); video.removeAttribute("src"); video.load(); video.remove();
+      }
+    }
+  }
+  is(completed, 5, "all readiness cases completed");
+})().catch(function(error) { ok(false, "readiness test: " + error); })
+    .then(function() { SimpleTest.finish(); });
+</script>

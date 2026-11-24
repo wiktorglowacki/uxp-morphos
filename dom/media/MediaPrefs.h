@@ -84,6 +84,9 @@ private:
 
   // This is where DECL_MEDIA_PREF for each of the preferences should go.
 
+  // Cache sizes.
+  DECL_MEDIA_PREF("media.memory_cache_max_size",              MediaMemoryCacheMaxSize, uint32_t, 8192);
+
   // AudioSink
   DECL_MEDIA_PREF("accessibility.monoaudio.enable",           MonoAudio, bool, false);
   DECL_MEDIA_PREF("media.resampling.enabled",                 AudioSinkResampling, bool, false);
@@ -92,6 +95,12 @@ private:
 
   // VideoSink
   DECL_MEDIA_PREF("media.ruin-av-sync.enabled",               RuinAvSync, bool, false);
+#ifdef XP_MORPHOS
+  // When every queued frame is late, keep the newest one on screen instead of
+  // dropping them all: an overloaded decoder then shows a lagging picture, not
+  // a still one. Read when a VideoSink is created.
+  DECL_MEDIA_PREF("media.morphos.show-late-frames",           MorphOSShowLateFrames, bool, true);
+#endif
 
   // Encrypted Media Extensions
   DECL_MEDIA_PREF("media.clearkey.persistent-license.enabled", ClearKeyPersistentLicenseEnabled, bool, false);
@@ -105,10 +114,21 @@ private:
   DECL_MEDIA_PREF("media.use-blank-decoder",                  PDMUseBlankDecoder, bool, false);
   DECL_MEDIA_PREF("media.gpu-process-decoder",                PDMUseGPUDecoder, bool, false);
 #ifdef MOZ_FFMPEG
+  DECL_MEDIA_PREF("media.ffmpeg.low-latency.enabled",         PDMFFmpegLowLatencyEnabled, bool, false);
   DECL_MEDIA_PREF("media.ffmpeg.enabled",                     PDMFFmpegEnabled, bool, true);
 #endif
 #ifdef MOZ_FFVPX
   DECL_MEDIA_PREF("media.ffvpx.enabled",                      PDMFFVPXEnabled, bool, true);
+#endif
+  // AVDiscard value for AVCodecContext::skip_loop_filter; 0 leaves FFmpeg's default.
+  DECL_MEDIA_PREF("media.ffvpx.skip-loop-filter",             PDMFFVPXSkipLoopFilter, int32_t, 0);
+#ifdef XP_MORPHOS
+  // H.264 above this many frames/s (per-sample duration) is decoded with
+  // skip_frame = AVDISCARD_NONREF; 0 never.
+  DECL_MEDIA_PREF("media.morphos.skip-nonref-above-fps",      MorphOSSkipNonRefAboveFps, int32_t, 30);
+  // Video whose short side is above this is decoded with skip_loop_filter = AVDISCARD_NONKEY
+  // unless media.ffvpx.skip-loop-filter sets a level; 0 never.
+  DECL_MEDIA_PREF("media.morphos.skip-loop-filter-above-height", MorphOSSkipLoopFilterAboveHeight, int32_t, 480);
 #endif
 #ifdef MOZ_AV1
   DECL_MEDIA_PREF("media.av1.enabled",                        AV1Enabled, bool, true);
@@ -120,9 +140,8 @@ private:
   DECL_MEDIA_PREF("media.wmf.vp9.enabled",                    PDMWMFVP9DecoderEnabled, bool, true);
   DECL_MEDIA_PREF("media.wmf.decoder.thread-count",           PDMWMFThreadCount, int32_t, -1);
 #endif
-  DECL_MEDIA_PREF("media.decoder.fuzzing.enabled",            PDMFuzzingEnabled, bool, false);
-  DECL_MEDIA_PREF("media.decoder.fuzzing.video-output-minimum-interval-ms", PDMFuzzingInterval, uint32_t, 0);
-  DECL_MEDIA_PREF("media.decoder.fuzzing.dont-delay-inputexhausted", PDMFuzzingDelayInputExhausted, bool, true);
+  DECL_MEDIA_PREF("media.decoder.recycle.enabled",            MediaDecoderCheckRecycling, bool, false);
+  DECL_MEDIA_PREF("media.decoder.skip-to-next-key-frame.enabled", MFRSkipToNextKeyFrameEnabled, bool, true);
 #ifdef MOZ_GMP
   DECL_MEDIA_PREF("media.gmp.decoder.enabled",                PDMGMPEnabled, bool, true);
   DECL_MEDIA_PREF("media.gmp.decoder.aac",                    GMPAACPreferred, uint32_t, 0);

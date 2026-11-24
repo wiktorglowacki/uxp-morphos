@@ -6,6 +6,7 @@
 #include "mozilla/Logging.h"
 #include "mozilla/StaticPtr.h"
 #include "nsContentUtils.h"
+#include "nsPrintfCString.h"
 
 #include "MediaDecoder.h"
 #include "MediaShutdownManager.h"
@@ -75,7 +76,9 @@ MediaShutdownManager::InitStatics()
     sInstance, NS_LITERAL_STRING(__FILE__), __LINE__,
     NS_LITERAL_STRING("MediaShutdownManager shutdown"));
   if (NS_FAILED(rv)) {
-    MOZ_CRASH_UNSAFE_PRINTF("Failed to add shutdown blocker! rv=%x", uint32_t(rv));
+    NS_WARNING(nsPrintfCString("Failed to add shutdown blocker! rv=%x",
+                               uint32_t(rv)).get());
+    sInstance->mError = rv;
   }
 }
 
@@ -96,6 +99,9 @@ nsresult
 MediaShutdownManager::Register(MediaDecoder* aDecoder)
 {
   MOZ_ASSERT(NS_IsMainThread());
+  if (NS_FAILED(mError)) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
   if (mIsDoingXPCOMShutDown) {
     return NS_ERROR_ABORT;
   }

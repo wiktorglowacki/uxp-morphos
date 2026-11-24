@@ -1,0 +1,152 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox 54 retained AV1 and paused video pixels</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<body><pre id="progress">Loading video pixel checks</pre>
+<script>
+SimpleTest.waitForExplicitFinish();
+(function() {
+  "use strict";
+  var TIMEOUT = 30000, results = [], failures = 0;
+  function get(url) {
+    return new Promise(function(resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("GET", url, true);
+      xhr.responseType = "arraybuffer";
+      xhr.timeout = TIMEOUT;
+      xhr.onload = function() {
+        if (xhr.status !== 200) reject(new Error(url + ": HTTP " + xhr.status));
+        else resolve(xhr.response);
+      };
+      xhr.onerror = xhr.ontimeout = function() { reject(new Error(url + ": transfer failed")); };
+      xhr.send();
+    });
+  }
+  function event(element, name) {
+    var cancel;
+    var promise = new Promise(function(resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function() { finish(new Error(name + " timeout")); }, TIMEOUT);
+      cancel = function() {
+        clearTimeout(timer);
+        element.removeEventListener(name, done);
+        element.removeEventListener("error", failed);
+        settled = true;
+      };
+      function finish(error) {
+        if (settled) return;
+        cancel();
+        if (error) reject(error); else resolve(performance.now());
+      }
+      function done() { finish(); }
+      function failed() { finish(new Error(name + ": media error " + (element.error && element.error.code))); }
+      element.addEventListener(name, done);
+      element.addEventListener("error", failed);
+    });
+    promise.cancel = cancel;
+    (element._mediaBaselineWaits || (element._mediaBaselineWaits = [])).push(promise);
+    return promise;
+  }
+  function bounded(promise, label) {
+    return new Promise(function(resolve, reject) {
+      var timer = setTimeout(function() { reject(new Error(label + " timeout")); }, TIMEOUT);
+      promise.then(function(value) { clearTimeout(timer); resolve(value); },
+                   function(error) { clearTimeout(timer); reject(error); });
+    });
+  }
+  function pixels(video) {
+    var canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    var context = canvas.getContext("2d");
+    context.drawImage(video, 0, 0);
+    var data = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    var hash = 2166136261, opaque = true, varying = false;
+    for (var i = 0; i < data.length; i++) {
+      hash = Math.imul(hash ^ data[i], 16777619);
+      if (i % 4 === 3) opaque = opaque && data[i] === 255;
+      else if (i >= 4 && data[i] !== data[i % 4]) varying = true;
+    }
+    if (!opaque || !varying) throw new Error("Invalid opaque/nonuniform decoded frame");
+    return {rgbaFNV: ("00000000" + (hash >>> 0).toString(16)).slice(-8),
+      bytes: data.length, opaque: opaque, varying: varying};
+  }
+  async function video(fixture, bytes, repetitions, warmups) {
+    var samples = [], reference;
+    for (var run = -warmups; run < repetitions; run++) {
+      var element = document.createElement("video");
+      element.muted = true; element.preload = "auto";
+      element.width = 320; element.height = 240;
+      document.body.appendChild(element);
+      var url = URL.createObjectURL(new Blob([bytes], {type: fixture.mime}));
+      try {
+        var ready = event(element, "loadeddata");
+        element.src = url; await ready;
+        if (element.videoWidth !== fixture.width || element.videoHeight !== fixture.height ||
+            !isFinite(element.duration) || !(element.duration > 0)) {
+          throw new Error("Metadata differs from pinned fixture");
+        }
+        var target = element.duration * 0.5, seeked = event(element, "seeked");
+        var start = performance.now(); element.currentTime = target; await seeked;
+        var seekMs = performance.now() - start;
+        if (!element.paused || Math.abs(element.currentTime - target) > 0.025) {
+          throw new Error("Frame capture requires completed, paused seek");
+        }
+        // Capture before play, outside seek timing. No compositor screenshot or scaling.
+        var capturedTime = element.currentTime;
+        var frame = pixels(element), duplicate = pixels(element);
+        if (frame.rgbaFNV !== duplicate.rgbaFNV) throw new Error("Paused frame changed between captures");
+        if (reference && reference !== frame.rgbaFNV) throw new Error("Frame changed across repeated identical seeks");
+        reference = frame.rgbaFNV;
+        var ended = event(element, "ended"); start = performance.now();
+        var playing = element.play();
+        if (playing && typeof playing.then === "function") await bounded(playing, "play");
+        await ended;
+        var playToEOSMs = performance.now() - start;
+        if (!element.ended || element.currentTime < element.duration - 0.05) throw new Error("Playback did not reach EOS");
+        var sample = {run: run, seekTarget: target, capturedTime: capturedTime,
+          width: element.videoWidth, height: element.videoHeight, pausedFrame: frame,
+          seekMs: seekMs, playToEOSMs: playToEOSMs,
+          decodedFrames: typeof element.mozDecodedFrames === "number" ? element.mozDecodedFrames : null};
+        if (typeof element.mozDumpDebugInfo === "function") {
+          if (typeof dump === "function") dump("MEDIA54 PIXELS BACKEND " + fixture.name + " run=" + run + "\n");
+          element.mozDumpDebugInfo();
+        }
+        var emptied = event(element, "emptied");
+        element.pause(); element.removeAttribute("src"); element.load(); await emptied;
+        if (element.readyState !== 0) throw new Error("Reset did not clear readyState");
+        if (run >= 0) samples.push(sample);
+      } finally {
+        (element._mediaBaselineWaits || []).forEach(function(wait) { wait.cancel(); });
+        element.pause(); element.removeAttribute("src"); element.load(); element.remove();
+        URL.revokeObjectURL(url);
+      }
+    }
+    return samples;
+  }
+  async function run() {
+    var manifest = JSON.parse(new TextDecoder("utf-8").decode(await get("firefox54-video-pixels-fixtures.json")));
+    var av1Only = location.search.indexOf("av1=1") !== -1;
+    var fixtures = manifest.fixtures.filter(function(f) { return (f.name === "av1.mp4") === av1Only; });
+    for (var i = 0; i < fixtures.length; i++) {
+      var fixture = fixtures[i];
+      document.getElementById("progress").textContent = fixture.name;
+      var row = {fixture: fixture.name, sha256: fixture.sha256, backend: null};
+      try {
+        var bytes = await get(fixture.name === "av1.mp4" ? fixture.name : "../" + fixture.name);
+        if (bytes.byteLength !== fixture.bytes) throw new Error("Fixture length mismatch");
+        row.samples = await video(fixture, bytes, manifest.repetitions, manifest.warmups);
+        row.pass = row.samples.length === manifest.repetitions;
+      } catch (error) { row.pass = false; row.error = String(error && error.message || error); }
+      if (!row.pass) failures++;
+      results.push(row); ok(row.pass, "MEDIA54 PIXELS " + JSON.stringify(row));
+    }
+    window.mediaPixelResult = {schema: 1, complete: true, pass: failures === 0,
+      userAgent: navigator.userAgent, repetitions: manifest.repetitions, warmups: manifest.warmups,
+      fixtures: results};
+    ok(results.length === (av1Only ? 1 : 4), "All required video pixel fixtures ran");
+    document.getElementById("progress").textContent = failures ? "Video pixel checks failed" : "Video pixel checks complete";
+  }
+  run().catch(function(error) { ok(false, "Video pixel setup: " + error); })
+       .then(function() { SimpleTest.finish(); });
+})();
+</script>

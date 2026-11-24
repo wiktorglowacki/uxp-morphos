@@ -10,7 +10,7 @@
 #include "aom/aom_image.h"
 #include "gfx2DGlue.h"
 #include "mozilla/PodOperations.h"
-#include "mozilla/SyncRunnable.h"
+#include "mozilla/TaskQueue.h"
 #include "nsError.h"
 #include "prsystem.h"
 
@@ -27,8 +27,6 @@ using namespace layers;
 AOMDecoder::AOMDecoder(const CreateDecoderParams& aParams)
   : mImageContainer(aParams.mImageContainer)
   , mTaskQueue(aParams.mTaskQueue)
-  , mCallback(aParams.mCallback)
-  , mIsFlushing(false)
   , mInfo(aParams.VideoConfig())
 {
   PodZero(&mCodec);
@@ -38,10 +36,14 @@ AOMDecoder::~AOMDecoder()
 {
 }
 
-void
+RefPtr<ShutdownPromise>
 AOMDecoder::Shutdown()
 {
-  aom_codec_destroy(&mCodec);
+  RefPtr<AOMDecoder> self = this;
+  return InvokeAsync(mTaskQueue, __func__, [self, this]() {
+    aom_codec_destroy(&mCodec);
+    return ShutdownPromise::CreateAndResolve(true, __func__);
+  });
 }
 
 RefPtr<MediaDataDecoder::InitPromise>
@@ -72,16 +74,14 @@ AOMDecoder::Init()
   return InitPromise::CreateAndResolve(TrackInfo::kVideoTrack, __func__);
 }
 
-void
+RefPtr<MediaDataDecoder::FlushPromise>
 AOMDecoder::Flush()
 {
-  MOZ_ASSERT(mCallback->OnReaderTaskQueue());
-  mIsFlushing = true;
-  nsCOMPtr<nsIRunnable> r = NS_NewRunnableFunction([this] () {
-    // nothing to do for now.
+  RefPtr<AOMDecoder> self = this;
+  return InvokeAsync(mTaskQueue, __func__, [self, this]() {
+    // Preserve the current libaom flush behavior; queue ordering is asynchronous.
+    return FlushPromise::CreateAndResolve(true, __func__);
   });
-  SyncRunnable::DispatchToThread(mTaskQueue, r);
-  mIsFlushing = false;
 }
 
 // Ported from third_party/aom/tools_common.c.
@@ -140,7 +140,7 @@ struct AomImageFree {
 };
 
 MediaResult
-AOMDecoder::DoDecode(MediaRawData* aSample)
+AOMDecoder::DoDecode(MediaRawData* aSample, DecodedData& aResults)
 {
   MOZ_ASSERT(mTaskQueue->IsCurrentThreadIn());
 
@@ -266,46 +266,43 @@ AOMDecoder::DoDecode(MediaRawData* aSample)
           mInfo.mImage.width, mInfo.mImage.height);
       return MediaResult(NS_ERROR_OUT_OF_MEMORY, __func__);
     }
-    mCallback->Output(v);
+    aResults.AppendElement(Move(v));
   }
   return NS_OK;
 }
 
-void
+RefPtr<MediaDataDecoder::DecodePromise>
 AOMDecoder::ProcessDecode(MediaRawData* aSample)
 {
   MOZ_ASSERT(mTaskQueue->IsCurrentThreadIn());
-  if (mIsFlushing) {
-    return;
-  }
-  MediaResult rv = DoDecode(aSample);
+  DecodedData results;
+  MediaResult rv = DoDecode(aSample, results);
   if (NS_FAILED(rv)) {
-    mCallback->Error(rv);
-  } else {
-    mCallback->InputExhausted();
+    return DecodePromise::CreateAndReject(rv, __func__);
   }
+  return DecodePromise::CreateAndResolve(Move(results), __func__);
 }
 
-void
-AOMDecoder::Input(MediaRawData* aSample)
+RefPtr<MediaDataDecoder::DecodePromise>
+AOMDecoder::Decode(MediaRawData* aSample)
 {
-  MOZ_ASSERT(mCallback->OnReaderTaskQueue());
-  mTaskQueue->Dispatch(NewRunnableMethod<RefPtr<MediaRawData>>(
-                       this, &AOMDecoder::ProcessDecode, aSample));
+  return InvokeAsync<MediaRawData*>(mTaskQueue, this, __func__,
+                                    &AOMDecoder::ProcessDecode, aSample);
 }
 
-void
+RefPtr<MediaDataDecoder::DecodePromise>
 AOMDecoder::ProcessDrain()
 {
   MOZ_ASSERT(mTaskQueue->IsCurrentThreadIn());
-  mCallback->DrainComplete();
+  DecodedData results;
+  // libaom currently returns all available pictures during DoDecode.
+  return DecodePromise::CreateAndResolve(Move(results), __func__);
 }
 
-void
+RefPtr<MediaDataDecoder::DecodePromise>
 AOMDecoder::Drain()
 {
-  MOZ_ASSERT(mCallback->OnReaderTaskQueue());
-  mTaskQueue->Dispatch(NewRunnableMethod(this, &AOMDecoder::ProcessDrain));
+  return InvokeAsync(mTaskQueue, this, __func__, &AOMDecoder::ProcessDrain);
 }
 
 /* static */

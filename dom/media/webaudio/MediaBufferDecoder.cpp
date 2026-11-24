@@ -5,7 +5,7 @@
 
 #include "MediaBufferDecoder.h"
 #include "BufferDecoder.h"
-#include "mozilla/dom/AudioContextBinding.h"
+#include "mozilla/dom/BaseAudioContextBinding.h"
 #include "mozilla/dom/ScriptSettings.h"
 #include <speex/speex_resampler.h>
 #include "nsXPCOMCIDInternal.h"
@@ -143,11 +143,28 @@ private:
   void Cleanup()
   {
     MOZ_ASSERT(NS_IsMainThread());
-    // MediaDecoderReader expects that BufferDecoder is alive.
-    // Destruct MediaDecoderReader first.
-    mDecoderReader = nullptr;
-    mBufferDecoder = nullptr;
-    JS_free(nullptr, mBuffer);
+    // The demuxer borrows mBuffer. Keep it and its decoder alive until the
+    // asynchronous reader shutdown has finished on every completion path.
+    RefPtr<MediaDecoderReader> reader = mDecoderReader.forget();
+    RefPtr<BufferDecoder> decoder = mBufferDecoder.forget();
+    uint8_t* buffer = mBuffer;
+    mBuffer = nullptr;
+    nsCOMPtr<nsIRunnable> cleanup =
+      NS_NewRunnableFunction([reader, decoder, buffer]() mutable {
+        reader = nullptr;
+        decoder = nullptr;
+        JS_free(nullptr, buffer);
+      });
+    reader = nullptr;
+    decoder = nullptr;
+    if (mShutdownPromise) {
+      mShutdownPromise->Then(AbstractThread::MainThread(), __func__,
+        [cleanup]() { cleanup->Run(); },
+        [cleanup]() { cleanup->Run(); });
+      mShutdownPromise = nullptr;
+    } else {
+      cleanup->Run();
+    }
   }
 
 private:
@@ -158,6 +175,7 @@ private:
   PhaseEnum mPhase;
   RefPtr<BufferDecoder> mBufferDecoder;
   RefPtr<MediaDecoderReader> mDecoderReader;
+  RefPtr<ShutdownPromise> mShutdownPromise;
   MediaInfo mMediaInfo;
   MediaQueue<MediaData> mAudioQueue;
   bool mFirstFrameDecoded;
@@ -294,7 +312,7 @@ MediaDecodeTask::OnMetadataRead(MetadataHolder* aMetadata)
 {
   mMediaInfo = aMetadata->mInfo;
   if (!mMediaInfo.HasAudio()) {
-    mDecoderReader->Shutdown();
+    mShutdownPromise = mDecoderReader->Shutdown();
     ReportFailureOnMainThread(WebAudioDecodeJob::NoAudio);
     return;
   }
@@ -320,7 +338,7 @@ MediaDecodeTask::OnMetadataRead(MetadataHolder* aMetadata)
 void
 MediaDecodeTask::OnMetadataNotRead(const MediaResult& aReason)
 {
-  mDecoderReader->Shutdown();
+  mShutdownPromise = mDecoderReader->Shutdown();
   ReportFailureOnMainThread(WebAudioDecodeJob::InvalidContent);
 }
 
@@ -351,7 +369,7 @@ MediaDecodeTask::SampleNotDecoded(const MediaResult& aError)
   if (aError == NS_ERROR_DOM_MEDIA_END_OF_STREAM) {
     FinishDecode();
   } else {
-    mDecoderReader->Shutdown();
+    mShutdownPromise = mDecoderReader->Shutdown();
     ReportFailureOnMainThread(WebAudioDecodeJob::InvalidContent);
   }
 }
@@ -359,7 +377,7 @@ MediaDecodeTask::SampleNotDecoded(const MediaResult& aError)
 void
 MediaDecodeTask::FinishDecode()
 {
-  mDecoderReader->Shutdown();
+  mShutdownPromise = mDecoderReader->Shutdown();
 
   uint32_t frameCount = mAudioQueue.FrameCount();
   uint32_t channelCount = mMediaInfo.mAudio.mChannels;

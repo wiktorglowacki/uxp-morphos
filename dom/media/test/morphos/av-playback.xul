@@ -1,0 +1,149 @@
+<?xml version="1.0"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        xmlns:html="http://www.w3.org/1999/xhtml"
+        title="MorphOS local VP9/Opus regression" width="760" height="580"
+        onload="runTests()">
+  <description id="result" value="Loading local VP9/Opus fixture..."/>
+  <html:video id="video" width="640" height="360" controls="controls"/>
+  <script type="application/javascript"><![CDATA[
+function runTests() {
+  var Cc = Components.classes, Ci = Components.interfaces;
+  var video = document.getElementById("video");
+  var started = Date.now(), phase = "metadata", finished = false;
+  var query = document.location.search;
+  var match = /[?&]src=([^&]+)/.exec(query);
+  var source = match ? decodeURIComponent(match[1]) : "file:///XFER:bbb360-vp9-opus.webm";
+  var output = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+  var file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+  file.initWithPath("XFER:av-playback.txt");
+  output.init(file, 0x02 | 0x08 | 0x20, 0o600, 0);
+  output.close();
+  function snapshot() {
+    return {phase:phase, wallMS:Date.now()-started, time:video.currentTime,
+            duration:video.duration, paused:video.paused, ended:video.ended,
+            ready:video.readyState, seeking:video.seeking,
+            width:video.videoWidth, height:video.videoHeight,
+            decoded:video.mozDecodedFrames, presented:video.mozPresentedFrames,
+            dropped:video.mozDroppedFrames, hasAudio:video.mozHasAudio,
+            muted:video.muted, volume:video.volume,
+            error:video.error ? {code:video.error.code, message:video.error.message} : null};
+  }
+  function log(kind, detail) {
+    var line = "MORPHOS-AV " + kind + " " + JSON.stringify(detail) + "\n";
+    dump(line);
+    output.init(file, 0x02 | 0x08 | 0x10, 0o600, 0);
+    output.write(line, line.length);
+    output.close();
+    document.getElementById("result").setAttribute("value", kind + " " + phase +
+      " time=" + video.currentTime.toFixed(3) + " decoded=" + video.mozDecodedFrames +
+      " presented=" + video.mozPresentedFrames);
+  }
+  function check(value, message) {
+    if (!value) throw new Error(message);
+  }
+  function waitFor(name, predicate, timeoutMS) {
+    phase = name;
+    var since = Date.now();
+    return new Promise(function(resolve, reject) {
+      function poll() {
+        try {
+          if (video.error) throw new Error("Media error " + video.error.code + ": " + video.error.message);
+          if (predicate()) { log("PASS", snapshot()); resolve(); return; }
+          if (Date.now()-since >= (timeoutMS || 120000)) throw new Error("Timeout in " + name);
+          window.setTimeout(poll, 100);
+        } catch (error) { reject(error); }
+      }
+      poll();
+    });
+  }
+  function delay(ms) {
+    return new Promise(function(resolve) { window.setTimeout(resolve, ms); });
+  }
+  function play() {
+    // Older HTMLMediaElement.play implementations return void.
+    return Promise.resolve(video.play());
+  }
+  function finish(passed, error) {
+    if (finished) return;
+    finished = true;
+    window.clearInterval(sampler);
+    video.pause();
+    if (error) log("ERROR", {message:String(error), stack:error.stack || "", state:snapshot()});
+    var verdict = "MORPHOS-AV:" + (passed ? "PASS" : "FAIL");
+    log(verdict, snapshot());
+    document.title = verdict;
+    document.getElementById("result").setAttribute("value", verdict + (error ? " " + error : ""));
+    // Optional automation exit still goes through the normal XPCOM shutdown.
+    if (/[?&]quit=1(?:&|$)/.test(query)) {
+      window.setTimeout(function() {
+        Cc["@mozilla.org/toolkit/app-startup;1"].getService(Ci.nsIAppStartup)
+          .quit(Ci.nsIAppStartup.eAttemptQuit);
+      }, 1000);
+    }
+  }
+  ["loadedmetadata", "playing", "pause", "seeking", "seeked", "ended", "error"].forEach(function(name) {
+    video.addEventListener(name, function() { if (!finished) log("event-" + name, snapshot()); });
+  });
+  var sampler = window.setInterval(function() { log("sample", snapshot()); }, 2000);
+  var pausedTime, beforeResume, beforeEnd, beforeReplay;
+  log("START", {source:source, userAgent:navigator.userAgent});
+  video.muted = false;
+  video.volume = 1;
+  video.src = source;
+  video.load();
+  waitFor("metadata", function() { return video.readyState >= 1; }).then(function() {
+    check(isFinite(video.duration) && video.duration >= 4, "Expected a finite clip of at least four seconds");
+    check(video.videoWidth > 0 && video.videoHeight > 0, "Missing video dimensions");
+    check(video.mozHasAudio, "Fixture must contain an audio track");
+    return play();
+  }).then(function() {
+    return waitFor("initial-play", function() {
+      return video.currentTime >= 1 && video.mozDecodedFrames > 1 && video.mozPresentedFrames > 1;
+    });
+  }).then(function() {
+    phase = "paused";
+    video.pause();
+    pausedTime = video.currentTime;
+    return delay(750);
+  }).then(function() {
+    check(video.paused && Math.abs(video.currentTime-pausedTime) < 0.15, "Playback clock advanced while paused");
+    log("PASS", snapshot());
+    beforeResume = video.mozPresentedFrames;
+    return play();
+  }).then(function() {
+    return waitFor("resumed", function() {
+      return video.currentTime >= pausedTime+0.7 && video.mozPresentedFrames > beforeResume;
+    });
+  }).then(function() {
+    video.pause();
+    phase = "seek";
+    video.currentTime = video.duration*0.6;
+    return waitFor("seek", function() {
+      return !video.seeking && video.readyState >= 2 && Math.abs(video.currentTime-video.duration*0.6) < 0.25;
+    });
+  }).then(function() {
+    beforeEnd = video.mozPresentedFrames;
+    return play();
+  }).then(function() {
+    return waitFor("first-eos", function() { return video.ended; });
+  }).then(function() {
+    check(video.currentTime >= video.duration-0.3, "EOS before the end of the clip");
+    check(video.mozPresentedFrames > beforeEnd, "No frames presented after seeking");
+    beforeReplay = video.mozPresentedFrames;
+    phase = "rewind";
+    video.currentTime = 0;
+    return waitFor("rewind", function() { return !video.seeking && video.currentTime < 0.25; });
+  }).then(play).then(function() {
+    return waitFor("replay", function() {
+      return video.currentTime >= 1 && video.mozPresentedFrames > beforeReplay;
+    });
+  }).then(function() {
+    return waitFor("replay-eos", function() { return video.ended; });
+  }).then(function() {
+    check(video.currentTime >= video.duration-0.3, "Replay ended prematurely");
+    check(video.mozPresentedFrames > beforeReplay+10, "Replay did not present sustained video");
+    finish(true);
+  }).catch(function(error) { finish(false, error); });
+}
+  ]]></script>
+</window>

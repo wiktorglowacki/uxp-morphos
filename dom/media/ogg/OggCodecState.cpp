@@ -69,11 +69,13 @@ OggCodecState::~OggCodecState()
 nsresult
 OggCodecState::Reset()
 {
+  // libogg can clear its state on allocation failure. Our packet clones
+  // still need to be released if resetting that state fails.
+  mPackets.Erase();
+  ClearUnstamped();
   if (ogg_stream_reset(&mState) != 0) {
     return NS_ERROR_FAILURE;
   }
-  mPackets.Erase();
-  ClearUnstamped();
   return NS_OK;
 }
 

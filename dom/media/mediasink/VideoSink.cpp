@@ -45,7 +45,16 @@ VideoSink::VideoSink(AbstractThread* aThread,
   , mHasVideo(false)
   , mUpdateScheduler(aThread)
   , mVideoQueueSendToCompositorSize(aVQueueSentToCompositerSize)
-  , mMinVideoQueueSize(MediaPrefs::RuinAvSync() ? 1 : 0)
+  // MorphOS: keeping one frame is the late-frame mode (see MediaPrefs.h). The
+  // loop in UpdateRenderedVideoFrames then leaves the newest late frame queued
+  // and it is sent to the compositor; like the older late ones it is counted
+  // dropped when it goes (mLateKeptFrameID).
+  , mMinVideoQueueSize(MediaPrefs::RuinAvSync()
+#ifdef XP_MORPHOS
+                       || MediaPrefs::MorphOSShowLateFrames()
+#endif
+                       ? 1 : 0)
+  , mLateKeptFrameID(0)
 {
   MOZ_ASSERT(mAudioSink, "AudioSink should exist.");
 }
@@ -307,10 +316,35 @@ void
 VideoSink::TryUpdateRenderedVideoFrames()
 {
   AssertOwnerThread();
-  if (!mUpdateScheduler.IsScheduled() && VideoQueue().GetSize() >= 1 &&
-      mAudioSink->IsPlaying()) {
-    UpdateRenderedVideoFrames();
+  if (mUpdateScheduler.IsScheduled() || !mAudioSink->IsPlaying()) {
+    return;
   }
+  RefPtr<MediaData> v = VideoQueue().PeekFront();
+  if (!v) {
+    // No frames to render.
+    return;
+  }
+
+  TimeStamp nowTime;
+  const int64_t clockTime = mAudioSink->GetPosition(&nowTime);
+  if (clockTime >= v->mTime) {
+    // Time to render this frame.
+    UpdateRenderedVideoFrames();
+    return;
+  }
+
+  // If we send this future frame to the compositor now, it will be rendered
+  // immediately and break A/V sync. Instead, we schedule a timer to send it
+  // later.
+  int64_t delta = (v->mTime - clockTime) /
+                  mAudioSink->GetPlaybackParams().mPlaybackRate;
+  TimeStamp target = nowTime + TimeDuration::FromMicroseconds(delta);
+  RefPtr<VideoSink> self = this;
+  mUpdateScheduler.Ensure(target, [self] () {
+    self->UpdateRenderedVideoFramesByTimer();
+  }, [self] () {
+    self->UpdateRenderedVideoFramesByTimer();
+  });
 }
 
 void
@@ -416,7 +450,7 @@ VideoSink::UpdateRenderedVideoFrames()
          clockTime >= VideoQueue().PeekFront()->GetEndTime()) {
     RefPtr<MediaData> frame = VideoQueue().PopFront();
     lastFrameEndTime = frame->GetEndTime();
-    if (frame->As<VideoData>()->mSentToCompositor) {
+    if (frame->As<VideoData>()->mSentToCompositor && !IsLateKept(frame)) {
       mFrameStats.NotifyPresentedFrame();
     } else {
       mFrameStats.NotifyDecodedFrames({ 0, 0, 1 });
@@ -432,9 +466,20 @@ VideoSink::UpdateRenderedVideoFrames()
   mVideoFrameEndTime = std::max(mVideoFrameEndTime,
     currentFrame ? currentFrame->GetEndTime() : lastFrameEndTime);
 
-  MaybeResolveEndPromise();
+  // A frame kept only because the queue may not empty, and already late
+  // before it was ever sent, is shown but counted dropped when it goes: the
+  // counts stay upstream's, so getVideoPlaybackQuality (YouTube's own
+  // auto-quality, PowerFox's step-down) still sees the overload. A frame sent
+  // while on time and kept past its end counts presented, as upstream.
+  if (mMinVideoQueueSize && currentFrame &&
+      !currentFrame->As<VideoData>()->mSentToCompositor &&
+      clockTime >= currentFrame->GetEndTime()) {
+    mLateKeptFrameID = currentFrame->As<VideoData>()->mFrameID;
+  }
 
   RenderVideoFrames(mVideoQueueSendToCompositorSize, clockTime, nowTime);
+
+  MaybeResolveEndPromise();
 
   // Get the timestamp of the next frame. Schedule the next update at
   // the start time of the next frame. If we don't have a next frame,
@@ -466,6 +511,15 @@ VideoSink::MaybeResolveEndPromise()
   if (VideoQueue().IsFinished() &&
       VideoQueue().GetSize() <= 1 &&
       !mVideoSinkEndRequest.Exists()) {
+    if (VideoQueue().GetSize() == 1) {
+      // Remove the last frame since we have sent it to compositor.
+      RefPtr<MediaData> frame = VideoQueue().PopFront();
+      if (IsLateKept(frame)) {
+        mFrameStats.NotifyDecodedFrames({ 0, 0, 1 });
+      } else {
+        mFrameStats.NotifyPresentedFrame();
+      }
+    }
     mEndPromiseHolder.ResolveIfExists(true, __func__);
   }
 }

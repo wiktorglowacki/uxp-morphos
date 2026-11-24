@@ -7,10 +7,11 @@
 #include "MediaPrefs.h"
 #include "mozilla/Logging.h"
 #include "OpusDecoder.h"
-#include "VorbisDecoder.h"
-#include "VPXDecoder.h"
-#include "WAVDecoder.h"
 #include "TheoraDecoder.h"
+#include "VPXDecoder.h"
+#include "VorbisDecoder.h"
+#include "WAVDecoder.h"
+#include "mozilla/Logging.h"
 
 #ifdef MOZ_AV1
 #ifdef AV1_USE_AOM
@@ -23,8 +24,9 @@
 namespace mozilla {
 
 bool
-AgnosticDecoderModule::SupportsMimeType(const nsACString& aMimeType,
-                                        DecoderDoctorDiagnostics* aDiagnostics) const
+AgnosticDecoderModule::SupportsMimeType(
+  const nsACString& aMimeType,
+  DecoderDoctorDiagnostics* aDiagnostics) const
 {
   bool supports =
     VPXDecoder::IsVPX(aMimeType) ||

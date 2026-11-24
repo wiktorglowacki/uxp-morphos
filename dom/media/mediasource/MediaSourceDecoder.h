@@ -75,6 +75,8 @@ public:
 
   MediaEventSource<void>* WaitingForKeyEvent() override;
 
+  void NotifyInitDataArrived();
+
 private:
   void DoSetMediaSourceDuration(double aDuration);
   media::TimeInterval ClampIntervalToEnd(const media::TimeInterval& aInterval);

@@ -24,6 +24,7 @@
 #include "mozilla/EndianUtils.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/SharedThreadPool.h"
+#include "mozilla/SizePrintfMacros.h"
 #include "MediaDataDemuxer.h"
 #include "nsAutoPtr.h"
 #include "nsAutoRef.h"
@@ -131,7 +132,7 @@ static void webmdemux_log(nestegg* aContext,
 
   SprintfLiteral(msg, "%p [Nestegg-%s] ", aContext, sevStr);
   PR_vsnprintf(msg+strlen(msg), sizeof(msg)-strlen(msg), aFormat, args);
-  MOZ_LOG(gNesteggLog, LogLevel::Debug, (msg));
+  MOZ_LOG(gNesteggLog, LogLevel::Debug, ("%s", msg));
 
   va_end(args);
 }
@@ -617,7 +618,7 @@ WebMDemuxer::GetNextPacket(TrackInfo::TrackType aType, MediaRawDataQueue *aSampl
   int64_t duration = holder->Duration();
   int64_t defaultDuration = holder->DefaultDuration();
   if (aType == TrackInfo::TrackType::kVideoTrack) {
-    WEBM_DEBUG("GetNextPacket(video): tstamp=%" PRId64 ", duration=%" PRId64, ", defaultDuration=%" PRId64,
+    WEBM_DEBUG("GetNextPacket(video): tstamp=%" PRId64 ", duration=%" PRId64 ", defaultDuration=%" PRId64,
                tstamp, duration, defaultDuration);
   }
 
@@ -710,7 +711,8 @@ WebMDemuxer::GetNextPacket(TrackInfo::TrackType aType, MediaRawDataQueue *aSampl
     if (aType == TrackInfo::kAudioTrack) {
       isKeyframe = true;
     } else if (aType == TrackInfo::kVideoTrack) {
-      if (packetEncryption == NESTEGG_PACKET_HAS_SIGNAL_BYTE_ENCRYPTED) {
+      if (packetEncryption == NESTEGG_PACKET_HAS_SIGNAL_BYTE_ENCRYPTED ||
+          packetEncryption == NESTEGG_PACKET_HAS_SIGNAL_BYTE_PARTITIONED) {
         // Packet is encrypted, can't peek, use packet info
         isKeyframe = nestegg_packet_has_keyframe(holder->Packet()) == NESTEGG_PACKET_HAS_KEYFRAME_TRUE;
       } else {
@@ -769,12 +771,11 @@ WebMDemuxer::GetNextPacket(TrackInfo::TrackType aType, MediaRawDataQueue *aSampl
             }
             mLastSeenFrameSize = Some(dimensions);
           }
-          mLastSeenFrameSize = Some(dimensions);
         }
       }
     }
 
-    WEBM_DEBUG("push sample tstamp: %ld next_tstamp: %ld length: %ld kf: %d",
+    WEBM_DEBUG("push sample tstamp: %" PRId64 " next_tstamp: %" PRId64 " length: %" PRIuSIZE " kf: %d",
                tstamp, next_tstamp, length, isKeyframe);
     RefPtr<MediaRawData> sample;
     if (mInfo.mVideo.HasAlpha() && alphaData != 0) {
@@ -813,16 +814,26 @@ WebMDemuxer::GetNextPacket(TrackInfo::TrackType aType, MediaRawDataQueue *aSampl
     }
 
     if (packetEncryption == NESTEGG_PACKET_HAS_SIGNAL_BYTE_UNENCRYPTED ||
-        packetEncryption == NESTEGG_PACKET_HAS_SIGNAL_BYTE_ENCRYPTED) {
+        packetEncryption == NESTEGG_PACKET_HAS_SIGNAL_BYTE_ENCRYPTED ||
+        packetEncryption == NESTEGG_PACKET_HAS_SIGNAL_BYTE_PARTITIONED) {
       nsAutoPtr<MediaRawDataWriter> writer(sample->CreateWriter());
       unsigned char const* iv;
       size_t ivLength;
       nestegg_packet_iv(holder->Packet(), &iv, &ivLength);
       writer->mCrypto.mValid = true;
       writer->mCrypto.mIVSize = ivLength;
+      auto appendClearBytes = [&writer](size_t aLength) {
+        // CENC clear sizes are 16-bit; split longer spans without truncation.
+        while (aLength > UINT16_MAX) {
+          writer->mCrypto.mPlainSizes.AppendElement(UINT16_MAX);
+          writer->mCrypto.mEncryptedSizes.AppendElement(0);
+          aLength -= UINT16_MAX;
+        }
+        writer->mCrypto.mPlainSizes.AppendElement(uint16_t(aLength));
+      };
       if (ivLength == 0) {
         // Frame is not encrypted
-        writer->mCrypto.mPlainSizes.AppendElement(length);
+        appendClearBytes(length);
         writer->mCrypto.mEncryptedSizes.AppendElement(0);
       } else {
         // Frame is encrypted
@@ -832,8 +843,40 @@ WebMDemuxer::GetNextPacket(TrackInfo::TrackType aType, MediaRawDataQueue *aSampl
         for (uint32_t i = 0; i < 8; i++) {
           writer->mCrypto.mIV.AppendElement(0);
         }
-        writer->mCrypto.mPlainSizes.AppendElement(0);
-        writer->mCrypto.mEncryptedSizes.AppendElement(length);
+        if (packetEncryption == NESTEGG_PACKET_HAS_SIGNAL_BYTE_ENCRYPTED) {
+          writer->mCrypto.mPlainSizes.AppendElement(0);
+          writer->mCrypto.mEncryptedSizes.AppendElement(length);
+        } else {
+          const uint32_t* partitions = nullptr;
+          uint8_t numPartitions = 0;
+          if (nestegg_packet_offsets(holder->Packet(), &partitions, &numPartitions) == -1 ||
+              (numPartitions && !partitions)) {
+            return NS_ERROR_DOM_MEDIA_DEMUXER_ERR;
+          }
+          uint32_t lastOffset = 0;
+          bool encrypted = false;
+          for (uint8_t i = 0; i < numPartitions; ++i) {
+            uint32_t offset = partitions[i];
+            if (offset < lastOffset || offset > length) {
+              return NS_ERROR_DOM_MEDIA_DEMUXER_ERR;
+            }
+            if (encrypted) {
+              writer->mCrypto.mEncryptedSizes.AppendElement(offset - lastOffset);
+            } else {
+              appendClearBytes(offset - lastOffset);
+            }
+            encrypted = !encrypted;
+            lastOffset = offset;
+          }
+          if (encrypted) {
+            writer->mCrypto.mEncryptedSizes.AppendElement(length - lastOffset);
+          } else {
+            appendClearBytes(length - lastOffset);
+            writer->mCrypto.mEncryptedSizes.AppendElement(0);
+          }
+          MOZ_ASSERT(writer->mCrypto.mPlainSizes.Length() ==
+                     writer->mCrypto.mEncryptedSizes.Length());
+        }
       }
     }
     if (aType == TrackInfo::kVideoTrack) {

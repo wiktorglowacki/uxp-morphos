@@ -43,6 +43,12 @@ public:
   }
 
   template<class TimeType>
+  bool GetConstantValue(TimeType aTime, float* aValue) const
+  {
+    return !mStream && BaseClass::GetConstantValue(aTime, aValue);
+  }
+
+  template<class TimeType>
   float GetValueAtTime(TimeType aTime)
   {
     return GetValueAtTime(aTime, 0);

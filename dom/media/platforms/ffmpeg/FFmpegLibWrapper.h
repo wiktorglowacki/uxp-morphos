@@ -7,7 +7,15 @@
 
 #include "mozilla/Attributes.h"
 #include "mozilla/Types.h"
+#ifdef XP_MORPHOS
+// MorphOS binds libmozavutil statically, so the addresses of av_tx_init and
+// av_tx_uninit are taken in FFmpegLibWrapper.cpp; give them C linkage.
+extern "C" {
+#endif
 #include "ffvpx/tx.h"
+#ifdef XP_MORPHOS
+}
+#endif
 
 struct AVCodec;
 struct AVCodecContext;

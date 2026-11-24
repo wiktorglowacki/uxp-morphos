@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "repetitions": 3,
+  "warmups": 1,
+  "fixtures": [
+    {
+      "name": "seek.webm",
+      "kind": "video",
+      "mime": "video/webm",
+      "bytes": 215529,
+      "sha256": "2a10078f059fc4fbdb1b5349bffe9fa0389a4770455c2a02d30d0287b1ff919a",
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "vp9.webm",
+      "kind": "video",
+      "mime": "video/webm; codecs=vp9",
+      "bytes": 97465,
+      "sha256": "10f28950d0eb80065e7547a8635c16bca7a11ecad207086fa58d6176d7fb5440",
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "gizmo-noaudio.mp4",
+      "kind": "video",
+      "mime": "video/mp4",
+      "bytes": 342980,
+      "sha256": "55a479c952372ab990ebcb80221630d85dee9d681a9dfecf36d5c9004222b421",
+      "width": 560,
+      "height": 320
+    },
+    {
+      "name": "seek.ogv",
+      "kind": "video",
+      "mime": "video/ogg",
+      "bytes": 285310,
+      "sha256": "ea4373d0fe2a6a5b03762b5984ed94d117e218f635a5ea8ef6a5ddf5cf2f8f20",
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "av1.mp4",
+      "kind": "video",
+      "mime": "video/mp4; codecs=\"av01.0.00M.08\"",
+      "bytes": 13089,
+      "sha256": "6f60b5d15d31c6cc11f02804bdf8f52ae597fe20a0ffa0a66d2881e42ed73869",
+      "width": 160,
+      "height": 90,
+      "source": "https://raw.githubusercontent.com/mozilla/gecko-dev/5836a062726f715fda621338a17b51aff30d0a8c/dom/media/test/av1.mp4"
+    }
+  ]
+}

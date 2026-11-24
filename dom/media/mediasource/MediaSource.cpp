@@ -14,6 +14,7 @@
 #include "MediaSourceUtils.h"
 #include "SourceBuffer.h"
 #include "SourceBufferList.h"
+#include "VideoUtils.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/FloatingPoint.h"
 #include "mozilla/Preferences.h"
@@ -21,6 +22,7 @@
 #include "mozilla/dom/HTMLMediaElement.h"
 #include "mozilla/mozalloc.h"
 #include "nsDebug.h"
+#include "nsCharSeparatedTokenizer.h"
 #include "nsError.h"
 #include "nsIRunnable.h"
 #include "nsIScriptObjectPrincipal.h"
@@ -64,11 +66,18 @@ namespace mozilla {
 static bool
 IsWebMForced(DecoderDoctorDiagnostics* aDiagnostics)
 {
+#ifdef XP_MORPHOS
+  // No hardware video decoding exists here, so the rule below would force
+  // WebM always and media.mediasource.webm.enabled could never turn VP9 over
+  // MSE off. Let the pref decide.
+  return false;
+#else
   bool mp4supported =
     DecoderTraits::IsMP4TypeAndEnabled(NS_LITERAL_CSTRING("video/mp4"),
                                        aDiagnostics);
   bool hwsupported = gfx::gfxVars::CanUseHardwareVideoDecoding();
   return !mp4supported || !hwsupported || VP9Benchmark::IsVP9DecodeFast();
+#endif
 }
 
 namespace dom {
@@ -98,11 +107,29 @@ MediaSource::IsTypeSupported(const nsAString& aType, DecoderDoctorDiagnostics* a
     if (!Preferences::GetBool("media.mediasource.mp4.enabled", false)) {
       return NS_ERROR_DOM_NOT_SUPPORTED_ERR;
     }
+#ifdef XP_MORPHOS
+    // VP9 in MP4 ("vp09...") is the same slow software decode as VP9 in WebM,
+    // so media.mediasource.webm.enabled governs it too.
+    if (!Preferences::GetBool("media.mediasource.webm.enabled", false)) {
+      nsCharSeparatedTokenizer codecs(contentType.GetCodecs(), ',');
+      while (codecs.hasMoreTokens()) {
+        if (IsVP9CodecString(codecs.nextToken())) {
+          return NS_ERROR_DOM_NOT_SUPPORTED_ERR;
+        }
+      }
+    }
+#endif
     return NS_OK;
   }
   if (mimeType.EqualsASCII("video/webm") ||
       mimeType.EqualsASCII("video/x-matroska")) {
+    bool hasVP8 = false;
+    nsCharSeparatedTokenizer codecs(contentType.GetCodecs(), ',');
+    while (codecs.hasMoreTokens()) {
+      hasVP8 |= IsVP8CodecString(codecs.nextToken());
+    }
     if (!(Preferences::GetBool("media.mediasource.webm.enabled", false) ||
+          hasVP8 ||
           IsWebMForced(aDiagnostics))) {
       return NS_ERROR_DOM_NOT_SUPPORTED_ERR;
     }
@@ -243,11 +270,12 @@ MediaSource::AddSourceBuffer(const nsAString& aType, ErrorResult& aRv)
   return sourceBuffer.forget();
 }
 
-void
+RefPtr<MediaSource::ActiveCompletionPromise>
 MediaSource::SourceBufferIsActive(SourceBuffer* aSourceBuffer)
 {
   MOZ_ASSERT(NS_IsMainThread());
   mActiveSourceBuffers->ClearSimple();
+  bool initMissing = false;
   bool found = false;
   for (uint32_t i = 0; i < mSourceBuffers->Length(); i++) {
     SourceBuffer* sourceBuffer = mSourceBuffers->IndexedGetter(i, found);
@@ -256,8 +284,35 @@ MediaSource::SourceBufferIsActive(SourceBuffer* aSourceBuffer)
       mActiveSourceBuffers->Append(aSourceBuffer);
     } else if (sourceBuffer->IsActive()) {
       mActiveSourceBuffers->AppendSimple(sourceBuffer);
+    } else {
+      // Some source buffers haven't yet received an init segment.
+      // There's nothing more we can do at this stage.
+      initMissing = true;
     }
   }
+  if (initMissing || !mDecoder) {
+    return ActiveCompletionPromise::CreateAndResolve(true, __func__);
+  }
+
+  mDecoder->NotifyInitDataArrived();
+
+  // Add our promise to the queue.
+  // It will be resolved once the HTMLMediaElement modifies its readyState.
+  RefPtr<ActiveCompletionPromise::Private> promise =
+    new ActiveCompletionPromise::Private(__func__);
+  mCompletionPromises.AppendElement(promise);
+  return promise;
+}
+
+void
+MediaSource::CompletePendingTransactions()
+{
+  MOZ_ASSERT(NS_IsMainThread());
+  MSE_DEBUG("Resolving %u promises", unsigned(mCompletionPromises.Length()));
+  for (auto& promise : mCompletionPromises) {
+    promise->Resolve(true, __func__);
+  }
+  mCompletionPromises.Clear();
 }
 
 void
@@ -421,6 +476,9 @@ void
 MediaSource::Detach()
 {
   MOZ_ASSERT(NS_IsMainThread());
+  // Upstream release-asserts that nothing is pending here. Completing is the
+  // safe form of the same invariant: no append may stay "updating" for good.
+  CompletePendingTransactions();
   MSE_DEBUG("mDecoder=%p owner=%p",
             mDecoder.get(), mDecoder ? mDecoder->GetOwner() : nullptr);
   if (!mDecoder) {

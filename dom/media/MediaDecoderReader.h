@@ -213,7 +213,7 @@ public:
   virtual size_t SizeOfVideoQueueInFrames();
   virtual size_t SizeOfAudioQueueInFrames();
 
-  void NotifyDataArrived()
+  virtual void NotifyDataArrived()
   {
     MOZ_ASSERT(OnTaskQueue());
     NS_ENSURE_TRUE_VOID(!mShutdown);
@@ -284,6 +284,18 @@ public:
   MediaEventProducer<void>& MediaNotSeekableProducer()
   {
     return mOnMediaNotSeekable;
+  }
+
+  // Notified if the reader can't decode a sample due to a missing decryption
+  // key.
+  MediaEventSource<TrackInfo::TrackType>& OnTrackWaitingForKey()
+  {
+    return mOnTrackWaitingForKey;
+  }
+
+  MediaEventProducer<TrackInfo::TrackType>& OnTrackWaitingForKeyProducer()
+  {
+    return mOnTrackWaitingForKey;
   }
 
   // Switch the video decoder to BlankDecoderModule. It might takes effective
@@ -383,6 +395,8 @@ protected:
 
   // Notify if this media is not seekable.
   MediaEventProducer<void> mOnMediaNotSeekable;
+
+  MediaEventProducer<TrackInfo::TrackType> mOnTrackWaitingForKey;
 
 private:
   virtual nsresult InitInternal() { return NS_OK; }

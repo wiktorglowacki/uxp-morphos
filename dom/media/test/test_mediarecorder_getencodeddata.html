@@ -45,19 +45,25 @@ SpecialPowers.pushPrefEnv({"set": [["media.ogg.enabled", false]]},
            'Mime type in ondataavailable = ' + expectedMimeType);
       }
       mediaRecorder.onerror = function(evt) {
+        is(evt.target.state, 'inactive',
+           'Media recorder is inactive after firing error');
         ok(evt instanceof RecordErrorEvent,
           'Events fired from onerror should be RecordErrorEvent');
         is(evt.type, 'error',
            'Event type should onerror');
         is(evt.name, 'GenericError',
            'Event name is GenericError');
+        try {
+          mediaRecorder.requestData();
+          ok(false, 'requestdata should fire an exception if called on an inactive recorder');
+        } catch (e) {
+          ok(e instanceof DOMException, 'requestdata should fire an exception ' +
+            'if called on an inactive recorder');
+          is(e.name, 'InvalidStateError', 'Exception name should be InvalidStateError');
+        }
         onErrorFired = true;
       }
       mediaRecorder.start(0);
-      is(mediaRecorder.state, 'recording', 'Media recorder should be recording');
-      is(mediaRecorder.stream, stream,
-         'Media recorder stream = element stream at the start of recording');
-      mediaRecorder.requestData();
     }, 100);
   }
 );

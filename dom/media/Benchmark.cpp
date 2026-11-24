@@ -9,9 +9,12 @@
 #include "MediaPrefs.h"
 #include "PDMFactory.h"
 #include "WebMDemuxer.h"
+#include "gfxPrefs.h"
+#include "mozilla/AbstractThread.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/SharedThreadPool.h"
 #include "mozilla/dom/ContentChild.h"
+#include "mozilla/gfx/gfxVars.h"
 
 #include "WebMSample.h"
 namespace mozilla {
@@ -124,7 +127,7 @@ void
 Benchmark::Init()
 {
   MOZ_ASSERT(NS_IsMainThread());
-
+  gfxPrefs::GetSingleton();
   MediaPrefs::GetSingleton();
 }
 
@@ -138,6 +141,7 @@ BenchmarkPlayback::BenchmarkPlayback(Benchmark* aMainThreadState,
   , mSampleIndex(0)
   , mFrameCount(0)
   , mFinished(false)
+  , mDrained(false)
 {
   MOZ_ASSERT(static_cast<Benchmark*>(mMainThreadState)->OnThread());
 }
@@ -174,8 +178,8 @@ BenchmarkPlayback::DemuxNextSample()
     Thread(), __func__,
     [this, ref](RefPtr<MediaTrackDemuxer::SamplesHolder> aHolder) {
       mSamples.AppendElements(Move(aHolder->mSamples));
-      if (ref->mParameters.mStopAtFrame &&
-          mSamples.Length() == (size_t)ref->mParameters.mStopAtFrame.ref()) {
+      if (ref->mParameters.mStopAtFrame
+          && mSamples.Length() == (size_t)ref->mParameters.mStopAtFrame.ref()) {
         InitDecoder(Move(*mTrackDemuxer->GetInfo()));
       } else {
         Dispatch(NS_NewRunnableFunction([this, ref]() { DemuxNextSample(); }));
@@ -198,7 +202,8 @@ BenchmarkPlayback::InitDecoder(TrackInfo&& aInfo)
   MOZ_ASSERT(OnThread());
 
   RefPtr<PDMFactory> platform = new PDMFactory();
-  mDecoder = platform->CreateDecoder({ aInfo, mDecoderTaskQueue, reinterpret_cast<MediaDataDecoderCallback*>(this) });
+  mDecoderInfo = aInfo.Clone();
+  mDecoder = platform->CreateDecoder({ *mDecoderInfo, mDecoderTaskQueue });
   if (!mDecoder) {
     MainThreadShutdown();
     return;
@@ -209,7 +214,7 @@ BenchmarkPlayback::InitDecoder(TrackInfo&& aInfo)
     [this, ref](TrackInfo::TrackType aTrackType) {
       InputExhausted();
     },
-    [this, ref](MediaResult aError) {
+    [this, ref](const MediaResult& aError) {
       MainThreadShutdown();
     });
 }
@@ -218,106 +223,99 @@ void
 BenchmarkPlayback::MainThreadShutdown()
 {
   MOZ_ASSERT(OnThread());
-
   if (mFinished) {
-    // Nothing more to do.
     return;
   }
   mFinished = true;
-
-  if (mDecoder) {
-    mDecoder->Flush();
-    mDecoder->Shutdown();
-    mDecoder = nullptr;
+  if (!mDecoder) {
+    FinalizeShutdown();
+    return;
   }
+  RefPtr<Benchmark> ref(mMainThreadState);
+  mDecoder->Flush()->Then(Thread(), __func__,
+    [ref, this](const MediaDataDecoder::FlushPromise::ResolveOrRejectValue&) {
+      mDecoder->Shutdown()->Then(Thread(), __func__,
+        [ref, this]() {
+          mDecoder = nullptr;
+          FinalizeShutdown();
+        },
+        []() { MOZ_CRASH("not reached"); });
+    });
+}
 
+void
+BenchmarkPlayback::FinalizeShutdown()
+{
   mDecoderTaskQueue->BeginShutdown();
   mDecoderTaskQueue->AwaitShutdownAndIdle();
   mDecoderTaskQueue = nullptr;
-
+  mDecoderInfo = nullptr;
   if (mTrackDemuxer) {
     mTrackDemuxer->Reset();
     mTrackDemuxer->BreakCycles();
     mTrackDemuxer = nullptr;
   }
-
   RefPtr<Benchmark> ref(mMainThreadState);
   Thread()->AsTaskQueue()->BeginShutdown()->Then(
     ref->Thread(), __func__,
-    [ref]() {  ref->Dispose(); },
+    [ref]() { ref->Dispose(); },
     []() { MOZ_CRASH("not reached"); });
 }
 
 void
-BenchmarkPlayback::Output(MediaData* aData)
+BenchmarkPlayback::Output(const MediaDataDecoder::DecodedData& aResults)
 {
+  MOZ_ASSERT(OnThread());
   RefPtr<Benchmark> ref(mMainThreadState);
-  Dispatch(NS_NewRunnableFunction([this, ref]() {
-    mFrameCount++;
-    if (mFrameCount == ref->mParameters.mStartupFrame) {
-      mDecodeStartTime = TimeStamp::Now();
-    }
-    int32_t frames = mFrameCount - ref->mParameters.mStartupFrame;
-    TimeDuration elapsedTime = TimeStamp::Now() - mDecodeStartTime;
-    if (!mFinished &&
-        (frames == ref->mParameters.mFramesToMeasure ||
-         elapsedTime >= ref->mParameters.mTimeout)) {
-      uint32_t decodeFps = frames / elapsedTime.ToSeconds();
-      MainThreadShutdown();
-      ref->Dispatch(NS_NewRunnableFunction([ref, decodeFps]() {
-        ref->ReturnResult(decodeFps);
-      }));
-    }
-  }));
-}
-
-void
-BenchmarkPlayback::Error(const MediaResult& aError)
-{
-  RefPtr<Benchmark> ref(mMainThreadState);
-  Dispatch(NS_NewRunnableFunction([this, ref]() {  MainThreadShutdown(); }));
+  mFrameCount += aResults.Length();
+  if (!mDecodeStartTime && mFrameCount >= ref->mParameters.mStartupFrame) {
+    mDecodeStartTime = Some(TimeStamp::Now());
+  }
+  TimeStamp now = TimeStamp::Now();
+  int32_t frames = mFrameCount - ref->mParameters.mStartupFrame;
+  TimeDuration elapsedTime = now - mDecodeStartTime.refOr(now);
+  if (!mFinished
+      && (((frames >= ref->mParameters.mFramesToMeasure) && frames > 0)
+          || elapsedTime >= ref->mParameters.mTimeout
+          || mDrained)) {
+    uint32_t decodeFps = frames > 0 && elapsedTime.ToSeconds() > 0
+      ? frames / elapsedTime.ToSeconds() : 0;
+    MainThreadShutdown();
+    ref->Dispatch(NS_NewRunnableFunction([ref, decodeFps]() {
+      ref->ReturnResult(decodeFps);
+    }));
+  }
 }
 
 void
 BenchmarkPlayback::InputExhausted()
 {
+  MOZ_ASSERT(OnThread());
+  if (mFinished) {
+    return;
+  }
   RefPtr<Benchmark> ref(mMainThreadState);
-  Dispatch(NS_NewRunnableFunction([this, ref]() {
-    MOZ_ASSERT(OnThread());
-    if (mFinished || mSampleIndex >= mSamples.Length()) {
-      return;
-    }
-    mDecoder->Input(mSamples[mSampleIndex]);
-    mSampleIndex++;
-    if (mSampleIndex == mSamples.Length()) {
-      if (ref->mParameters.mStopAtFrame) {
-        mSampleIndex = 0;
-      } else {
-        mDecoder->Drain();
-      }
-    }
-  }));
+  if (mSampleIndex >= mSamples.Length()) {
+    // Drain only after the final Decode promise has completed.
+    mDecoder->Drain()->Then(Thread(), __func__,
+      [ref, this](const MediaDataDecoder::DecodedData& aResults) {
+        mDrained = true;
+        Output(aResults);
+      },
+      [ref, this](const MediaResult& aError) { MainThreadShutdown(); });
+    return;
+  }
+  mDecoder->Decode(mSamples[mSampleIndex])
+    ->Then(Thread(), __func__,
+           [ref, this](const MediaDataDecoder::DecodedData& aResults) {
+             Output(aResults);
+             InputExhausted();
+           },
+           [ref, this](const MediaResult& aError) { MainThreadShutdown(); });
+  mSampleIndex++;
+  if (mSampleIndex == mSamples.Length() && ref->mParameters.mStopAtFrame) {
+    mSampleIndex = 0;
+  }
 }
 
-void
-BenchmarkPlayback::DrainComplete()
-{
-  RefPtr<Benchmark> ref(mMainThreadState);
-  Dispatch(NS_NewRunnableFunction([this, ref]() {
-    int32_t frames = mFrameCount - ref->mParameters.mStartupFrame;
-    TimeDuration elapsedTime = TimeStamp::Now() - mDecodeStartTime;
-    uint32_t decodeFps = frames / elapsedTime.ToSeconds();
-    MainThreadShutdown();
-    ref->Dispatch(NS_NewRunnableFunction([ref, decodeFps]() {
-      ref->ReturnResult(decodeFps);
-    }));
-  }));
-}
-
-bool
-BenchmarkPlayback::OnReaderTaskQueue()
-{
-  return OnThread();
-}
-
-}
+} // namespace mozilla

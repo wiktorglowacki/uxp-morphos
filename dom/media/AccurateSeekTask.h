@@ -10,6 +10,8 @@
 #include "MediaDecoderReader.h"
 #include "SeekJob.h"
 
+#include <functional>
+
 namespace mozilla {
 
 class AccurateSeekTask final : public SeekTask {
@@ -28,6 +30,15 @@ public:
 
   bool NeedToResetMDSM() const override;
 
+  // For a video-only seek (audio keeps playing): a function that returns the
+  // playback clock in microseconds, or a negative value while the media sink
+  // is not started. Called on the owner thread only; the caller keeps what
+  // the function refers to alive until Discard().
+  void SetPlaybackClock(std::function<int64_t()>&& aClock)
+  {
+    mPlaybackClock = Move(aClock);
+  }
+
 private:
   ~AccurateSeekTask();
 
@@ -38,6 +49,10 @@ private:
   nsresult DropAudioUpToSeekTarget(MediaData* aSample);
 
   nsresult DropVideoUpToSeekTarget(MediaData* aSample);
+
+  // The time video is dropped up to: the playback clock for a video-only seek
+  // of playing media, the seek target otherwise.
+  int64_t VideoDropTarget() const;
 
   void MaybeFinishSeek();
 
@@ -70,6 +85,8 @@ private:
   // the seek target, we will still have a frame that we can display as the
   // last frame in the media.
   RefPtr<MediaData> mFirstVideoFrameAfterSeek;
+
+  std::function<int64_t()> mPlaybackClock;
 
   /*
    * Track the current seek promise made by the reader.

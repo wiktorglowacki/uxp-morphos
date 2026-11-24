@@ -13,6 +13,7 @@
 #include "mozilla/layers/KnowsCompositor.h"
 
 #include <stdint.h>
+#include <cmath>
 
 #ifdef XP_WIN
 #include "mozilla/WindowsVersion.h"
@@ -55,6 +56,17 @@ AudioData::SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const
   return size;
 }
 
+static bool
+IsDataLoudnessHearable(const AudioDataValue aData)
+{
+  // Upstream (bug 1388660) asks whether 20 * log10(sample) > -100 dBFS: by the
+  // American SMPTE standard 0 dBu equals -20 dBFS and is still hearable, so a
+  // much smaller value is the threshold.  The same test in linear form, without
+  // a log10() per sample, and on the magnitude so that a negative sample counts
+  // too (log10 of a negative value is NaN upstream): 10^(-100/20) = 1e-5.
+  return std::fabs(AudioSampleToFloat(aData)) > 1e-5f;
+}
+
 bool
 AudioData::IsAudible() const
 {
@@ -64,7 +76,7 @@ AudioData::IsAudible() const
 
   for (uint32_t frame = 0; frame < mFrames; ++frame) {
     for (uint32_t channel = 0; channel < mChannels; ++channel) {
-      if (mAudioData[frame * mChannels + channel] != 0) {
+      if (IsDataLoudnessHearable(mAudioData[frame * mChannels + channel])) {
         return true;
       }
     }
@@ -148,6 +160,7 @@ VideoData::VideoData(int64_t aOffset,
   , mDisplay(aDisplay)
   , mFrameID(aFrameID)
   , mSentToCompositor(false)
+  , mNextKeyFrameTime(-1)
 {
   NS_ASSERTION(mDuration >= 0, "Frame must have non-negative duration.");
   mKeyframe = aKeyframe;

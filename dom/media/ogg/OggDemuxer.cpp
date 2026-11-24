@@ -9,6 +9,7 @@
 #include "OggDemuxer.h"
 #include "OggCodecState.h"
 #include "mozilla/Atomics.h"
+#include "mozilla/IntegerPrintfMacros.h"
 #include "mozilla/PodOperations.h"
 #include "mozilla/SharedThreadPool.h"
 #include "mozilla/TimeStamp.h"
@@ -339,7 +340,7 @@ OggDemuxer::ReadHeaders(TrackInfo::TrackType aType,
     DemuxUntilPacketAvailable(aType, aState);
     ogg_packet* packet = aState->PacketOut();
     if (!packet) {
-      OGG_DEBUG("Ran out of header packets early; deactivating stream %ld", aState->mSerial);
+      OGG_DEBUG("Ran out of header packets early; deactivating stream %" PRIu32, aState->mSerial);
       aState->Deactivate();
       return false;
     }
@@ -351,7 +352,7 @@ OggDemuxer::ReadHeaders(TrackInfo::TrackType aType,
     // Local OggCodecState needs to decode headers in order to process
     // packet granulepos -> time mappings, etc.
     if (!aState->DecodeHeader(packet)) {
-      OGG_DEBUG("Failed to decode ogg header packet; deactivating stream %ld", aState->mSerial);
+      OGG_DEBUG("Failed to decode ogg header packet; deactivating stream %" PRIu32, aState->mSerial);
       aState->Deactivate();
       return false;
     }
@@ -410,11 +411,14 @@ OggDemuxer::SetupTargetTheora(TheoraState* aTheoraState, OggHeaders& aHeaders)
     // Save header packets for the decoder
     if (!XiphHeadersToExtradata(mInfo.mVideo.mCodecSpecificConfig,
                                 aHeaders.mHeaders, aHeaders.mHeaderLens)) {
+      aTheoraState->Deactivate();
       return;
     }
 
     mTheoraState = aTheoraState;
     mTheoraSerial = aTheoraState->mSerial;
+  } else {
+    aTheoraState->Deactivate();
   }
 }
 
@@ -489,7 +493,7 @@ OggDemuxer::SetupTargetSkeleton()
     if (!HasAudio() && !HasVideo()) {
       // We have a skeleton track, but no audio or video, may as well disable
       // the skeleton, we can't do anything useful with this media.
-      OGG_DEBUG("Deactivating skeleton stream %ld", mSkeletonState->mSerial);
+      OGG_DEBUG("Deactivating skeleton stream %" PRIu32, mSkeletonState->mSerial);
       mSkeletonState->Deactivate();
     } else if (ReadHeaders(TrackInfo::kAudioTrack, mSkeletonState, headers) &&
                mSkeletonState->HasIndex()) {
@@ -1516,12 +1520,16 @@ OggTrackDemuxer::NextSample()
   if (mType == TrackInfo::kAudioTrack) {
     data->mTrackInfo = mParent->mSharedAudioTrackInfo;
   }
+  // The packet's time is relative to its own chained link; it plays after
+  // the links before it. Taken before ReadOggChain adds this link's length.
+  int64_t linkStart = mParent->mDecodedAudioDuration.ToMicroseconds();
   if (eos) {
     // We've encountered an end of bitstream packet; check for a chained
     // bitstream following this one.
     // This will also update mSharedAudioTrackInfo.
     mParent->ReadOggChain(TimeUnit::FromMicroseconds(data->GetEndTime()));
   }
+  data->mTime += linkStart;
   return data;
 }
 

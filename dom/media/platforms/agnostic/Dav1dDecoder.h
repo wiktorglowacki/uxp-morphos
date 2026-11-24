@@ -22,10 +22,10 @@ public:
   explicit Dav1dDecoder(const CreateDecoderParams& aParams);
 
   RefPtr<InitPromise> Init() override;
-  void Input(MediaRawData* aSample) override;
-  void Flush() override;
-  void Drain() override;
-  void Shutdown() override;
+  RefPtr<DecodePromise> Decode(MediaRawData* aSample) override;
+  RefPtr<FlushPromise> Flush() override;
+  RefPtr<DecodePromise> Drain() override;
+  RefPtr<ShutdownPromise> Shutdown() override;
   const char* GetDescriptionName() const override
   {
     return "dav1d (AV1) video decoder";
@@ -40,16 +40,14 @@ public:
 
 private:
   ~Dav1dDecoder();
-  void ProcessDecode(MediaRawData* aSample);
-  MediaResult DoDecode(MediaRawData* aSample);
-  MediaResult DrainOutput();
-  MediaResult OutputPicture(const Dav1dPicture& aPicture);
-  void ProcessDrain();
+  RefPtr<DecodePromise> ProcessDecode(MediaRawData* aSample);
+  MediaResult DoDecode(MediaRawData* aSample, DecodedData& aResults);
+  MediaResult DrainOutput(DecodedData& aResults);
+  MediaResult OutputPicture(const Dav1dPicture& aPicture, DecodedData& aResults);
+  RefPtr<DecodePromise> ProcessDrain();
 
   const RefPtr<layers::ImageContainer> mImageContainer;
   const RefPtr<TaskQueue> mTaskQueue;
-  MediaDataDecoderCallback* mCallback;
-  Atomic<bool> mIsFlushing;
 
   Dav1dContext* mDecoder;
 

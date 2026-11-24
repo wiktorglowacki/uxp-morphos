@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include "mozilla/Assertions.h"
+#include "mozilla/ErrorResult.h"
 #include "mozilla/FloatingPoint.h"
 #include "mozilla/PodOperations.h"
 
@@ -193,7 +194,7 @@ public:
       }
       for (uint32_t i = 0; i < aEvent.mCurveLength; ++i) {
         if (!IsValid(aEvent.mCurve[i])) {
-          aRv.Throw(NS_ERROR_DOM_SYNTAX_ERR);
+          aRv.template ThrowTypeError<MSG_NOT_FINITE>(NS_LITERAL_STRING("Curve element"));
           return false;
         }
       }
@@ -298,6 +299,28 @@ public:
     // This method should only be called if HasSimpleValue() returns true
     MOZ_ASSERT(HasSimpleValue());
     return mValue;
+  }
+
+  // A lone past SetValueAtTime or ramp holds its value until another event
+  // arrives. Fuzzy double-time equality stays on the exact-event path.
+  template<class TimeType>
+  bool GetConstantValue(TimeType aTime, float* aValue) const
+  {
+    if (mEvents.IsEmpty()) {
+      *aValue = mValue;
+      return true;
+    }
+    const AudioTimelineEvent& event = mEvents[0];
+    TimeType time = event.template Time<TimeType>();
+    if (mEvents.Length() != 1 ||
+        (event.mType != AudioTimelineEvent::SetValueAtTime &&
+         event.mType != AudioTimelineEvent::LinearRamp &&
+         event.mType != AudioTimelineEvent::ExponentialRamp) ||
+        aTime <= time || TimesEqual(aTime, time)) {
+      return false;
+    }
+    *aValue = event.mValue;
+    return true;
   }
 
   float Value() const

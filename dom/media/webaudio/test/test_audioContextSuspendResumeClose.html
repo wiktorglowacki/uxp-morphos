@@ -326,9 +326,9 @@ function testOfflineAudioContext() {
   var o = new OfflineAudioContext(1, 44100, 44100);
   is(o.state, "suspended", "OfflineAudioContext should start in suspended state.");
 
-  expectRejectedPromise(o, "suspend", "NotSupportedError");
+  is(typeof o.suspend, "undefined", "Offline suspend is not exposed");
   expectRejectedPromise(o, "resume", "NotSupportedError");
-  expectRejectedPromise(o, "close", "NotSupportedError");
+  is(typeof o.close, "undefined", "Offline close is not exposed");
 
   var previousState = o.state,
       finishedRendering = false;

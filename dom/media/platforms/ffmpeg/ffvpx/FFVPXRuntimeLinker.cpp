@@ -12,6 +12,7 @@
 
 #ifdef XP_DARWIN
 #include <dlfcn.h>
+#include <AvailabilityMacros.h>
 #endif
 
 // We use a known symbol located in lgpllibs to determine its location.
@@ -37,6 +38,12 @@ static void*
 MozAVLink(const char* aName)
 {
   void* lib = dlopen(aName, RTLD_NOW | RTLD_LOCAL);
+#if !defined(MAC_OS_X_VERSION_10_4) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_X_VERSION_10_4
+  if (!lib) {
+    // try loading it without RTLD_LOCAL, as this is known to not work on 10.3
+    lib = dlopen(aName, RTLD_NOW | RTLD_GLOBAL);
+  }
+#endif
   if (!lib) {
     FFMPEG_LOG("unable to load library %s: %s", aName, dlerror());
   }
@@ -67,6 +74,17 @@ FFVPXRuntimeLinker::Init()
   MOZ_ASSERT(NS_IsMainThread());
   sLinkStatus = LinkStatus_FAILED;
 
+#ifdef XP_MORPHOS
+  // MorphOS folds mozavutil/mozavcodec into the binary (see DSO-AUDIT.md
+  // section 4.11); FFmpegLibWrapper::Link() binds them statically, so there
+  // is no library to load.
+  if (sFFVPXLib.Link() == FFmpegLibWrapper::LinkResult::Success) {
+    sLinkStatus = LinkStatus_SUCCEEDED;
+    return true;
+  }
+  return false;
+#else
+  nsCOMPtr<nsIFile> rootDir;
   // We retrieve the path of the lgpllibs library as this is where mozavcodec
   // and mozavutil libs are located.
   char* lgpllibsname = PR_GetLibraryName(nullptr, "lgpllibs");
@@ -88,7 +106,6 @@ FFVPXRuntimeLinker::Init()
   }
   PR_Free(path);
 
-  nsCOMPtr<nsIFile> rootDir;
   if (NS_FAILED(xulFile->GetParent(getter_AddRefs(rootDir))) || !rootDir) {
     return false;
   }
@@ -115,6 +132,7 @@ FFVPXRuntimeLinker::Init()
     return true;
   }
   return false;
+#endif
 }
 
 /* static */ already_AddRefed<PlatformDecoderModule>

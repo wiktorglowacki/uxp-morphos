@@ -558,6 +558,11 @@ public:
 
   bool mSentToCompositor;
 
+  // Time in microseconds of the next key frame the demuxer knew of when the
+  // reader returned this frame, in the reader's time base (not adjusted for
+  // the start time); negative when unknown or when there is none.
+  int64_t mNextKeyFrameTime;
+
   VideoData(int64_t aOffset,
             int64_t aTime,
             int64_t aDuration,

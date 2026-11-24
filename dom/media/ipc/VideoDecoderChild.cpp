@@ -1,4 +1,5 @@
 /* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/* vim: set ts=8 sts=2 et sw=2 tw=99: */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -23,6 +24,8 @@ VideoDecoderChild::VideoDecoderChild()
   , mCanSend(false)
   , mInitialized(false)
   , mIsHardwareAccelerated(false)
+  , mConversion(MediaDataDecoder::ConversionRequired::kNeedNone)
+  , mNeedNewDecoder(false)
 {
 }
 
@@ -51,9 +54,7 @@ VideoDecoderChild::RecvOutput(const VideoDataIPDL& aData)
                                                        aData.base().keyframe(),
                                                        aData.base().timecode(),
                                                        IntRect());
-  if (mCallback) {
-    mCallback->Output(video);
-  }
+  mDecodedData.AppendElement(Move(video));
   return true;
 }
 
@@ -61,9 +62,8 @@ bool
 VideoDecoderChild::RecvInputExhausted()
 {
   AssertOnManagerThread();
-  if (mCallback) {
-    mCallback->InputExhausted();
-  }
+  mDecodePromise.ResolveIfExists(mDecodedData, __func__);
+  mDecodedData.Clear();
   return true;
 }
 
@@ -71,9 +71,8 @@ bool
 VideoDecoderChild::RecvDrainComplete()
 {
   AssertOnManagerThread();
-  if (mCallback) {
-    mCallback->DrainComplete();
-  }
+  mDrainPromise.ResolveIfExists(mDecodedData, __func__);
+  mDecodedData.Clear();
   return true;
 }
 
@@ -81,20 +80,24 @@ bool
 VideoDecoderChild::RecvError(const nsresult& aError)
 {
   AssertOnManagerThread();
-  if (mCallback) {
-    mCallback->Error(aError);
-  }
+  mDecodedData.Clear();
+  mDecodePromise.RejectIfExists(aError, __func__);
+  mDrainPromise.RejectIfExists(aError, __func__);
+  mFlushPromise.RejectIfExists(aError, __func__);
   return true;
 }
 
 bool
-VideoDecoderChild::RecvInitComplete(const bool& aHardware, const nsCString& aHardwareReason)
+VideoDecoderChild::RecvInitComplete(const bool& aHardware,
+                                    const nsCString& aHardwareReason,
+                                    const uint32_t& aConversion)
 {
   AssertOnManagerThread();
-  mInitPromise.Resolve(TrackInfo::kVideoTrack, __func__);
+  mInitPromise.ResolveIfExists(TrackInfo::kVideoTrack, __func__);
   mInitialized = true;
   mIsHardwareAccelerated = aHardware;
   mHardwareAcceleratedReason = aHardwareReason;
+  mConversion = static_cast<MediaDataDecoder::ConversionRequired>(aConversion);
   return true;
 }
 
@@ -102,7 +105,15 @@ bool
 VideoDecoderChild::RecvInitFailed(const nsresult& aReason)
 {
   AssertOnManagerThread();
-  mInitPromise.Reject(aReason, __func__);
+  mInitPromise.RejectIfExists(aReason, __func__);
+  return true;
+}
+
+bool
+VideoDecoderChild::RecvFlushComplete()
+{
+  AssertOnManagerThread();
+  mFlushPromise.ResolveIfExists(true, __func__);
   return true;
 }
 
@@ -114,10 +125,20 @@ VideoDecoderChild::ActorDestroy(ActorDestroyReason aWhy)
     // it'll be safe for MediaFormatReader to recreate decoders
     RefPtr<VideoDecoderChild> ref = this;
     GetManager()->RunWhenRecreated(NS_NewRunnableFunction([=]() {
-      if (ref->mInitialized && ref->mCallback) {
-        ref->mCallback->Error(NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER);
+      if (ref->mInitialized) {
+        mDecodedData.Clear();
+        mDecodePromise.RejectIfExists(NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER,
+                                      __func__);
+        mDrainPromise.RejectIfExists(NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER,
+                                     __func__);
+        mFlushPromise.RejectIfExists(NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER,
+                                     __func__);
+        // Make sure the next request will be rejected accordingly if ever
+        // called.
+        mNeedNewDecoder = true;
       } else {
-        ref->mInitPromise.RejectIfExists(NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER, __func__);
+        ref->mInitPromise.RejectIfExists(NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER,
+                                         __func__);
       }
     }));
   }
@@ -125,8 +146,7 @@ VideoDecoderChild::ActorDestroy(ActorDestroyReason aWhy)
 }
 
 void
-VideoDecoderChild::InitIPDL(MediaDataDecoderCallback* aCallback,
-                            const VideoInfo& aVideoInfo,
+VideoDecoderChild::InitIPDL(const VideoInfo& aVideoInfo,
                             const layers::TextureFactoryIdentifier& aIdentifier)
 {
   RefPtr<VideoDecoderManagerChild> manager = VideoDecoderManagerChild::GetSingleton();
@@ -140,7 +160,6 @@ VideoDecoderChild::InitIPDL(MediaDataDecoderCallback* aCallback,
   }
 
   mIPDLSelfRef = this;
-  mCallback = aCallback;
   mVideoInfo = aVideoInfo;
   mIdentifier = aIdentifier;
   if (manager->SendPVideoDecoderConstructor(this)) {
@@ -181,12 +200,20 @@ VideoDecoderChild::Init()
   return mInitPromise.Ensure(__func__);
 }
 
-void
-VideoDecoderChild::Input(MediaRawData* aSample)
+RefPtr<MediaDataDecoder::DecodePromise>
+VideoDecoderChild::Decode(MediaRawData* aSample)
 {
   AssertOnManagerThread();
+
+  if (mNeedNewDecoder) {
+    return MediaDataDecoder::DecodePromise::CreateAndReject(
+      NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER, __func__);
+  }
   if (!mCanSend) {
-    return;
+    // We're here if the IPC channel has died but we're still waiting for the
+    // RunWhenRecreated task to complete. The decode promise will be rejected
+    // when that task is run.
+    return mDecodePromise.Ensure(__func__);
   }
 
   // TODO: It would be nice to add an allocator method to
@@ -194,8 +221,8 @@ VideoDecoderChild::Input(MediaRawData* aSample)
   // into shmem rather than requiring a copy here.
   Shmem buffer;
   if (!AllocShmem(aSample->Size(), Shmem::SharedMemory::TYPE_BASIC, &buffer)) {
-    mCallback->Error(NS_ERROR_DOM_MEDIA_DECODE_ERR);
-    return;
+    return MediaDataDecoder::DecodePromise::CreateAndReject(
+      NS_ERROR_DOM_MEDIA_DECODE_ERR, __func__);
   }
 
   memcpy(buffer.get<uint8_t>(), aSample->Data(), aSample->Size());
@@ -208,24 +235,37 @@ VideoDecoderChild::Input(MediaRawData* aSample)
                                         aSample->mKeyframe),
                           buffer);
   SendInput(sample);
+  return mDecodePromise.Ensure(__func__);
 }
 
-void
+RefPtr<MediaDataDecoder::FlushPromise>
 VideoDecoderChild::Flush()
 {
   AssertOnManagerThread();
+  mDecodePromise.RejectIfExists(NS_ERROR_DOM_MEDIA_CANCELED, __func__);
+  mDrainPromise.RejectIfExists(NS_ERROR_DOM_MEDIA_CANCELED, __func__);
+  if (mNeedNewDecoder) {
+    return MediaDataDecoder::FlushPromise::CreateAndReject(
+      NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER, __func__);
+  }
   if (mCanSend) {
     SendFlush();
   }
+  return mFlushPromise.Ensure(__func__);
 }
 
-void
+RefPtr<MediaDataDecoder::DecodePromise>
 VideoDecoderChild::Drain()
 {
   AssertOnManagerThread();
+  if (mNeedNewDecoder) {
+    return MediaDataDecoder::DecodePromise::CreateAndReject(
+      NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER, __func__);
+  }
   if (mCanSend) {
     SendDrain();
   }
+  return mDrainPromise.Ensure(__func__);
 }
 
 void
@@ -237,7 +277,6 @@ VideoDecoderChild::Shutdown()
     SendShutdown();
   }
   mInitialized = false;
-  mCallback = nullptr;
 }
 
 bool
@@ -256,8 +295,14 @@ VideoDecoderChild::SetSeekThreshold(const media::TimeUnit& aTime)
   }
 }
 
+MediaDataDecoder::ConversionRequired
+VideoDecoderChild::NeedsConversion() const
+{
+  return mConversion;
+}
+
 void
-VideoDecoderChild::AssertOnManagerThread()
+VideoDecoderChild::AssertOnManagerThread() const
 {
   MOZ_ASSERT(NS_GetCurrentThread() == mThread);
 }

@@ -13,6 +13,8 @@
 #include "blink/Biquad.h"
 #include "mozilla/UniquePtr.h"
 #include "AudioParamTimeline.h"
+#include "mozilla/FloatingPoint.h"
+#include <string.h>
 
 namespace mozilla {
 namespace dom {
@@ -102,7 +104,10 @@ public:
   void SetInt32Parameter(uint32_t aIndex, int32_t aValue) override
   {
     switch (aIndex) {
-    case TYPE: mType = static_cast<BiquadFilterType>(aValue); break;
+    case TYPE:
+      mType = static_cast<BiquadFilterType>(aValue);
+      mBiquadParametersValid = false;
+      break;
     default:
       NS_ERROR("Bad BiquadFilterNode Int32Parameter");
     }
@@ -154,6 +159,7 @@ public:
       if (!hasTail) {
         if (!mBiquads.IsEmpty()) {
           mBiquads.Clear();
+          mBiquadParametersValid = false;
           aStream->ScheduleCheckForInactive();
 
           RefPtr<PlayingRefChangeHandler> refchanged =
@@ -181,6 +187,7 @@ public:
 
       // Adjust the number of biquads based on the number of channels
       mBiquads.SetLength(aInput.ChannelCount());
+      mBiquadParametersValid = false;
     }
 
     uint32_t numberOfChannels = mBiquads.Length();
@@ -193,6 +200,10 @@ public:
     double gain = mGain.GetValueAtTime(pos);
     double detune = mDetune.GetValueAtTime(pos);
 
+    const double parameters[4] = {freq, q, gain, detune};
+    const bool updateParameters = !mBiquadParametersValid ||
+      memcmp(mLastBiquadParameters, parameters, sizeof(parameters)) != 0;
+
     for (uint32_t i = 0; i < numberOfChannels; ++i) {
       const float* input;
       if (aInput.IsNull()) {
@@ -204,11 +215,23 @@ public:
           input = alignedInputBuffer;
         }
       }
-      SetParamsOnBiquad(mBiquads[i], aStream->SampleRate(), mType, freq, q, gain, detune);
+      if (updateParameters) {
+        SetParamsOnBiquad(mBiquads[i], aStream->SampleRate(), mType, freq, q, gain, detune);
+      }
 
       mBiquads[i].process(input,
                           aOutput->ChannelFloatsForWrite(i),
                           aInput.GetDuration());
+    }
+
+    if (updateParameters) {
+      mBiquadParametersValid =
+        mType >= BiquadFilterType::Lowpass && mType <= BiquadFilterType::Allpass &&
+        mozilla::IsFinite(freq) && mozilla::IsFinite(q) &&
+        mozilla::IsFinite(gain) && mozilla::IsFinite(detune);
+      if (mBiquadParametersValid) {
+        memcpy(mLastBiquadParameters, parameters, sizeof(parameters));
+      }
     }
   }
 
@@ -240,6 +263,8 @@ private:
   AudioParamTimeline mQ;
   AudioParamTimeline mGain;
   nsTArray<WebCore::Biquad> mBiquads;
+  double mLastBiquadParameters[4];
+  bool mBiquadParametersValid = false;
   uint64_t mWindowID;
 };
 

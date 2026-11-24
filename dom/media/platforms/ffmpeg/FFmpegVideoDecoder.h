@@ -28,10 +28,10 @@ class FFmpegVideoDecoder<LIBAV_VER> : public FFmpegDataDecoder<LIBAV_VER>
 
 public:
   FFmpegVideoDecoder(FFmpegLibWrapper* aLib, TaskQueue* aTaskQueue,
-                     MediaDataDecoderCallback* aCallback,
                      const VideoInfo& aConfig,
                      KnowsCompositor* aAllocator,
-                     ImageContainer* aImageContainer);
+                     ImageContainer* aImageContainer,
+                     bool aLowLatency);
   virtual ~FFmpegVideoDecoder();
 
   RefPtr<InitPromise> Init() override;
@@ -44,15 +44,22 @@ public:
     return "ffmpeg video decoder";
 #endif
   }
+  ConversionRequired NeedsConversion() const override
+  {
+    return ConversionRequired::kNeedAVCC;
+  }
   static AVCodecID GetCodecId(const nsACString& aMimeType);
 
 private:
-  MediaResult DoDecode(MediaRawData* aSample) override;
-  MediaResult DoDecode(MediaRawData* aSample, bool* aGotFrame);
-  MediaResult DoDecode(MediaRawData* aSample, uint8_t* aData, int aSize, bool* aGotFrame);
-  MediaResult CreateImage(int64_t aOffset, int64_t aPts, int64_t aDuration);
-  void ProcessDrain() override;
-  void ProcessFlush() override;
+  RefPtr<DecodePromise> ProcessDecode(MediaRawData* aSample) override;
+  RefPtr<DecodePromise> ProcessDrain() override;
+  RefPtr<FlushPromise> ProcessFlush() override;
+  MediaResult DoDecode(MediaRawData* aSample, bool* aGotFrame,
+                       DecodedData& aResults);
+  MediaResult DoDecode(MediaRawData* aSample, uint8_t* aData, int aSize,
+                       bool* aGotFrame, DecodedData& aResults);
+  MediaResult CreateImage(int64_t aOffset, int64_t aPts, int64_t aDuration,
+                          DecodedData& aResults);
   void OutputDelayedFrames();
 
   /**
@@ -87,6 +94,8 @@ private:
 
   PtsCorrectionContext mPtsContext;
   int64_t mLastInputDts;
+  const bool mLowLatency;
+  bool mDrainComplete = false;
 
   class DurationMap {
   public:

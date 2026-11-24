@@ -16,6 +16,88 @@
   #include <mach-o/dyld.h>
 #endif /* XP_DARWIN */
 
+#ifdef XP_MORPHOS
+/* MorphOS has no loadable POSIX DSOs: libmozavutil/libmozavcodec are folded
+ * into the binary (see DSO-AUDIT.md section 4.11) and the entry points are
+ * bound directly instead of being resolved from a loaded library.  Only the
+ * functions this ffvpx provides are reachable; the FFmpeg 58-era names stay
+ * null, exactly as the dynamic loader would leave them. */
+#include <string.h>
+
+extern "C" {
+unsigned avcodec_version(void);
+AVCodecContext* avcodec_alloc_context3(const AVCodec* codec);
+int avcodec_close(AVCodecContext* avctx);
+AVCodec* avcodec_find_decoder(int id);
+void avcodec_flush_buffers(AVCodecContext* avctx);
+int avcodec_open2(AVCodecContext* avctx, const AVCodec* codec,
+                  AVDictionary** options);
+void av_init_packet(AVPacket* pkt);
+AVCodecParserContext* av_parser_init(int codec_id);
+void av_parser_close(AVCodecParserContext* s);
+int av_parser_parse2(AVCodecParserContext* s, AVCodecContext* avctx,
+                     uint8_t** poutbuf, int* poutbuf_size,
+                     const uint8_t* buf, int buf_size, int64_t pts,
+                     int64_t dts, int64_t pos);
+int avcodec_send_packet(AVCodecContext* avctx, const AVPacket* avpkt);
+int avcodec_receive_frame(AVCodecContext* avctx, AVFrame* frame);
+AVPacket* av_packet_alloc(void);
+void av_packet_free(AVPacket** pkt);
+void av_log_set_level(int level);
+void* av_malloc(size_t size);
+void av_freep(void* ptr);
+AVFrame* av_frame_alloc(void);
+void av_frame_free(AVFrame** frame);
+void av_frame_unref(AVFrame* frame);
+}
+
+namespace {
+
+struct StaticAVSymbol
+{
+  const char* name;
+  PRFuncPtr addr;
+};
+
+const StaticAVSymbol gStaticAVSymbols[] = {
+  { "avcodec_version", (PRFuncPtr)&::avcodec_version },
+  { "avcodec_alloc_context3", (PRFuncPtr)&::avcodec_alloc_context3 },
+  { "avcodec_close", (PRFuncPtr)&::avcodec_close },
+  { "avcodec_find_decoder", (PRFuncPtr)&::avcodec_find_decoder },
+  { "avcodec_flush_buffers", (PRFuncPtr)&::avcodec_flush_buffers },
+  { "avcodec_open2", (PRFuncPtr)&::avcodec_open2 },
+  { "av_init_packet", (PRFuncPtr)&::av_init_packet },
+  { "av_parser_init", (PRFuncPtr)&::av_parser_init },
+  { "av_parser_close", (PRFuncPtr)&::av_parser_close },
+  { "av_parser_parse2", (PRFuncPtr)&::av_parser_parse2 },
+  { "avcodec_send_packet", (PRFuncPtr)&::avcodec_send_packet },
+  { "avcodec_receive_frame", (PRFuncPtr)&::avcodec_receive_frame },
+  { "av_packet_alloc", (PRFuncPtr)&::av_packet_alloc },
+  { "av_packet_free", (PRFuncPtr)&::av_packet_free },
+  { "av_log_set_level", (PRFuncPtr)&::av_log_set_level },
+  { "av_malloc", (PRFuncPtr)&::av_malloc },
+  { "av_freep", (PRFuncPtr)&::av_freep },
+  { "av_frame_alloc", (PRFuncPtr)&::av_frame_alloc },
+  { "av_frame_free", (PRFuncPtr)&::av_frame_free },
+  { "av_frame_unref", (PRFuncPtr)&::av_frame_unref },
+  { "av_tx_init", (PRFuncPtr)&::av_tx_init },
+  { "av_tx_uninit", (PRFuncPtr)&::av_tx_uninit },
+};
+
+PRFuncPtr
+MozAVSymbol(const char* aName)
+{
+  for (const StaticAVSymbol& sym : gStaticAVSymbols) {
+    if (strcmp(sym.name, aName) == 0) {
+      return sym.addr;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+#endif /* XP_MORPHOS */
+
 #define AV_LOG_WARNING 24
 
 namespace mozilla
@@ -34,17 +116,21 @@ FFmpegLibWrapper::~FFmpegLibWrapper()
 FFmpegLibWrapper::LinkResult
 FFmpegLibWrapper::Link()
 {
+#ifndef XP_MORPHOS
   if (!mAVCodecLib || !mAVUtilLib) {
     Unlink();
     return LinkResult::NoProvidedLib;
   }
+#endif
 
   avcodec_version =
-  #ifdef XP_DARWIN
+#ifdef XP_MORPHOS
+    (decltype(avcodec_version))MozAVSymbol("avcodec_version");
+#elif defined(XP_DARWIN)
     (decltype(avcodec_version))dlsym(mAVCodecLib, "avcodec_version");
-  #else
+#else
     (decltype(avcodec_version))PR_FindSymbol(mAVCodecLib, "avcodec_version");
-  #endif
+#endif
   if (!avcodec_version) {
     Unlink();
     return LinkResult::NoAVCodecVersion;
@@ -95,6 +181,15 @@ FFmpegLibWrapper::Link()
     }                                                                          \
   } else {                                                                     \
     func = (typeof(func))nullptr;                                              \
+  }
+#elif defined(XP_MORPHOS)
+#define AV_FUNC_OPTION(func, ver)                                              \
+  if ((ver) & version) {                                                       \
+    if (!(func = (decltype(func))MozAVSymbol(#func))) {                        \
+      FFMPEG_LOG("Couldn't load function " #func);                             \
+    }                                                                          \
+  } else {                                                                     \
+    func = (decltype(func))nullptr;                                            \
   }
 #else
 #define AV_FUNC_OPTION(func, ver)                                              \

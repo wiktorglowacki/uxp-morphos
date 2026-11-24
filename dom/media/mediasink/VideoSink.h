@@ -151,6 +151,16 @@ private:
   // otherwise A/V sync will be ruined! *Only* make this non-zero for
   // testing purposes.
   const uint32_t mMinVideoQueueSize;
+
+  // MorphOS show-late-frames: the frame ID (MDSM numbers them from 1) of the
+  // frame kept on screen although every queued frame was late; 0 = none.
+  // It is counted dropped, not presented, when it leaves the queue.
+  int32_t mLateKeptFrameID;
+  bool IsLateKept(MediaData* aFrame) const
+  {
+    return mLateKeptFrameID &&
+           aFrame->As<VideoData>()->mFrameID == mLateKeptFrameID;
+  }
 };
 
 } // namespace media

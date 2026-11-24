@@ -6,9 +6,14 @@
 #include "VideoFrameContainer.h"
 
 #include "mozilla/dom/HTMLMediaElement.h"
+#include "mozilla/Preferences.h"
 #include "nsIFrame.h"
 #include "nsDisplayList.h"
 #include "nsSVGEffects.h"
+#ifdef XP_MORPHOS
+// The video overlay plane belongs to the MorphOS widget (OverlayPushFrame).
+#include "../../widget/morphos/nsWindow.h"
+#endif
 
 using namespace mozilla::layers;
 
@@ -23,6 +28,7 @@ VideoFrameContainer::VideoFrameContainer(dom::HTMLMediaElement* aElement,
     mBlackImage(nullptr),
     mFrameID(0),
     mIntrinsicSizeChanged(false), mImageSizeChanged(false),
+    mFrameChanged(false), mInvalidatePending(false),
     mPendingPrincipalHandle(PRINCIPAL_HANDLE_NONE), mFrameIDForPendingPrincipalHandle(0)
 {
   NS_ASSERTION(aElement, "aElement must not be null");
@@ -74,22 +80,32 @@ SetImageToBlackPixel(PlanarYCbCrImage* aImage)
   return aImage->CopyData(data);
 }
 
-class VideoFrameContainerInvalidateRunnable : public Runnable {
-public:
-  explicit VideoFrameContainerInvalidateRunnable(VideoFrameContainer* aVideoFrameContainer)
-    : mVideoFrameContainer(aVideoFrameContainer)
-  {}
-  NS_IMETHOD Run()
-  {
-    MOZ_ASSERT(NS_IsMainThread());
+void VideoFrameContainer::FrameChangedLocked(uint32_t aDelayMs)
+{
+  mMutex.AssertCurrentThreadOwns();
 
-    mVideoFrameContainer->Invalidate();
-
-    return NS_OK;
+  mFrameChanged = true;
+  if (mInvalidatePending) {
+    return;
   }
-private:
-  RefPtr<VideoFrameContainer> mVideoFrameContainer;
-};
+  mInvalidatePending = true;
+  RefPtr<VideoFrameContainer> self = this;
+  nsCOMPtr<nsIRunnable> event = NS_NewRunnableFunction([self]() {
+    {
+      MutexAutoLock lock(self->mMutex);
+      self->mInvalidatePending = false;
+    }
+    self->Invalidate();
+  });
+  nsresult rv = aDelayMs
+    ? NS_DelayedDispatchToCurrentThread(event.forget(), aDelayMs)
+    : NS_DispatchToMainThread(event.forget());
+  if (NS_FAILED(rv)) {
+    // No runnable will clear the flag (the timer for the delayed one could not
+    // be set up): let the next frame try again instead of never repainting.
+    mInvalidatePending = false;
+  }
+}
 
 void VideoFrameContainer::SetCurrentFrames(const VideoSegment& aSegment)
 {
@@ -170,9 +186,9 @@ void VideoFrameContainer::SetCurrentFrames(const VideoSegment& aSegment)
   }
 
   SetCurrentFramesLocked(mLastPlayedVideoFrame.GetIntrinsicSize(), images);
-  nsCOMPtr<nsIRunnable> event =
-    new VideoFrameContainerInvalidateRunnable(this);
-  NS_DispatchToMainThread(event.forget());
+  // A stream has no position update to repaint it: every batch of new frames
+  // invalidates, whatever the front image is.
+  FrameChangedLocked();
 
   images.ClearAndRetainStorage();
 }
@@ -244,6 +260,19 @@ void VideoFrameContainer::SetCurrentFramesLocked(const gfx::IntSize& aIntrinsicS
     }));
   }
 
+  // Without a compositor a paint shows the front image, and nothing but the
+  // main thread can start a paint.  The decoder's only regular Invalidate() is
+  // the playback position update, 40 ms after the previous one at best, which
+  // is fewer paints than a 30 fps video has frames.  So ask for a repaint
+  // whenever the front image is replaced.  An asynchronous container hands
+  // its frames to the compositor by itself.
+  bool frontChanged = aImages.IsEmpty()
+    ? !oldImages.IsEmpty()
+    : (oldImages.IsEmpty() || oldImages[0].mImage != aImages[0].mImage);
+  if (frontChanged && !mImageContainer->IsAsync()) {
+    FrameChangedLocked();
+  }
+
   if (aImages.IsEmpty()) {
     mImageContainer->ClearAllImages();
   } else {
@@ -266,6 +295,9 @@ void VideoFrameContainer::ClearCurrentFrame()
 
   mImageContainer->ClearAllImages();
   mImageContainer->ClearCachedResources();
+  if (!kungFuDeathGrip.IsEmpty() && !mImageContainer->IsAsync()) {
+    FrameChangedLocked();
+  }
 }
 
 void VideoFrameContainer::ClearFutureFrames()
@@ -311,8 +343,20 @@ void VideoFrameContainer::InvalidateWithFlags(uint32_t aFlags)
     return;
   }
 
+  // Safety valve for a slow machine: at most one repaint for a changed frame
+  // per this many milliseconds.  0 (the default) is off.
+  static bool sPrefCached = false;
+  static uint32_t sMinRepaintMs = 0;
+  if (!sPrefCached) {
+    sPrefCached = true;
+    Preferences::AddUintVarCache(&sMinRepaintMs,
+                                 "media.morphos.min-repaint-interval-ms", 0);
+  }
+
   nsIFrame* frame = mElement->GetPrimaryFrame();
   bool invalidateFrame = false;
+  bool frameChanged = false;
+  bool intrinsicSizeChanged = false;
 
   {
     MutexAutoLock lock(mMutex);
@@ -320,8 +364,35 @@ void VideoFrameContainer::InvalidateWithFlags(uint32_t aFlags)
     // Get mImageContainerSizeChanged while holding the lock.
     invalidateFrame = mImageSizeChanged;
     mImageSizeChanged = false;
+    frameChanged = mFrameChanged;
+    mFrameChanged = false;
+    // The paint picks the image by time stamp (bug 1374548), so the picture
+    // to show can change by time alone, with the list and its front as they
+    // were: a later entry has become due.  That is a changed frame too, and
+    // it goes through the interval below like any other.  (Lock order mMutex
+    // -> ImageContainer monitor, as everywhere in this file.)
+    if (!frameChanged && mImageContainer && !mImageContainer->IsAsync() &&
+        !mImageContainer->IsDueImagePainted()) {
+      frameChanged = true;
+    }
+    if (frameChanged && sMinRepaintMs && !invalidateFrame &&
+        !(aFlags & INVALIDATE_FORCE)) {
+      TimeStamp now = TimeStamp::Now();
+      double since = mLastFrameInvalidate.IsNull()
+        ? double(sMinRepaintMs)
+        : (now - mLastFrameInvalidate).ToMilliseconds();
+      if (since < double(sMinRepaintMs)) {
+        // Too soon.  Keep the change and come back when the interval is over;
+        // frames set in the meantime ride on the same pending runnable.
+        frameChanged = false;
+        FrameChangedLocked(uint32_t(double(sMinRepaintMs) - since) + 1);
+      } else {
+        mLastFrameInvalidate = now;
+      }
+    }
 
     if (mIntrinsicSizeChanged) {
+      intrinsicSizeChanged = true;
       mElement->UpdateMediaSize(mIntrinsicSize);
       mIntrinsicSizeChanged = false;
 
@@ -338,11 +409,33 @@ void VideoFrameContainer::InvalidateWithFlags(uint32_t aFlags)
   bool asyncInvalidate = mImageContainer &&
                          mImageContainer->IsAsync() &&
                          !(aFlags & INVALIDATE_FORCE);
+  // Callers invalidate on a schedule of their own (the playback position
+  // update), not because there is a new picture.  When this container is the
+  // one that announces new pictures (FrameChangedLocked), a call that finds
+  // the front image unchanged would only paint the same frame again.
+  // (frameChanged includes "the frame that is due now is not the one painted
+  // last", see above.)
+  bool samePicture = !frameChanged && !(aFlags & INVALIDATE_FORCE) &&
+                     mImageContainer && !mImageContainer->IsAsync();
 
   if (frame) {
     if (invalidateFrame) {
       frame->InvalidateFrame();
-    } else {
+    } else if (!samePicture) {
+#ifdef XP_MORPHOS
+      /* Only the picture changed and the overlay plane already shows this
+       * video: the new picture goes straight to the plane, and the window is
+       * not painted for it.  A forced invalidate, a size change, a seek or a
+       * hidden document take the paint path, and so does every frame the
+       * widget declines (OverlayPushFrame). */
+      nsIWidget* widget =
+        !(aFlags & INVALIDATE_FORCE) && !intrinsicSizeChanged &&
+        mImageContainer && !mImageContainer->IsAsync() &&
+        !mElement->Seeking() && !mElement->OwnerDoc()->Hidden() ?
+          frame->GetNearestWidget() : nullptr;
+      if (!widget ||
+          !static_cast<nsWindow*>(widget)->OverlayPushFrame(mImageContainer))
+#endif
       frame->InvalidateLayer(nsDisplayItem::TYPE_VIDEO, nullptr, nullptr,
                              asyncInvalidate ? nsIFrame::UPDATE_IS_ASYNC : 0);
     }

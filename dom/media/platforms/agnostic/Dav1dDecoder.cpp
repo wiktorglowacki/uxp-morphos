@@ -9,7 +9,7 @@
 #include "dav1d/dav1d.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/PodOperations.h"
-#include "mozilla/SyncRunnable.h"
+#include "mozilla/TaskQueue.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/UniquePtrExtensions.h"
 #include "nsError.h"
@@ -30,8 +30,6 @@ using namespace layers;
 Dav1dDecoder::Dav1dDecoder(const CreateDecoderParams& aParams)
   : mImageContainer(aParams.mImageContainer)
   , mTaskQueue(aParams.mTaskQueue)
-  , mCallback(aParams.mCallback)
-  , mIsFlushing(false)
   , mDecoder(nullptr)
   , mInfo(aParams.VideoConfig())
 {
@@ -41,12 +39,14 @@ Dav1dDecoder::~Dav1dDecoder()
 {
 }
 
-void
+RefPtr<ShutdownPromise>
 Dav1dDecoder::Shutdown()
 {
-  if (mDecoder) {
-    dav1d_close(&mDecoder);
-  }
+  RefPtr<Dav1dDecoder> self = this;
+  return InvokeAsync(mTaskQueue, __func__, [self, this]() {
+    if (mDecoder) { dav1d_close(&mDecoder); }
+    return ShutdownPromise::CreateAndResolve(true, __func__);
+  });
 }
 
 RefPtr<MediaDataDecoder::InitPromise>
@@ -71,18 +71,14 @@ Dav1dDecoder::Init()
   return InitPromise::CreateAndResolve(TrackInfo::kVideoTrack, __func__);
 }
 
-void
+RefPtr<MediaDataDecoder::FlushPromise>
 Dav1dDecoder::Flush()
 {
-  MOZ_ASSERT(mCallback->OnReaderTaskQueue());
-  mIsFlushing = true;
-  nsCOMPtr<nsIRunnable> r = NS_NewRunnableFunction([this] () {
-    if (mDecoder) {
-      dav1d_flush(mDecoder);
-    }
+  RefPtr<Dav1dDecoder> self = this;
+  return InvokeAsync(mTaskQueue, __func__, [self, this]() {
+    if (mDecoder) { dav1d_flush(mDecoder); }
+    return FlushPromise::CreateAndResolve(true, __func__);
   });
-  SyncRunnable::DispatchToThread(mTaskQueue, r);
-  mIsFlushing = false;
 }
 
 static bool
@@ -112,7 +108,7 @@ DownshiftPlane(uint8_t* aDst, int aDstStride, const uint8_t* aSrc,
 }
 
 MediaResult
-Dav1dDecoder::OutputPicture(const Dav1dPicture& aPicture)
+Dav1dDecoder::OutputPicture(const Dav1dPicture& aPicture, DecodedData& aResults)
 {
   const int width = aPicture.p.w;
   const int height = aPicture.p.h;
@@ -240,12 +236,12 @@ Dav1dDecoder::OutputPicture(const Dav1dPicture& aPicture)
         mInfo.mImage.width, mInfo.mImage.height);
     return MediaResult(NS_ERROR_OUT_OF_MEMORY, __func__);
   }
-  mCallback->Output(v);
+  aResults.AppendElement(Move(v));
   return NS_OK;
 }
 
 MediaResult
-Dav1dDecoder::DrainOutput()
+Dav1dDecoder::DrainOutput(DecodedData& aResults)
 {
   while (true) {
     Dav1dPicture picture;
@@ -260,7 +256,7 @@ Dav1dDecoder::DrainOutput()
                                        res));
     }
 
-    MediaResult rv = OutputPicture(picture);
+    MediaResult rv = OutputPicture(picture, aResults);
     dav1d_picture_unref(&picture);
     if (NS_FAILED(rv)) {
       return rv;
@@ -269,7 +265,7 @@ Dav1dDecoder::DrainOutput()
 }
 
 MediaResult
-Dav1dDecoder::DoDecode(MediaRawData* aSample)
+Dav1dDecoder::DoDecode(MediaRawData* aSample, DecodedData& aResults)
 {
   MOZ_ASSERT(mTaskQueue->IsCurrentThreadIn());
 
@@ -289,7 +285,7 @@ Dav1dDecoder::DoDecode(MediaRawData* aSample)
   while (data.sz) {
     const int res = dav1d_send_data(mDecoder, &data);
     if (res == DAV1D_ERR(EAGAIN)) {
-      MediaResult rv = DrainOutput();
+      MediaResult rv = DrainOutput(aResults);
       if (NS_FAILED(rv)) {
         dav1d_data_unref(&data);
         return rv;
@@ -305,49 +301,44 @@ Dav1dDecoder::DoDecode(MediaRawData* aSample)
   }
 
   dav1d_data_unref(&data);
-  return DrainOutput();
+  return DrainOutput(aResults);
 }
 
-void
+RefPtr<MediaDataDecoder::DecodePromise>
 Dav1dDecoder::ProcessDecode(MediaRawData* aSample)
 {
   MOZ_ASSERT(mTaskQueue->IsCurrentThreadIn());
-  if (mIsFlushing) {
-    return;
-  }
-  MediaResult rv = DoDecode(aSample);
+  DecodedData results;
+  MediaResult rv = DoDecode(aSample, results);
   if (NS_FAILED(rv)) {
-    mCallback->Error(rv);
-  } else {
-    mCallback->InputExhausted();
+    return DecodePromise::CreateAndReject(rv, __func__);
   }
+  return DecodePromise::CreateAndResolve(Move(results), __func__);
 }
 
-void
-Dav1dDecoder::Input(MediaRawData* aSample)
+RefPtr<MediaDataDecoder::DecodePromise>
+Dav1dDecoder::Decode(MediaRawData* aSample)
 {
-  MOZ_ASSERT(mCallback->OnReaderTaskQueue());
-  mTaskQueue->Dispatch(NewRunnableMethod<RefPtr<MediaRawData>>(
-                       this, &Dav1dDecoder::ProcessDecode, aSample));
+  return InvokeAsync<MediaRawData*>(mTaskQueue, this, __func__,
+                                    &Dav1dDecoder::ProcessDecode, aSample);
 }
 
-void
+RefPtr<MediaDataDecoder::DecodePromise>
 Dav1dDecoder::ProcessDrain()
 {
   MOZ_ASSERT(mTaskQueue->IsCurrentThreadIn());
-  MediaResult rv = DrainOutput();
+  DecodedData results;
+  MediaResult rv = DrainOutput(results);
   if (NS_FAILED(rv)) {
-    mCallback->Error(rv);
-  } else {
-    mCallback->DrainComplete();
+    return DecodePromise::CreateAndReject(rv, __func__);
   }
+  return DecodePromise::CreateAndResolve(Move(results), __func__);
 }
 
-void
+RefPtr<MediaDataDecoder::DecodePromise>
 Dav1dDecoder::Drain()
 {
-  MOZ_ASSERT(mCallback->OnReaderTaskQueue());
-  mTaskQueue->Dispatch(NewRunnableMethod(this, &Dav1dDecoder::ProcessDrain));
+  return InvokeAsync(mTaskQueue, this, __func__, &Dav1dDecoder::ProcessDrain);
 }
 
 /* static */

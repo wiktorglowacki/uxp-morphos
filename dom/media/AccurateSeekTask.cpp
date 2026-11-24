@@ -66,6 +66,10 @@ AccurateSeekTask::Discard()
   mSeekRequest.DisconnectIfExists();
   CancelCallbacks();
 
+  // The clock callback refers to the state machine; nothing calls it after
+  // the callbacks are gone.
+  mPlaybackClock = nullptr;
+
   mIsDiscarded = true;
 }
 
@@ -106,7 +110,38 @@ AccurateSeekTask::RequestVideoData()
   MOZ_ASSERT(!mDoneVideoSeeking);
   MOZ_ASSERT(!mReader->IsRequestingVideoData());
   MOZ_ASSERT(!mReader->IsWaitingVideoData());
-  mReader->RequestVideoData(false, media::TimeUnit());
+  if (!mPlaybackClock || !mFirstVideoFrameAfterSeek) {
+    // Not a video-only seek, or its first request after the reader seek: no
+    // threshold. Right after a seek some demuxers (WebM) report the key
+    // frame the seek landed on as the next random access point; with the
+    // playback clock as threshold the reader would skip away from it before
+    // anything is decoded, and with no later key frame the seek would end
+    // without a frame.
+    mReader->RequestVideoData(false, media::TimeUnit());
+    return;
+  }
+
+  // For a video-only seek, tell the reader where playback is, so that
+  // skip-to-next-key-frame can kick in when decoding falls behind it.
+  int64_t threshold = VideoDropTarget();
+
+  // Skip already when the playback position is very close to the next key
+  // frame: the frames up to it would be late by the time they are decoded.
+  // mNextKeyFrameTime is in the reader's time base; the clock is not.
+  static const int64_t sSkipToNextKeyFrameThresholdUsecs = 5000;
+  if (mFirstVideoFrameAfterSeek) {
+    const int64_t raw =
+      mFirstVideoFrameAfterSeek->As<VideoData>()->mNextKeyFrameTime;
+    if (raw >= 0) {
+      const int64_t nextKeyFrameTime =
+        raw - mReader->StartTime().ToMicroseconds();
+      if (threshold >= nextKeyFrameTime - sSkipToNextKeyFrameThresholdUsecs) {
+        threshold = nextKeyFrameTime;
+      }
+    }
+  }
+
+  mReader->RequestVideoData(false, media::TimeUnit::FromMicroseconds(threshold));
 }
 
 nsresult
@@ -189,6 +224,18 @@ AccurateSeekTask::DropAudioUpToSeekTarget(MediaData* aSample)
   return NS_OK;
 }
 
+int64_t
+AccurateSeekTask::VideoDropTarget() const
+{
+  if (mPlaybackClock) {
+    int64_t clock = mPlaybackClock();
+    if (clock >= 0) {
+      return clock;
+    }
+  }
+  return mTarget.GetTime().ToMicroseconds();
+}
+
 nsresult
 AccurateSeekTask::DropVideoUpToSeekTarget(MediaData* aSample)
 {
@@ -198,11 +245,29 @@ AccurateSeekTask::DropVideoUpToSeekTarget(MediaData* aSample)
   MOZ_ASSERT(video);
   DECODER_LOG("DropVideoUpToSeekTarget() frame [%lld, %lld]",
               video->mTime, video->GetEndTime());
-  const int64_t target = mTarget.GetTime().ToMicroseconds();
+  const int64_t target = VideoDropTarget();
+
+  // A video-only seek chases the playback clock. When the reader has no
+  // random access information to skip with (no next-key-frame time on its
+  // frames: Theora, or no further key frame known) and decoding is slower
+  // than real time, the clock stays ahead of every decoded frame and the seek
+  // would only end with the stream. So such a seek also ends on the first key
+  // frame at or after the position it was started for, late or not: at most
+  // one key-frame interval is decoded, and the picture resumes from a frame
+  // that needs no dropped predecessor.
+  // A reader that does report the next key frame is left to its own skip
+  // (RequestVideoData): ending its seek here would show late, moving video on
+  // a lane that would have caught up with the clock.
+  const VideoData* lastSeen = mFirstVideoFrameAfterSeek
+    ? mFirstVideoFrameAfterSeek->As<VideoData>() : video.get();
+  const bool lateKeyFrameEndsSeek =
+    mPlaybackClock && video->mKeyframe &&
+    lastSeen->mNextKeyFrameTime < 0 &&
+    video->mTime >= mTarget.GetTime().ToMicroseconds();
 
   // If the frame end time is less than the seek target, we won't want
   // to display this frame after the seek, so discard it.
-  if (target >= video->GetEndTime()) {
+  if (target >= video->GetEndTime() && !lateKeyFrameEndsSeek) {
     DECODER_LOG("DropVideoUpToSeekTarget() pop video frame [%lld, %lld] target=%lld",
                 video->mTime, video->GetEndTime(), target);
     mFirstVideoFrameAfterSeek = video;

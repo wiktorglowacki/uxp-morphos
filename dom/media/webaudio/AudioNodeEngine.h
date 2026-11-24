@@ -357,6 +357,9 @@ public:
   // returning false, then the stream can be suspended.
   virtual bool IsActive() const { return false; }
 
+  // True if the block at aFrom is silent whatever the input.
+  virtual bool MutesBlock(GraphTime aFrom) { return false; }
+
   bool HasNode() const
   {
     MOZ_ASSERT(NS_IsMainThread());

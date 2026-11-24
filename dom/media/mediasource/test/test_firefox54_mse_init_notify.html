@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MSE initialization segment wakes pending demuxer initialization</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+(function() {
+  "use strict";
+  var video = document.createElement("video"), source, url, finished = false;
+  var metadata = 0, playable = 0;
+  video.preload = "auto"; video.muted = true;
+  document.body.appendChild(video);
+  function finish(error) {
+    if (finished) return;
+    finished = true; clearTimeout(watchdog);
+    if (error) ok(false, "MSE initialization: " + error);
+    video.pause(); video.removeAttribute("src"); video.load(); video.remove();
+    if (url) URL.revokeObjectURL(url);
+    SimpleTest.finish();
+  }
+  var watchdog = setTimeout(function() { finish(new Error("native MSE events timed out")); }, 15000);
+  video.addEventListener("error", function() { finish(new Error("media error " + video.error.code)); });
+  function once(target, name) {
+    return new Promise(function(resolve) {
+      target.addEventListener(name, function done() {
+        target.removeEventListener(name, done); resolve();
+      });
+    });
+  }
+  function load() {
+    return new Promise(function(resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("GET", "seek.webm", true); xhr.responseType = "arraybuffer"; xhr.timeout = 10000;
+      xhr.onload = function() {
+        if (xhr.status === 200 && xhr.response.byteLength > 318) resolve(xhr.response);
+        else reject(new Error("WebM fixture fetch failed: " + xhr.status));
+      };
+      xhr.onerror = xhr.ontimeout = function() { reject(new Error("WebM fixture request failed")); };
+      xhr.send();
+    });
+  }
+  try {
+    var supported = typeof MediaSource === "function" && MediaSource.isTypeSupported('video/webm; codecs="vp8"');
+    ok(supported, "native MSE VP8 support is available");
+    if (!supported) throw new Error("MSE VP8 unavailable");
+    source = new MediaSource();
+    var opened = once(source, "sourceopen");
+    var metadataReady = once(video, "loadedmetadata").then(function() { metadata++; });
+    var canPlay = once(video, "canplay").then(function() { playable++; });
+    url = URL.createObjectURL(source); video.src = url;
+    opened.then(function() {
+      var buffer = source.addSourceBuffer('video/webm; codecs="vp8"');
+      buffer.addEventListener("error", function() { finish(new Error("source buffer append failed")); });
+      return load().then(function(bytes) {
+        is(video.readyState, video.HAVE_NOTHING, "reader has no metadata before first initialization segment");
+        var updated = once(buffer, "updateend");
+        buffer.appendBuffer(new Uint8Array(bytes, 0, 318));
+        return Promise.all([updated, metadataReady]).then(function() {
+          if (finished) return;
+          is(metadata, 1, "initialization-only append delivers real loadedmetadata");
+          is(video.videoWidth, 320, "initial metadata has expected width");
+          is(video.videoHeight, 240, "initial metadata has expected height");
+          is(video.readyState, video.HAVE_METADATA, "initialization bytes have no decoded frame");
+          var framesUpdated = once(buffer, "updateend");
+          buffer.appendBuffer(new Uint8Array(bytes, 318));
+          return Promise.all([framesUpdated, canPlay]).then(function() {
+            if (finished) return;
+            ok(playable >= 1 && video.readyState >= video.HAVE_FUTURE_DATA, "real frame decoding delivers canplay");
+            ok(video.buffered.length > 0, "appended frames are buffered");
+            finish();
+          });
+        });
+      });
+    }).catch(finish);
+  } catch (error) { finish(error); }
+})();
+</script>

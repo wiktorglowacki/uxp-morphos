@@ -438,28 +438,30 @@ DecodedAudioDataSink::NotifyAudioNeeded()
       missingFrames = std::min<int64_t>(INT32_MAX, missingFrames.value());
       mFramesParsed += missingFrames.value();
 
-      // We need to calculate how many frames are missing at the output rate.
-      missingFrames =
-        SaferMultDiv(missingFrames.value(), mOutputRate, data->mRate);
-      if (!missingFrames.isValid()) {
+      // Feed the silence through the converter at the input rate, so that the
+      // resampler keeps its state and the output stays in step with the input.
+      RefPtr<AudioData> silenceData;
+      CheckedInt<size_t> silenceSamples =
+        CheckedInt<size_t>(missingFrames.value()) * data->mChannels;
+      if (!silenceSamples.isValid()) {
         NS_WARNING("Int overflow in DecodedAudioDataSink");
         mErrored = true;
         return;
       }
-
-      // We need to insert silence, first use drained frames if any.
-      missingFrames -= DrainConverter(missingFrames.value());
-      // Insert silence if still needed.
-      if (missingFrames.value()) {
-        AlignedAudioBuffer silenceData(missingFrames.value() * mOutputChannels);
-        if (!silenceData) {
-          NS_WARNING("OOM in DecodedAudioDataSink");
-          mErrored = true;
-          return;
-        }
-        RefPtr<AudioData> silence = CreateAudioFromBuffer(Move(silenceData), data);
-        PushProcessedAudio(silence);
+      AlignedAudioBuffer silenceBuffer(silenceSamples.value());
+      if (!silenceBuffer) {
+        NS_WARNING("OOM in DecodedAudioDataSink");
+        mErrored = true;
+        return;
       }
+      if (mConverter->InputConfig() != mConverter->OutputConfig()) {
+        AlignedAudioBuffer convertedData =
+          mConverter->Process(AudioSampleBuffer(Move(silenceBuffer))).Forget();
+        silenceData = CreateAudioFromBuffer(Move(convertedData), data);
+      } else {
+        silenceData = CreateAudioFromBuffer(Move(silenceBuffer), data);
+      }
+      PushProcessedAudio(silenceData);
     }
 
     mLastEndTime = data->GetEndTime();

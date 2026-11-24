@@ -5,6 +5,13 @@
 
 #include "MediaStreamGraphImpl.h"
 #include "mozilla/MathAlgorithms.h"
+#ifdef XP_MORPHOS
+#define PF_GRAPH_STATS 1
+#include <stdio.h>
+#include <stdlib.h>
+#include "mozilla/ScopeExit.h"
+#include "mozilla/MorphOSCompat.h"
+#endif
 #include "mozilla/Unused.h"
 
 #include "AudioSegment.h"
@@ -24,7 +31,7 @@
 #include "AudioNodeExternalInputStream.h"
 #include "MediaStreamListener.h"
 #include "MediaStreamVideoSink.h"
-#include "mozilla/dom/AudioContextBinding.h"
+#include "mozilla/dom/BaseAudioContextBinding.h"
 #include "mozilla/media/MediaUtils.h"
 #include <algorithm>
 #include "GeckoProfiler.h"
@@ -1390,11 +1397,132 @@ MediaStreamGraphImpl::UpdateMainThreadState()
   return true;
 }
 
+#ifdef PF_GRAPH_STATS
+// Diagnostic only: one line per second to <log dir>/pfgraph.log, graph thread
+// only.  Off unless MOZ_MORPHOS_GRAPH_STATS is set: the scan reads every node's
+// samples on every iteration and would otherwise cost CPU on every page.  The
+// log directory is $MOZ_MORPHOS_LOG_DIR (a disk drawer) or PROGDIR:.  A file
+// named pfgraph.on in that directory also switches it on, for launchers that
+// cannot pass variables.
+extern "C" size_t MorphOSAHIStatsLine(char* aBuf, size_t aLen);
+static bool
+PFGraphStatsOn()
+{
+  static const bool sOn = [] {
+    if (getenv("MOZ_MORPHOS_GRAPH_STATS")) {
+      return true;
+    }
+    char path[256];
+    MorphOSLogPath("pfgraph.on", path, sizeof(path));
+    FILE* flag = fopen(path, "r");
+    bool on = flag != nullptr;
+    if (flag) {
+      fclose(flag);
+    }
+    return on;
+  }();
+  return sOn;
+}
+struct PFGraphStats {
+  FILE* f = nullptr;
+  TimeStamp start, second;
+  double busy = 0;
+  uint64_t it = 0, order = 0, streams = 0, susp = 0, nodes = 0, src = 0,
+           silent = 0, fin = 0, ports = 0, dead = 0, maxPorts = 0;
+};
+static PFGraphStats sPFStats;
+#endif
+
 bool
 MediaStreamGraphImpl::OneIteration(GraphTime aStateEnd)
 {
+#ifdef PF_GRAPH_STATS
+  const bool pfOn = PFGraphStatsOn();
+  TimeStamp pfStart;
+  if (pfOn) {
+    pfStart = TimeStamp::Now();
+  }
+  bool pfOrdered = false;
+  auto pfSample = MakeScopeExit([&] {
+    if (!pfOn || !mRealtime) {
+      return;
+    }
+    PFGraphStats& s = sPFStats;
+    s.busy += (TimeStamp::Now() - pfStart).ToSeconds();
+    ++s.it;
+    s.order += pfOrdered;
+    s.streams += mStreams.Length();
+    s.susp += mSuspendedStreams.Length();
+    for (MediaStream* stream : mStreams) {
+      AudioNodeStream* n = stream->AsAudioNodeStream();
+      if (!n) {
+        continue;
+      }
+      ++s.nodes;
+      s.fin += n->IsFinishedOnGraphThread();
+      s.src += n->Engine()->InputCount() == 0;
+      const AudioBlock& out = n->LastChunks()[0];
+      bool zero = out.IsNull() || out.mVolume == 0.0f;
+      for (uint32_t c = 0; !zero && c < out.ChannelCount(); ++c) {
+        const float* d = static_cast<const float*>(out.mChannelData[c]);
+        uint32_t i = 0;
+        while (i < WEBAUDIO_BLOCK_SIZE && d[i] == 0.0f) {
+          ++i;
+        }
+        if (i < WEBAUDIO_BLOCK_SIZE) {
+          break;
+        }
+        zero = c + 1 == out.ChannelCount();
+      }
+      s.silent += zero;
+      s.ports += n->mInputs.Length();
+      s.maxPorts = std::max<uint64_t>(s.maxPorts, n->mInputs.Length());
+      for (MediaInputPort* p : n->mInputs) {
+        MediaStream* src = p->GetSource();
+        AudioNodeStream* a = src->AsAudioNodeStream();
+        s.dead += src->IsSuspended() ||
+                  (a && a->LastChunks()[p->OutputNumber()].IsNull());
+      }
+    }
+    TimeStamp now = TimeStamp::Now();
+    if (s.start.IsNull()) {
+      s.start = s.second = now;
+      char path[256];
+      MorphOSLogPath("pfgraph.log", path, sizeof(path));
+      s.f = fopen(path, "w");
+    }
+    double span = (now - s.second).ToSeconds();
+    if (span < 1.0) {
+      return;
+    }
+    if (s.f) {
+      double it = double(s.it);
+      fprintf(s.f, "PFGS t=%.1f it=%llu busy%%=%.1f order=%llu streams=%.1f susp=%.1f nodes=%.1f src=%.1f silent=%.1f fin=%.1f ports=%.1f dead=%.1f maxports=%llu\n",
+              (now - s.start).ToSeconds(), (unsigned long long)s.it,
+              100.0 * s.busy / span, (unsigned long long)s.order,
+              s.streams / it, s.susp / it, s.nodes / it, s.src / it,
+              s.silent / it, s.fin / it, s.ports / it, s.dead / it,
+              (unsigned long long)s.maxPorts);
+      // On the AHI pump (the audio driver's thread): its priority, queue and
+      // boost figures for the same second.
+      char ahi[256];
+      if (MorphOSAHIStatsLine(ahi, sizeof(ahi))) {
+        fprintf(s.f, "%s t=%.1f\n", ahi, (now - s.start).ToSeconds());
+      }
+      fflush(s.f);
+    }
+    PFGraphStats next;
+    next.f = s.f;
+    next.start = s.start;
+    next.second = now;
+    s = next;
+  });
+#endif
   // Process graph message from the main thread for this iteration.
   RunMessagesInQueue();
+#ifdef PF_GRAPH_STATS
+  pfOrdered = mStreamOrderDirty;
+#endif
 
   UpdateStreamOrder();
 
@@ -3355,8 +3483,10 @@ MediaStreamGraphImpl::Destroy()
   // First unregister from memory reporting.
   UnregisterWeakMemoryReporter(this);
 
-  // Clear the self reference which will destroy this instance if all
-  // associated GraphDrivers are destroyed.
+  // Drivers hold a strong graph reference. Break the ownership cycle, keeping
+  // the driver (and therefore this graph) alive until this function returns.
+  RefPtr<GraphDriver> driver;
+  driver.swap(mDriver);
   mSelfRef = nullptr;
 }
 
@@ -3843,10 +3973,23 @@ MediaStreamGraphImpl::ApplyAudioContextOperationImpl(
       // Queue the operation on the next driver so that the ordering is
       // preserved.
     } else if (!audioTrackPresent && switching) {
-      MOZ_ASSERT(nextDriver->AsAudioCallbackDriver());
-      nextDriver->AsAudioCallbackDriver()->
-        EnqueueStreamAndPromiseForOperation(aDestinationStream, aPromise,
-                                            aOperation);
+      MOZ_ASSERT(nextDriver->AsAudioCallbackDriver() ||
+                 nextDriver->AsSystemClockDriver()->IsFallback());
+      if (nextDriver->AsAudioCallbackDriver()) {
+        nextDriver->AsAudioCallbackDriver()->
+          EnqueueStreamAndPromiseForOperation(aDestinationStream, aPromise,
+                                              aOperation);
+      } else {
+        // If this is not an AudioCallbackDriver, this means we failed opening an
+        // AudioCallbackDriver in the past, and we're constantly trying to re-open
+        // an new audio stream, but are running this graph that has an audio track
+        // off a SystemClockDriver for now to keep things moving.  This is the
+        // case where we're trying to switch an an system driver (because suspend
+        // or close have been called on an AudioContext, or we've closed the
+        // page), but we're already running one. We can just resolve the promise
+        // now: we're already running off a system thread.
+        AudioContextOperationCompleted(aDestinationStream, aPromise, aOperation);
+      }
     } else {
       // We are closing or suspending an AudioContext, but something else is
       // using the audio stream, we can resolve the promise now.

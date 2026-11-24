@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AudioParam rejects nonfinite curve elements with TypeError</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<script>
+SimpleTest.waitForExplicitFinish();
+var context = new OfflineAudioContext(1, 256, 8192);
+var gain = context.createGain();
+[NaN, Infinity, -Infinity].forEach(function(value) {
+  for (var index = 0; index < 3; ++index) {
+    var curve = new Float32Array([0.25, 0.25, 0.25]);
+    curve[index] = value;
+    var error;
+    try { gain.gain.setValueCurveAtTime(curve, 0, 1); }
+    catch (caught) { error = caught; }
+    ok(error instanceof TypeError, String(value) + ' at index ' + index +
+       ' throws a JavaScript TypeError: ' + error);
+  }
+});
+gain.gain.setValueCurveAtTime(new Float32Array([0.25, 0.25]), 0, 256 / 8192);
+var source = context.createConstantSource();
+source.offset.value = 1;
+source.connect(gain);
+gain.connect(context.destination);
+source.start();
+context.startRendering().then(function(buffer) {
+  ok(buffer.getChannelData(0).every(function(v) { return v === 0.25; }),
+     'valid curve renders after rejected curves without stale events');
+}).catch(function(error) {
+  ok(false, 'render failed: ' + error);
+}).then(function() { SimpleTest.finish(); });
+</script>

@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox54 VTTCue HTML fragment structure</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+try {
+  function fragment(text) {
+    var result = new VTTCue(0, 10, text).getCueAsHTML();
+    ok(result instanceof DocumentFragment, "getCueAsHTML returns a native DocumentFragment");
+    is(result.nodeType, Node.DOCUMENT_FRAGMENT_NODE, "Root node is a fragment");
+    return result;
+  }
+  var plain = fragment("Tom &amp; Jerry");
+  is(plain.childNodes.length, 1, "Plain cue has one direct child");
+  is(plain.firstChild.nodeType, Node.TEXT_NODE, "Plain text is directly in the fragment");
+  is(plain.firstChild.data, "Tom & Jerry", "Cue entities decode to text");
+  is(plain.querySelector("div"), null, "The API adds no renderer DIV");
+
+  var rich = fragment("before <b>bold <i>italic</i></b> after");
+  is(rich.childNodes.length, 3, "Mixed content keeps three direct children");
+  is(rich.firstChild.data, "before ", "Leading text stays at root");
+  is(rich.childNodes[1].localName, "b", "Emphasis is a direct fragment child");
+  is(rich.childNodes[1].lastChild.localName, "i", "Nested emphasis structure preserved");
+  is(rich.lastChild.data, " after", "Trailing text stays at root");
+
+  var voice = fragment("<v Alice>hello</v>").firstChild;
+  is(voice.localName, "span", "Voice cue creates a direct span");
+  is(voice.getAttribute("title"), "Alice", "Voice annotation becomes title");
+  is(fragment("<v>hello</v>").firstChild.getAttribute("title"), "", "Empty voice annotation is explicit");
+  is(fragment("<lang fr>bonjour</lang>").firstChild.getAttribute("lang"), "fr", "Language annotation preserved");
+  is(fragment("<lang>hello</lang>").firstChild.getAttribute("lang"), "", "Empty language annotation is explicit");
+
+  var classes = fragment("<c.blue.red>color</c>").firstChild;
+  is(classes.localName, "span", "Class cue creates a span");
+  is(classes.className, "blue red", "Cue classes preserved");
+  var stamp = fragment("<00:00:01.250>").firstChild;
+  is(stamp.nodeType, Node.PROCESSING_INSTRUCTION_NODE, "Timestamp becomes a direct processing instruction");
+  is(stamp.target, "timestamp", "Timestamp processing instruction has the expected target");
+  is(stamp.data, "00:00:01.250", "Timestamp serializes with hours and three fractional digits");
+  is(fragment("<01:02:03.004>").firstChild.data, "01:02:03.004", "Hours and fractional leading zeroes preserved");
+  is(fragment("").childNodes.length, 0, "Empty cue returns an empty fragment");
+
+  var cue = new VTTCue(0, 1, "original");
+  var first = cue.getCueAsHTML();
+  first.textContent = "changed";
+  is(cue.getCueAsHTML().textContent, "original", "Each call returns an independent fragment");
+  is(cue.text, "original", "Editing a returned fragment does not alter cue text");
+} catch (error) { ok(false, "VTTCue fragment test failed: " + error); }
+SimpleTest.finish();
+</script>
