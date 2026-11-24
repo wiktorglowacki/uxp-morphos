@@ -617,6 +617,16 @@ GLScreenBuffer::PublishFrame(const gfx::IntSize& size)
 {
     AssureBlitted();
 
+#ifdef XP_MORPHOS
+    // Basic layers read the published frame back in this task, before WebGL
+    // draws again, so one surface serves as back and front: no swap, and no
+    // preserveDrawingBuffer copy, whose glBlitFramebuffer TinyGL rejects.
+    if (mGL->GetContextType() == GLContextType::MorphOS && mBack && size == Size()) {
+        mFront = mBack;
+        return true;
+    }
+#endif
+
     bool good = Swap(size);
     return good;
 }

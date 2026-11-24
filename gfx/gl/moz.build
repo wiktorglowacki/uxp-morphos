@@ -114,6 +114,15 @@ elif gl_provider == 'EAGL':
         'GLContextEAGL.h',
     ]
 
+if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'morphos':
+    # WebGL through TinyGL. Only TinyGLMorphOS.c includes the MorphOS SDK
+    # headers (their GLContext/GLenum clash with Gecko's), and neither file
+    # may share a unified translation unit.
+    SOURCES += [
+        'GLContextProviderMorphOS.cpp',
+        'TinyGLMorphOS.c',
+    ]
+
 if CONFIG['MOZ_X11'] and gl_provider == 'GLX':
     SOURCES += [
         'SharedSurfaceGLX.cpp'

@@ -45,6 +45,14 @@ namespace gl {
   #define GL_CONTEXT_PROVIDER_DEFAULT GLContextProviderCGL
 #endif
 
+#ifdef XP_MORPHOS
+  // TinyGL, for WebGL only (GLContextProviderMorphOS.cpp).
+  #define GL_CONTEXT_PROVIDER_NAME GLContextProviderMorphOS
+  #include "GLContextProviderImpl.h"
+  #undef GL_CONTEXT_PROVIDER_NAME
+  #define GL_CONTEXT_PROVIDER_DEFAULT GLContextProviderMorphOS
+#endif
+
 #if defined(MOZ_X11)
   #define GL_CONTEXT_PROVIDER_NAME GLContextProviderGLX
   #include "GLContextProviderImpl.h"

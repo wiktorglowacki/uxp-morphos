@@ -2592,15 +2592,20 @@ SplitByChar(const nsACString& str, const char delim, std::vector<nsCString>* con
     out->push_back(nsCString(substr));
 }
 
-void
+bool
 GLContext::Readback(SharedSurface* src, gfx::DataSourceSurface* dest)
 {
     MOZ_ASSERT(src && dest);
     MOZ_ASSERT(dest->GetSize() == src->mSize);
-    MOZ_ASSERT(dest->GetFormat() == (src->mHasAlpha ? SurfaceFormat::B8G8R8A8
-                                                    : SurfaceFormat::B8G8R8X8));
+    MOZ_ASSERT(src->mHasAlpha
+        ? (dest->GetFormat() == SurfaceFormat::B8G8R8A8 ||
+           dest->GetFormat() == SurfaceFormat::R8G8B8A8)
+        : (dest->GetFormat() == SurfaceFormat::B8G8R8X8 ||
+           dest->GetFormat() == SurfaceFormat::R8G8B8X8));
 
-    MakeCurrent();
+    if (!MakeCurrent()) {
+        return false;
+    }
 
     SharedSurface* prev = GetLockedSurface();
 
@@ -2613,6 +2618,7 @@ GLContext::Readback(SharedSurface* src, gfx::DataSourceSurface* dest)
 
     GLuint tempFB = 0;
     GLuint tempTex = 0;
+    bool readSuccess;
 
     {
         ScopedBindFramebuffer autoFB(this);
@@ -2662,7 +2668,7 @@ GLContext::Readback(SharedSurface* src, gfx::DataSourceSurface* dest)
                                   LOCAL_GL_TEXTURE_2D, tempTex, 0);
         }
 
-        ReadPixelsIntoDataSurface(this, dest);
+        readSuccess = ReadPixelsIntoDataSurface(this, dest);
 
         src->ProducerReadRelease();
     }
@@ -2679,6 +2685,7 @@ GLContext::Readback(SharedSurface* src, gfx::DataSourceSurface* dest)
         if (prev)
             prev->LockProd();
     }
+    return readSuccess;
 }
 
 // Do whatever tear-down is necessary after drawing to our offscreen FBO,

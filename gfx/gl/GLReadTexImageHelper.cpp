@@ -13,6 +13,7 @@
 #include "ScopedGLHelpers.h"
 
 #include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/Swizzle.h"
 #include "mozilla/Move.h"
 
 namespace mozilla {
@@ -195,6 +196,10 @@ GetActualReadFormats(GLContext* gl,
                 break;
             }
             case LOCAL_GL_BGRA: {
+                // TinyGL rejects both BGRA reads (X5000 probe); RGBA bytes
+                // plus the swizzle at the end of ReadPixelsIntoDataSurface.
+                if (gl->GetContextType() == GLContextType::MorphOS)
+                    break;
                 if (destType == LOCAL_GL_UNSIGNED_BYTE ||
                     destType == LOCAL_GL_UNSIGNED_INT_8_8_8_8_REV)
                 {
@@ -279,10 +284,12 @@ GuessAlignment(int width, int pixelSize, int rowStride)
     return alignment;
 }
 
-void
+bool
 ReadPixelsIntoDataSurface(GLContext* gl, DataSourceSurface* dest)
 {
-    gl->MakeCurrent();
+    if (!gl->MakeCurrent()) {
+        return false;
+    }
     MOZ_ASSERT(dest->GetSize().width != 0);
     MOZ_ASSERT(dest->GetSize().height != 0);
 
@@ -296,13 +303,13 @@ ReadPixelsIntoDataSurface(GLContext* gl, DataSourceSurface* dest)
     switch (dest->GetFormat()) {
     case SurfaceFormat::B8G8R8A8:
     case SurfaceFormat::B8G8R8X8:
-        // Needs host (little) endian ARGB.
+        // Native 0xAARRGGBB words on either byte order: what every consumer
+        // of these surfaces draws (on big-endian see NativeARGBByteFormat).
         destFormat = LOCAL_GL_BGRA;
         destType = LOCAL_GL_UNSIGNED_INT_8_8_8_8_REV;
         break;
     case SurfaceFormat::R8G8B8A8:
     case SurfaceFormat::R8G8B8X8:
-        // Needs host (little) endian ABGR.
         destFormat = LOCAL_GL_RGBA;
         destType = LOCAL_GL_UNSIGNED_BYTE;
         break;
@@ -321,6 +328,33 @@ ReadPixelsIntoDataSurface(GLContext* gl, DataSourceSurface* dest)
     bool needsTempSurf = !GetActualReadFormats(gl,
                                                destFormat, destType,
                                                &readFormat, &readType);
+
+    // A packed 4-byte dest read as RGBA bytes needs no second surface: swizzle
+    // in place, which is what the tempSurf path below would copy back anyway.
+    if (needsTempSurf && readFormat == LOCAL_GL_RGBA && readType == LOCAL_GL_UNSIGNED_BYTE &&
+        (dest->GetFormat() == SurfaceFormat::B8G8R8A8 ||
+         dest->GetFormat() == SurfaceFormat::B8G8R8X8) &&
+        dest->Stride() == dest->GetSize().width * 4)
+    {
+        DataSourceSurface::ScopedMap map(dest, DataSourceSurface::READ_WRITE);
+        if (!map.IsMapped())
+            return false;
+        MOZ_ASSERT(map.GetStride() == dest->Stride());
+
+        {
+            ScopedPackState safePackState(gl);
+            gl->fPixelStorei(LOCAL_GL_PACK_ALIGNMENT, 4);
+            gl->fReadPixels(0, 0, dest->GetSize().width, dest->GetSize().height,
+                            readFormat, readType, map.GetData());
+        }
+
+        const SurfaceFormat srcBytes = hasAlpha ? SurfaceFormat::R8G8B8A8
+                                                : SurfaceFormat::R8G8B8X8;
+        return SwizzleData(map.GetData(), map.GetStride(), srcBytes,
+                           map.GetData(), map.GetStride(),
+                           NativeARGBByteFormat(dest->GetFormat()),
+                           dest->GetSize());
+    }
 
     RefPtr<DataSourceSurface> tempSurf;
     DataSourceSurface* readSurf = dest;
@@ -360,7 +394,7 @@ ReadPixelsIntoDataSurface(GLContext* gl, DataSourceSurface* dest)
 
         switch (readType) {
             case LOCAL_GL_UNSIGNED_BYTE: {
-                MOZ_ASSERT(readFormat == LOCAL_GL_RGBA);
+                MOZ_ASSERT(readFormat == LOCAL_GL_RGBA || readFormat == LOCAL_GL_BGRA);
                 readAlignment = 1;
                 break;
             }
@@ -384,7 +418,7 @@ ReadPixelsIntoDataSurface(GLContext* gl, DataSourceSurface* dest)
                                                               readFormatGFX,
                                                               stride);
         if (NS_WARN_IF(!tempSurf)) {
-            return;
+            return false;
         }
 
         readSurf = tempSurf;
@@ -406,10 +440,25 @@ ReadPixelsIntoDataSurface(GLContext* gl, DataSourceSurface* dest)
     }
 
     if (readSurf != dest) {
-        MOZ_ASSERT(readFormat == LOCAL_GL_RGBA);
-        MOZ_ASSERT(readType == LOCAL_GL_UNSIGNED_BYTE);
-        gfx::Factory::CopyDataSourceSurface(readSurf, dest);
+        MOZ_ASSERT(readFormat == LOCAL_GL_RGBA || readFormat == LOCAL_GL_BGRA);
+        MOZ_ASSERT(readType == LOCAL_GL_UNSIGNED_BYTE ||
+                   readType == LOCAL_GL_UNSIGNED_INT_8_8_8_8_REV);
+        // B8G8R8A8/X8 surfaces hold native words, so both sides are named by
+        // their real byte layout: GL's UNSIGNED_BYTE reads are bytes, its REV
+        // reads native words. On little-endian NativeARGBByteFormat is the
+        // identity and this is CopyDataSourceSurface's conversion.
+        const SurfaceFormat srcBytes = readType == LOCAL_GL_UNSIGNED_INT_8_8_8_8_REV
+                                       ? NativeARGBByteFormat(readSurf->GetFormat())
+                                       : readSurf->GetFormat();
+        DataSourceSurface::ScopedMap src(readSurf, DataSourceSurface::READ);
+        DataSourceSurface::ScopedMap dst(dest, DataSourceSurface::WRITE);
+        return src.IsMapped() && dst.IsMapped() &&
+               SwizzleData(src.GetData(), src.GetStride(), srcBytes,
+                           dst.GetData(), dst.GetStride(),
+                           NativeARGBByteFormat(dest->GetFormat()),
+                           dest->GetSize());
     }
+    return true;
 }
 
 already_AddRefed<gfx::DataSourceSurface>
@@ -532,8 +581,11 @@ GLReadTexImageHelper::ReadTexImage(DataSourceSurface* aDest,
                aTextureTarget == LOCAL_GL_TEXTURE_EXTERNAL ||
                aTextureTarget == LOCAL_GL_TEXTURE_RECTANGLE_ARB);
 
-    mGL->MakeCurrent();
+    if (!mGL->MakeCurrent()) {
+        return false;
+    }
 
+    bool readSuccess = false;
     GLint oldrb, oldfb, oldprog, oldTexUnit, oldTex;
     GLuint rb, fb;
 
@@ -630,7 +682,7 @@ GLReadTexImageHelper::ReadTexImage(DataSourceSurface* aDest,
         CLEANUP_IF_GLERROR_OCCURRED("when drawing texture");
 
         /* Read-back draw results */
-        ReadPixelsIntoDataSurface(mGL, aDest);
+        readSuccess = ReadPixelsIntoDataSurface(mGL, aDest);
         CLEANUP_IF_GLERROR_OCCURRED("when reading pixels into surface");
     } while (false);
 
@@ -649,7 +701,7 @@ GLReadTexImageHelper::ReadTexImage(DataSourceSurface* aDest,
     if (oldTexUnit != LOCAL_GL_TEXTURE0)
         mGL->fActiveTexture(oldTexUnit);
 
-    return true;
+    return readSuccess;
 }
 
 #undef CLEANUP_IF_GLERROR_OCCURRED
