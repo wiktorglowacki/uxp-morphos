@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Firefox54 step timing extrapolation (1332206)</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<div id="host"></div>
+<script>
+SimpleTest.waitForExplicitFinish();
+// At half time the two symmetric Beziers produce -0.625 and 1.625.
+// These inputs must reach the keyframe step easing without clamping.
+const cases = [
+  {name: "start boundary", time: 0, end: 100, start: 125},
+  {name: "interior boundary", time: 500, end: 150, start: 175},
+  {name: "end boundary", time: 1000, end: 200, start: 200},
+  {name: "negative input", time: 500, easing: "cubic-bezier(0, -1, 1, -1)",
+   end: 25, start: 50},
+  {name: "overshoot input", time: 500, easing: "cubic-bezier(0, 2, 1, 2)",
+   end: 250, start: 275},
+  {name: "before flag", time: 0, delay: 1000, iterationStart: 0.5,
+   end: 125, start: 150},
+  {name: "same boundary without before flag", time: 1000, delay: 1000,
+   iterationStart: 0.5, end: 150, start: 175},
+  {name: "largest parseable step count", time: 1000, steps: 2147483647,
+   end: 200, start: 200},
+  {name: "reverse after phase", time: 2000, direction: "reverse",
+   end: 100, start: 100}
+];
+for (const position of ["end", "start"]) {
+  for (const item of cases) {
+    const steps = item.steps || 4;
+    const target = document.createElement("div");
+    target.style.position = "absolute";
+    document.getElementById("host").appendChild(target);
+    let animation;
+    try {
+      animation = target.animate([
+        {left: "100px", easing: "steps(" + steps + ", " + position + ")"},
+        {left: "200px"}
+      ], {duration: 1000, fill: "both", easing: item.easing || "linear",
+          delay: item.delay || 0, iterationStart: item.iterationStart || 0,
+          direction: item.direction || "normal"});
+      animation.pause();
+      animation.currentTime = item.time;
+      is(getComputedStyle(target).left, item[position] + "px",
+         "steps(" + steps + ", " + position + "): " + item.name);
+    } catch (error) {
+      ok(false, "steps(" + steps + ", " + position + "): " + item.name + ": " + error);
+    } finally {
+      if (animation) animation.cancel();
+      target.remove();
+    }
+  }
+}
+SimpleTest.finish();
+</script>

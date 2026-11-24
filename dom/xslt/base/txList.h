@@ -156,6 +156,11 @@ private:
    bool atEndOfList;
 };
 
+#if !defined(XP_MORPHOS)
+// The MorphOS SDK's exec/lists.h (pulled in via pthread.h) declares
+// struct List; a global typedef of that name breaks those headers.
+// Unused in this module anyway.
 typedef txList List;
+#endif
 
 #endif

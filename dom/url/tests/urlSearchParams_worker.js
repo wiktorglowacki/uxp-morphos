@@ -140,7 +140,22 @@ onmessage = function() {
     runTest();
   }
 
+  function testSequenceConstructor() {
+    var params = new URLSearchParams([["a", "1"], ["a", "2"]]);
+    is(params.getAll("a").join(","), "1,2", "sequence retains ordered duplicate keys");
+    is(new URLSearchParams([]).toString(), "", "empty outer sequence is valid");
+    for (var entry of [[], ["one"], ["one", "two", "extra"]]) {
+      var error = null;
+      try { new URLSearchParams([entry]); }
+      catch (exception) { error = exception; }
+      ok(error instanceof TypeError, "malformed tuple throws a JavaScript TypeError");
+      ok(!(error instanceof DOMException), "tuple error is not a legacy DOMException");
+    }
+    runTest();
+  }
+
   var tests = [
+    testSequenceConstructor,
     testSimpleURLSearchParams,
     testCopyURLSearchParams,
     testParserURLSearchParams,

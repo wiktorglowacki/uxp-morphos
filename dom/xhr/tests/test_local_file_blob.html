@@ -1,0 +1,107 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local file XHR Blob completion and cancellation</title>
+<script src="chrome://mochikit/content/tests/SimpleTest/SimpleTest.js"></script>
+<body><script>
+SimpleTest.waitForExplicitFinish();
+(async function() {
+  const Cc = Components.classes, Ci = Components.interfaces;
+  const io = Cc["@mozilla.org/network/io-service;1"].getService(Ci.nsIIOService);
+  let directory;
+  function write(name, data) {
+    const file = directory.clone();
+    file.append(name);
+    const stream = Cc["@mozilla.org/network/file-output-stream;1"]
+                     .createInstance(Ci.nsIFileOutputStream);
+    stream.init(file, 0x02 | 0x08 | 0x20, 0o600, 0);
+    if (data.length) stream.write(data, data.length);
+    stream.close();
+    return file;
+  }
+  function read(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
+  }
+  function send(xhr, file, type, events) {
+    return new Promise((resolve, reject) => {
+      xhr.open("GET", io.newFileURI(file).spec);
+      xhr.responseType = type;
+      xhr.overrideMimeType("text/x-bluefox");
+      xhr.onreadystatechange = () => events.push(xhr.readyState);
+      xhr.onerror = () => reject(new Error("Local file request failed"));
+      xhr.onloadend = () => resolve(xhr.response);
+      xhr.send();
+      is(xhr.readyState, 1, "Asynchronous send returns before completion");
+    });
+  }
+  try {
+    directory = Cc["@mozilla.org/file/directory_service;1"]
+                  .getService(Ci.nsIProperties).get("TmpD", Ci.nsIFile);
+    directory.append("bluefox54-xhr-file");
+    directory.createUnique(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+    const files = [[write("source-é.txt", "BlueFox local file"), "BlueFox local file"],
+                   [write("empty-é.txt", ""), ""]];
+    for (const type of ["blob", "moz-blob"]) {
+      const xhr = new XMLHttpRequest();
+      for (const [file, contents] of files) {
+        const events = [];
+        const result = await send(xhr, file, type, events);
+        ok(result instanceof File, "Local file response keeps its File interface");
+        is(result.name, file.leafName, "Unicode file name survives");
+        is(result.size, contents.length, "File size survives, including zero");
+        is(result.type, "text/x-bluefox", "Response uses the channel MIME type override");
+        is(await read(result), contents, "The response reads the real file bytes");
+        is(xhr.readyState, 4, "File Promise completes before loadend");
+        is(events.filter(state => state === 4).length, 1, "Exactly one DONE transition");
+        ok(events.includes(2), "Headers precede completion");
+        if (contents.length) ok(events.includes(3), "Nonempty file enters LOADING");
+      }
+    }
+
+    const xhr = new XMLHttpRequest();
+    let loads = 0, aborts = 0;
+    xhr.onload = () => loads++;
+    xhr.onabort = () => aborts++;
+    const aborted = new Promise(resolve => { xhr.onloadend = resolve; });
+    xhr.open("GET", io.newFileURI(files[0][0]).spec);
+    xhr.responseType = "blob";
+    xhr.onreadystatechange = () => { if (xhr.readyState === 3) xhr.abort(); };
+    xhr.send();
+    await aborted;
+    is(aborts, 1, "Aborting in LOADING fires abort once");
+    is(loads, 0, "Canceled local-file conversion does not dispatch load");
+    is(xhr.response, null, "Abort clears the local-file response");
+    const reused = await send(xhr, files[1][0], "blob", []);
+    is(reused.size, 0, "The aborted XHR can load another file");
+    is(loads, 1, "Only the reused request dispatches load");
+
+    const missing = directory.clone();
+    missing.append("missing.txt");
+    const failed = new XMLHttpRequest();
+    const error = new Promise(resolve => {
+      failed.onerror = () => resolve("error");
+      failed.onload = () => resolve("load");
+    });
+    failed.open("GET", io.newFileURI(missing).spec);
+    failed.responseType = "blob";
+    failed.send();
+    is(await error, "error", "A missing local file remains a network error");
+    is(failed.response, null, "A failed file request has no Blob response");
+
+    const sync = Cc["@mozilla.org/xmlextras/xmlhttprequest;1"]
+                   .createInstance(Ci.nsIXMLHttpRequest);
+    sync.open("GET", io.newFileURI(files[0][0]).spec, false);
+    sync.responseType = "blob";
+    sync.send();
+    is(sync.readyState, 4, "Windowless synchronous file XHR waits for completion");
+    is(sync.response.size, files[0][1].length, "Synchronous caller sees the completed Blob");
+  } finally {
+    if (directory && directory.exists()) directory.remove(true);
+  }
+})().catch(error => ok(false, "Local file XHR regression: " + error))
+    .then(() => SimpleTest.finish());
+</script>

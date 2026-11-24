@@ -476,6 +476,11 @@ PerformanceTimingData::ResponseStartHighRes(Performance* aPerformance)
      (!mCacheReadStart.IsNull() && mCacheReadStart < mResponseStart)) {
     mResponseStart = mCacheReadStart;
   }
+
+  if (mResponseStart.IsNull() ||
+      (!mRequestStart.IsNull() && mResponseStart < mRequestStart)) {
+    mResponseStart = mRequestStart;
+  }
   return TimeStampToReducedDOMHighResOrFetchStart(aPerformance, mResponseStart);
 }
 

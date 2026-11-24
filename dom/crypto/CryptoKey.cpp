@@ -16,6 +16,9 @@
 // Templates taken from security/nss/lib/cryptohi/seckey.c
 // These would ideally be exported by NSS and until that
 // happens we have to keep our own copies.
+#ifndef XP_MORPHOS
+// ... except on MorphOS, where NSS is linked statically and its own
+// cryptohi/seckey.o already defines both.
 const SEC_ASN1Template SECKEY_DHPublicKeyTemplate[] = {
     { SEC_ASN1_INTEGER, offsetof(SECKEYPublicKey,u.dh.publicValue), },
     { 0, }
@@ -27,6 +30,7 @@ const SEC_ASN1Template SECKEY_DHParamKeyTemplate[] = {
     { SEC_ASN1_SKIP_REST },
     { 0, }
 };
+#endif // !XP_MORPHOS
 
 namespace mozilla {
 namespace dom {

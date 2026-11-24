@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>XHR timeout starts when a reused request is sent</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script>
+SimpleTest.waitForExplicitFinish();
+
+const xhr = new XMLHttpRequest();
+xhr.onerror = function() {
+  ok(false, "initial request succeeds");
+  SimpleTest.finish();
+};
+xhr.onload = function() {
+  is(xhr.readyState, XMLHttpRequest.DONE, "initial request completed");
+  const events = [];
+  xhr.onload = xhr.onerror = xhr.onabort = xhr.ontimeout = function(event) {
+    events.push(event.type);
+  };
+  xhr.open("GET", "file_XHR_pass2.txt");
+  xhr.timeout = 1;
+  setTimeout(function() {
+    is(events.length, 0, "setting timeout before send fires no events");
+    is(xhr.readyState, XMLHttpRequest.OPENED,
+       "reopened request stays open until send");
+    xhr.timeout = 0;
+    const watchdog = setTimeout(function() {
+      xhr.onload = xhr.onerror = xhr.onabort = xhr.ontimeout = null;
+      xhr.abort();
+      ok(false, "reused request completes after delayed send");
+      SimpleTest.finish();
+    }, 2000);
+    xhr.onload = function() {
+      clearTimeout(watchdog);
+      is(xhr.readyState, XMLHttpRequest.DONE, "reused request completes");
+      is(xhr.status, 200, "reused request succeeds after delayed send");
+      SimpleTest.finish();
+    };
+    xhr.onerror = xhr.onabort = xhr.ontimeout = function(event) {
+      clearTimeout(watchdog);
+      ok(false, "unexpected event after send: " + event.type);
+      SimpleTest.finish();
+    };
+    try {
+      xhr.send();
+    } catch (error) {
+      clearTimeout(watchdog);
+      ok(false, "reused request remains sendable: " + error);
+      SimpleTest.finish();
+    }
+  }, 100);
+};
+xhr.open("GET", "file_XHR_pass2.txt");
+xhr.send();
+</script>

@@ -50,6 +50,11 @@
 // The maximum allowed number of concurrent counters per page.
 #define MAX_PAGE_COUNTERS 10000
 
+// The maximum depth of console.group() nesting that is remembered. Deeper
+// groups are still reported, but a later groupEnd() then closes an outer
+// name (cosmetic).
+#define MAX_GROUP_STACK_DEPTH 10000
+
 // The maximum stacktrace depth when populating the stacktrace array used for
 // console.trace().
 #define DEFAULT_MAX_STACKTRACE_DEPTH 200
@@ -91,7 +96,7 @@ public:
     , mPrivate(false)
     , mTimeStamp(JS_Now() / PR_USEC_PER_MSEC)
     , mStartTimerValue(0)
-    , mStartTimerStatus(false)
+    , mStartTimerStatus(Console::eTimerUnknown)
     , mStopTimerDuration(0)
     , mStopTimerStatus(false)
     , mCountValue(MAX_PAGE_COUNTERS)
@@ -214,7 +219,7 @@ public:
   // when console.time() is used.
   DOMHighResTimeStamp mStartTimerValue;
   nsString mStartTimerLabel;
-  bool mStartTimerStatus;
+  Console::StartTimerStatus mStartTimerStatus;
 
   // These values are set in the owning thread and they contain the duration,
   // the name and the status of the StopTimer method. If status is false,
@@ -225,6 +230,10 @@ public:
   double mStopTimerDuration;
   nsString mStopTimerLabel;
   bool mStopTimerStatus;
+
+  // The group name of console.group(), groupCollapsed() and groupEnd(). Set on
+  // the owning thread, where the group stack is kept.
+  nsString mGroupName;
 
   // These 2 values are set by IncreaseCounter on the owning thread and they are
   // used CreateCounterValue. These members are set when console.count() is
@@ -972,13 +981,13 @@ METHOD(Error, "error")
 METHOD(Exception, "exception")
 METHOD(Debug, "debug")
 METHOD(Table, "table")
-METHOD(Clear, "clear")
+METHOD(Trace, "trace")
 
 /* static */ void
-Console::Trace(const GlobalObject& aGlobal)
+Console::Clear(const GlobalObject& aGlobal)
 {
   const Sequence<JS::Value> data;
-  Method(aGlobal, MethodTrace, NS_LITERAL_STRING("trace"), data);
+  Method(aGlobal, MethodClear, NS_LITERAL_STRING("clear"), data);
 }
 
 // Displays an interactive listing of all the properties of an object.
@@ -987,36 +996,47 @@ METHOD(Dirxml, "dirxml");
 
 METHOD(Group, "group")
 METHOD(GroupCollapsed, "groupCollapsed")
-METHOD(GroupEnd, "groupEnd")
 
 /* static */ void
-Console::Time(const GlobalObject& aGlobal, const JS::Handle<JS::Value> aTime)
+Console::GroupEnd(const GlobalObject& aGlobal)
 {
-  JSContext* cx = aGlobal.Context();
-
-  Sequence<JS::Value> data;
-  SequenceRooter<JS::Value> rooter(cx, &data);
-
-  if (!aTime.isUndefined() && !data.AppendElement(aTime, fallible)) {
-    return;
-  }
-
-  Method(aGlobal, MethodTime, NS_LITERAL_STRING("time"), data);
+  const Sequence<JS::Value> data;
+  Method(aGlobal, MethodGroupEnd, NS_LITERAL_STRING("groupEnd"), data);
 }
 
 /* static */ void
-Console::TimeEnd(const GlobalObject& aGlobal, const JS::Handle<JS::Value> aTime)
+Console::Time(const GlobalObject& aGlobal, const nsAString& aLabel)
+{
+  StringMethod(aGlobal, aLabel, MethodTime, NS_LITERAL_STRING("time"));
+}
+
+/* static */ void
+Console::TimeEnd(const GlobalObject& aGlobal, const nsAString& aLabel)
+{
+  StringMethod(aGlobal, aLabel, MethodTimeEnd, NS_LITERAL_STRING("timeEnd"));
+}
+
+/* static */ void
+Console::StringMethod(const GlobalObject& aGlobal, const nsAString& aLabel,
+                      MethodName aMethodName, const nsAString& aMethodString)
 {
   JSContext* cx = aGlobal.Context();
+
+  ClearException ce(cx);
 
   Sequence<JS::Value> data;
   SequenceRooter<JS::Value> rooter(cx, &data);
 
-  if (!aTime.isUndefined() && !data.AppendElement(aTime, fallible)) {
+  JS::Rooted<JS::Value> value(cx);
+  if (!dom::ToJSValue(cx, aLabel, &value)) {
     return;
   }
 
-  Method(aGlobal, MethodTimeEnd, NS_LITERAL_STRING("timeEnd"), data);
+  if (!data.AppendElement(value, fallible)) {
+    return;
+  }
+
+  Method(aGlobal, aMethodName, aMethodString, data);
 }
 
 /* static */ void
@@ -1124,7 +1144,11 @@ Console::Assert(const GlobalObject& aGlobal, bool aCondition,
   }
 }
 
-METHOD(Count, "count")
+/* static */ void
+Console::Count(const GlobalObject& aGlobal, const nsAString& aLabel)
+{
+  StringMethod(aGlobal, aLabel, MethodCount, NS_LITERAL_STRING("count"));
+}
 
 /* static */ void
 Console::NoopMethod(const GlobalObject& aGlobal)
@@ -1339,7 +1363,22 @@ Console::MethodInternal(JSContext* aCx, MethodName aMethodName,
     }
   }
 
-  if (aMethodName == MethodTime && !aData.IsEmpty()) {
+  if (aMethodName == MethodGroup || aMethodName == MethodGroupCollapsed) {
+    ComposeAndStoreGroupName(aCx, aData, callData->mGroupName);
+  }
+
+  else if (aMethodName == MethodGroupEnd) {
+    if (!UnstoreGroupName(callData->mGroupName)) {
+      // No event: drop the stored call data as the main-thread path below
+      // does (workers keep it for the debugger).
+      if (NS_IsMainThread()) {
+        UnstoreCallData(callData);
+      }
+      return;
+    }
+  }
+
+  else if (aMethodName == MethodTime && !aData.IsEmpty()) {
     callData->mStartTimerStatus = StartTimer(aCx, aData[0],
                                              monotonicTimer,
                                              callData->mStartTimerLabel,
@@ -1354,13 +1393,13 @@ Console::MethodInternal(JSContext* aCx, MethodName aMethodName,
   }
 
   else if (aMethodName == MethodCount) {
-    ConsoleStackEntry frame;
-    if (callData->mTopStackFrame) {
-      frame = *callData->mTopStackFrame;
+    callData->mCountValue = IncreaseCounter(aCx, aData, callData->mCountLabel);
+    if (!callData->mCountValue) {
+      if (NS_IsMainThread()) {
+        UnstoreCallData(callData);
+      }
+      return;
     }
-
-    callData->mCountValue = IncreaseCounter(aCx, frame, aData,
-                                            callData->mCountLabel);
   }
 
   if (NS_IsMainThread()) {
@@ -1580,7 +1619,7 @@ Console::PopulateConsoleNotificationInTheTargetScope(JSContext* aCx,
   if (aData->mMethodName == MethodGroup ||
       aData->mMethodName == MethodGroupCollapsed ||
       aData->mMethodName == MethodGroupEnd) {
-    ComposeGroupName(aCx, aArguments, event.mGroupName);
+    event.mGroupName = aData->mGroupName;
   }
 
   else if (aData->mMethodName == MethodTime && !aArguments.IsEmpty()) {
@@ -1948,9 +1987,9 @@ Console::MakeFormatString(nsCString& aFormat, int32_t aInteger,
 }
 
 void
-Console::ComposeGroupName(JSContext* aCx,
-                          const Sequence<JS::Value>& aData,
-                          nsAString& aName) const
+Console::ComposeAndStoreGroupName(JSContext* aCx,
+                                  const Sequence<JS::Value>& aData,
+                                  nsAString& aName)
 {
   for (uint32_t i = 0; i < aData.Length(); ++i) {
     if (i != 0) {
@@ -1970,9 +2009,26 @@ Console::ComposeGroupName(JSContext* aCx,
 
     aName.Append(string);
   }
+
+  if (mGroupStack.Length() < MAX_GROUP_STACK_DEPTH) {
+    mGroupStack.AppendElement(aName);
+  }
 }
 
 bool
+Console::UnstoreGroupName(nsAString& aName)
+{
+  if (mGroupStack.IsEmpty()) {
+    return false;
+  }
+
+  uint32_t pos = mGroupStack.Length() - 1;
+  aName = mGroupStack[pos];
+  mGroupStack.RemoveElementAt(pos);
+  return true;
+}
+
+Console::StartTimerStatus
 Console::StartTimer(JSContext* aCx, const JS::Value& aName,
                     DOMHighResTimeStamp aTimestamp,
                     nsAString& aTimerLabel,
@@ -1984,39 +2040,68 @@ Console::StartTimer(JSContext* aCx, const JS::Value& aName,
   *aTimerValue = 0;
 
   if (NS_WARN_IF(mTimerRegistry.Count() >= MAX_PAGE_TIMERS)) {
-    return false;
+    return eTimerMaxReached;
   }
 
   JS::Rooted<JS::Value> name(aCx, aName);
   JS::Rooted<JSString*> jsString(aCx, JS::ToString(aCx, name));
   if (NS_WARN_IF(!jsString)) {
-    return false;
+    return eTimerJSException;
   }
 
   nsAutoJSString label;
   if (NS_WARN_IF(!label.init(aCx, jsString))) {
-    return false;
-  }
-
-  DOMHighResTimeStamp entry = 0;
-  if (!mTimerRegistry.Get(label, &entry)) {
-    mTimerRegistry.Put(label, aTimestamp);
-  } else {
-    aTimestamp = entry;
+    return eTimerJSException;
   }
 
   aTimerLabel = label;
+
+  DOMHighResTimeStamp entry = 0;
+  if (mTimerRegistry.Get(label, &entry)) {
+    return eTimerAlreadyExists;
+  }
+
+  mTimerRegistry.Put(label, aTimestamp);
+
   *aTimerValue = aTimestamp;
-  return true;
+  return eTimerStarted;
+}
+
+void
+Console::StartTimerStatusToError(StartTimerStatus aStatus,
+                                 ConsoleTimerError& aError) const
+{
+  switch (aStatus) {
+  case eTimerAlreadyExists:
+    aError.mError.AssignLiteral("timerAlreadyExists");
+    break;
+
+  case eTimerJSException:
+    aError.mError.AssignLiteral("timerJSError");
+    break;
+
+  case eTimerMaxReached:
+    aError.mError.AssignLiteral("maxTimersExceeded");
+    break;
+
+  default:
+    MOZ_CRASH("Unsupported status");
+    break;
+  }
 }
 
 JS::Value
 Console::CreateStartTimerValue(JSContext* aCx, const nsAString& aTimerLabel,
                                DOMHighResTimeStamp aTimerValue,
-                               bool aTimerStatus) const
+                               StartTimerStatus aTimerStatus) const
 {
-  if (!aTimerStatus) {
+  MOZ_ASSERT(aTimerStatus != eTimerUnknown);
+
+  if (aTimerStatus != eTimerStarted) {
     RootedDictionary<ConsoleTimerError> error(aCx);
+
+    error.mName = aTimerLabel;
+    StartTimerStatusToError(aTimerStatus, error);
 
     JS::Rooted<JS::Value> value(aCx);
     if (!ToJSValue(aCx, error, &value)) {
@@ -2107,44 +2192,36 @@ Console::ArgumentsToValueList(const Sequence<JS::Value>& aData,
 }
 
 uint32_t
-Console::IncreaseCounter(JSContext* aCx, const ConsoleStackEntry& aFrame,
-                         const Sequence<JS::Value>& aArguments,
+Console::IncreaseCounter(JSContext* aCx, const Sequence<JS::Value>& aArguments,
                          nsAString& aCountLabel)
 {
   AssertIsOnOwningThread();
 
   ClearException ce(aCx);
 
-  nsAutoString key;
-  nsAutoString label;
+  MOZ_ASSERT(!aArguments.IsEmpty());
 
-  if (!aArguments.IsEmpty()) {
-    JS::Rooted<JS::Value> labelValue(aCx, aArguments[0]);
-    JS::Rooted<JSString*> jsString(aCx, JS::ToString(aCx, labelValue));
-
-    nsAutoJSString string;
-    if (jsString && string.init(aCx, jsString)) {
-      label = string;
-      key = string;
-    }
+  JS::Rooted<JS::Value> labelValue(aCx, aArguments[0]);
+  JS::Rooted<JSString*> jsString(aCx, JS::ToString(aCx, labelValue));
+  if (!jsString) {
+    return 0; // We cannot continue.
   }
 
-  if (key.IsEmpty()) {
-    key.Append(aFrame.mFilename);
-    key.Append(':');
-    key.AppendInt(aFrame.mLineNumber);
+  nsAutoJSString string;
+  if (!string.init(aCx, jsString)) {
+    return 0; // We cannot continue.
   }
+
+  aCountLabel = string;
 
   uint32_t count = 0;
-  if (!mCounterRegistry.Get(key, &count) &&
+  if (!mCounterRegistry.Get(aCountLabel, &count) &&
       mCounterRegistry.Count() >= MAX_PAGE_COUNTERS) {
     return MAX_PAGE_COUNTERS;
   }
 
   ++count;
-  mCounterRegistry.Put(key, count);
-
-  aCountLabel = label;
+  mCounterRegistry.Put(aCountLabel, count);
   return count;
 }
 

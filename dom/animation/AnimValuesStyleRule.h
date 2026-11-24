@@ -44,6 +44,11 @@ public:
   void AddValue(nsCSSPropertyID aProperty, const StyleAnimationValue &aValue);
   void AddValue(nsCSSPropertyID aProperty, StyleAnimationValue&& aValue);
 
+  bool HasValue(nsCSSPropertyID aProperty) const
+  {
+    return mAnimationValues.Contains(aProperty);
+  }
+
 private:
   ~AnimValuesStyleRule() {}
 

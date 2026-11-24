@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox54 XSLT default and explicit collation callers</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<body><script>
+SimpleTest.waitForExplicitFinish();
+try {
+  const parser = new DOMParser();
+  const input = parser.parseFromString("<items><item>beta</item><item>alpha</item><item>gamma</item></items>", "application/xml");
+  for (const language of ["", "en-US", "pl", "ja-JP-mac"]) {
+    for (const order of ["ascending", "descending"]) {
+      const lang = language ? ' lang="' + language + '"' : "";
+      const stylesheet = parser.parseFromString(
+        '<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">' +
+        '<xsl:output method="text"/><xsl:template match="/"><xsl:for-each select="items/item">' +
+        '<xsl:sort data-type="text" order="' + order + '"' + lang + '/>' +
+        '<xsl:value-of select="."/><xsl:text>|</xsl:text></xsl:for-each></xsl:template></xsl:stylesheet>',
+        "application/xml");
+      const processor = new XSLTProcessor();
+      processor.importStylesheet(stylesheet);
+      const output = processor.transformToFragment(input, document).textContent;
+      is(output, order === "ascending" ? "alpha|beta|gamma|" : "gamma|beta|alpha|",
+         "Actual XSLT sorting retains order with locale " + language + " and " + order);
+    }
+  }
+} catch (error) {
+  ok(false, "XSLT locale regression: " + error);
+}
+SimpleTest.finish();
+</script>

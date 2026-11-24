@@ -85,20 +85,16 @@ URLParams::Set(const nsAString& aName, const nsAString& aValue)
   param->mValue = aValue;
 }
 
-bool
+void
 URLParams::Delete(const nsAString& aName)
 {
-  bool found = false;
   for (uint32_t i = 0; i < mParams.Length();) {
     if (mParams[i].mKey.Equals(aName)) {
       mParams.RemoveElementAt(i);
-      found = true;
     } else {
       ++i;
     }
   }
-
-  return found;
 }
 
 void
@@ -345,7 +341,7 @@ URLSearchParams::Constructor(const GlobalObject& aGlobal,
     for (uint32_t i = 0; i < list.Length(); ++i) {
       const Sequence<nsString>& item = list[i];
       if (item.Length() != 2) {
-        aRv.Throw(NS_ERROR_DOM_TYPE_ERR);
+        aRv.ThrowTypeError<MSG_DOM_OPERATION_FAILED>();
         return nullptr;
       }
       sp->Append(item[0], item[1]);
@@ -404,9 +400,8 @@ URLSearchParams::Has(const nsAString& aName)
 void
 URLSearchParams::Delete(const nsAString& aName)
 {
-  if (mParams->Delete(aName)) {
-    NotifyObserver();
-  }
+  mParams->Delete(aName);
+  NotifyObserver();
 }
 
 void

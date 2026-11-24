@@ -32,6 +32,19 @@
 namespace mozilla {
 namespace dom {
 
+static void
+CopyUnaligned(void* aDestination, const void* aSource, size_t aLength)
+{
+  // Volatile byte copies keep GCC from recreating unaligned PPC word accesses.
+  volatile uint8_t* destination =
+    static_cast<volatile uint8_t*>(aDestination);
+  const volatile uint8_t* source =
+    static_cast<const volatile uint8_t*>(aSource);
+  while (aLength--) {
+    *destination++ = *source++;
+  }
+}
+
 /**
  * Returns whether or not the sub-resource about to be loaded is eligible
  * for integrity checks. If it's not, the checks will be skipped and the
@@ -221,6 +234,8 @@ SRICheckDataVerifier::SRICheckDataVerifier(const SRIMetadata& aMetadata,
                                            nsIConsoleReportCollector* aReporter)
   : mCryptoHash(nullptr),
     mBytesHashed(0),
+    mHashLength(0),
+    mHashType(0),
     mInvalidMetadata(false),
     mComplete(false)
 {
@@ -411,7 +426,9 @@ SRICheckDataVerifier::Verify(const SRIMetadata& aMetadata,
 uint32_t
 SRICheckDataVerifier::DataSummaryLength()
 {
-  MOZ_ASSERT(!mInvalidMetadata);
+  if (mInvalidMetadata) {
+    return EmptyDataSummaryLength();
+  }
   return sizeof(mHashType) + sizeof(mHashLength) + mHashLength;
 }
 
@@ -435,13 +452,14 @@ SRICheckDataVerifier::DataSummaryLength(uint32_t aDataLen, const uint8_t* aData,
 
   // decode the content of the buffer
   size_t offset = sizeof(mHashType);
-  size_t len = *reinterpret_cast<const decltype(mHashLength)*>(&aData[offset]);
+  decltype(mHashLength) len;
+  CopyUnaligned(&len, &aData[offset], sizeof(len));
   offset += sizeof(mHashLength);
 
   SRIVERBOSE(("SRICheckDataVerifier::DataSummaryLength, header {%x, %x, %x, %x, %x, ...}",
               aData[0], aData[1], aData[2], aData[3], aData[4]));
 
-  if (offset + len > aDataLen) {
+  if (len > aDataLen - offset) {
     SRILOG(("SRICheckDataVerifier::DataSummaryLength, encoded length[%u] overflow the buffer size", aDataLen));
     SRIVERBOSE(("SRICheckDataVerifier::DataSummaryLength, offset[%u], len[%u]",
                 uint32_t(offset), uint32_t(len)));
@@ -454,10 +472,10 @@ SRICheckDataVerifier::DataSummaryLength(uint32_t aDataLen, const uint8_t* aData,
 nsresult
 SRICheckDataVerifier::ImportDataSummary(uint32_t aDataLen, const uint8_t* aData)
 {
-  MOZ_ASSERT(!mInvalidMetadata); // mHashType and mHashLength should be valid
   MOZ_ASSERT(!mCryptoHash); // EnsureCryptoHash should not have been called
   NS_ENSURE_ARG_POINTER(aData);
   if (mInvalidMetadata) {
+    mComplete = true;
     return NS_OK; // ignoring any data updates, see mInvalidMetadata usage
   }
 
@@ -480,10 +498,11 @@ SRICheckDataVerifier::ImportDataSummary(uint32_t aDataLen, const uint8_t* aData)
   }
   offset += sizeof(mHashType);
 
-  if (*reinterpret_cast<const decltype(mHashLength)*>(&aData[offset]) != mHashLength) {
+  decltype(mHashLength) hashLength;
+  CopyUnaligned(&hashLength, &aData[offset], sizeof(hashLength));
+  if (hashLength != mHashLength) {
     SRILOG(("SRICheckDataVerifier::ImportDataSummary, hash length[%d] does not match[%d]",
-            *reinterpret_cast<const decltype(mHashLength)*>(&aData[offset]),
-             mHashLength));
+            hashLength, mHashLength));
     return NS_ERROR_SRI_UNEXPECTED_HASH_TYPE;
   }
   offset += sizeof(mHashLength);
@@ -507,7 +526,7 @@ SRICheckDataVerifier::ExportDataSummary(uint32_t aDataLen, uint8_t* aData)
   size_t offset = 0;
   *reinterpret_cast<decltype(mHashType)*>(&aData[offset]) = mHashType;
   offset += sizeof(mHashType);
-  *reinterpret_cast<decltype(mHashLength)*>(&aData[offset]) = mHashLength;
+  CopyUnaligned(&aData[offset], &mHashLength, sizeof(mHashLength));
   offset += sizeof(mHashLength);
 
   SRIVERBOSE(("SRICheckDataVerifier::ExportDataSummary, header {%x, %x, %x, %x, %x, ...}",
@@ -529,7 +548,8 @@ SRICheckDataVerifier::ExportEmptyDataSummary(uint32_t aDataLen, uint8_t* aData)
   size_t offset = 0;
   *reinterpret_cast<decltype(mHashType)*>(&aData[offset]) = 0;
   offset += sizeof(mHashType);
-  *reinterpret_cast<decltype(mHashLength)*>(&aData[offset]) = 0;
+  decltype(mHashLength) hashLength = 0;
+  CopyUnaligned(&aData[offset], &hashLength, sizeof(hashLength));
   offset += sizeof(mHashLength);
 
   SRIVERBOSE(("SRICheckDataVerifier::ExportEmptyDataSummary, header {%x, %x, %x, %x, %x, ...}",

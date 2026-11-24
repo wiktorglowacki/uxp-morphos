@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox54 XHR Unicode scalar strings in Window and Worker</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script src="firefox54_usv_worker.js"></script>
+<body>
+<script>
+SimpleTest.waitForExplicitFinish();
+(async function() {
+  var worker;
+  function admit(rows, scope) {
+    is(rows.length, 24, scope + " runs every Unicode XHR assertion");
+    rows.forEach(function(row) { ok(row.pass, scope + ": " + row.message); });
+  }
+  try {
+    admit(await xhrUnicodeChecks(), "Window");
+    worker = new Worker("firefox54_usv_worker.js");
+    await new Promise(function(resolve, reject) {
+      worker.onmessage = function(event) { admit(event.data, "Worker"); resolve(); };
+      worker.onerror = function(error) { reject(Error(error.message)); };
+      worker.postMessage("check");
+    });
+  } catch (error) { ok(false, "Unicode XHR regression failed: " + error); }
+  finally {
+    if (worker) worker.terminate();
+    SimpleTest.finish();
+  }
+})();
+</script>

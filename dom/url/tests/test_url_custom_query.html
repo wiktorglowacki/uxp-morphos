@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Custom-protocol URL path and query (Mozilla bug 1310483)</title>
+<script src="/tests/SimpleTest/SimpleTest.js"></script>
+<link rel="stylesheet" href="/tests/SimpleTest/test.css">
+<script>
+for (let tag of [null, "a", "area"]) {
+  let url = tag ? document.createElement(tag) : new URL("doge:amaze?wow=true&such=false#fragment");
+  url.href = "doge:amaze?wow=true&such=false#fragment";
+  let label = tag || "URL";
+  is(url.pathname, "amaze", label + " separates an opaque path from its query");
+  is(url.search, "?wow=true&such=false", label + " returns the query");
+  is(url.hash, "#fragment", label + " preserves the fragment");
+  url.search = "?changed=yes";
+  is(url.search, "?changed=yes", label + " can replace the query");
+  is(url.href, "doge:amaze?changed=yes#fragment", label + " updates href without losing path or fragment");
+  for (let [input, encoded] of [["test#ref", "test%23ref"],
+                                 ["a b", "a%20b"],
+                                 ["café", "caf%C3%A9"],
+                                 ["a%23b", "a%23b"]]) {
+    url.search = input;
+    is(url.href, "doge:amaze?" + encoded + "#fragment",
+       label + " escapes query delimiters without double-escaping percent sequences");
+  }
+  url.search = "";
+  is(url.href, "doge:amaze#fragment", label + " can remove the query");
+  url.pathname = "ignored";
+  is(url.pathname, "amaze", label + " leaves an opaque pathname unchanged");
+  url.search = "?";
+  is(url.href, "doge:amaze?#fragment", label + " preserves an explicitly empty query");
+  url.href = "doge:amaze#fragment?not-a-query";
+  is(url.pathname, "amaze", label + " keeps fragment text out of the path");
+  is(url.search, "", label + " does not treat a fragment question mark as a query");
+  url.href = "http://example.com/x?a=true&b=false#fragment";
+  is(url.pathname, "/x", label + " keeps standard URL path behavior");
+  is(url.search, "?a=true&b=false", label + " keeps standard URL query behavior");
+  url.pathname = "/changed";
+  is(url.href, "http://example.com/changed?a=true&b=false#fragment", label + " keeps standard path setter behavior");
+}
+</script>
