@@ -199,7 +199,9 @@ FirstNon8Bit(const char16_t *str, const char16_t *end)
   }
 #endif
 #ifdef HAVE_ALTIVEC
-  return mozilla::VMX::FirstNon8Bit(str, end);
+  if (mozilla::supports_vmx()) {
+    return mozilla::VMX::FirstNon8Bit(str, end);
+  }
 #endif
 
   return FirstNon8BitUnvectorized(str, end);

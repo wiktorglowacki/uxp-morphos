@@ -168,6 +168,10 @@ protected:
   AutoTArray<nsIContent*, 8> mEndNodes;
   AutoTArray<int32_t, 8>     mEndOffsets;
   AutoTArray<AutoTArray<nsINode*, 8>, 8> mRangeContexts;
+  // Whether the serializer cares about being notified to scan elements to
+  // keep track of whether they are preformatted.  This stores the out
+  // argument of nsIContentSerializer::Init().
+  bool              mNeedsPreformatScanning;
   bool              mHaltRangeHint;
   // Used when context has already been serialized for
   // table cell selections (where parent is <tr>)
@@ -202,6 +206,7 @@ void nsDocumentEncoder::Initialize(bool aClearCachedSerializer)
   mEndDepth = 0;
   mStartRootIndex = 0;
   mEndRootIndex = 0;
+  mNeedsPreformatScanning = false;
   mHaltRangeHint = false;
   mDisableContextSerialize = false;
   mNodeIsContainer = false;
@@ -332,6 +337,10 @@ nsDocumentEncoder::SerializeNodeStart(nsINode* aNode,
                                       nsAString& aStr,
                                       nsINode* aOriginalNode)
 {
+  if (mNeedsPreformatScanning && aNode->IsElement()) {
+    mSerializer->ScanElementForPreformat(aNode->AsElement());
+  }
+
   if (!IsVisibleNode(aNode))
     return NS_OK;
 
@@ -410,6 +419,10 @@ nsDocumentEncoder::SerializeNodeEnd(nsINode* aOriginalNode,
                                     nsAString& aStr,
                                     nsINode* aFixupNode)
 {
+  if (mNeedsPreformatScanning && aOriginalNode->IsElement()) {
+    mSerializer->ForgetElementForPreformat(aOriginalNode->AsElement());
+  }
+
   if (!IsVisibleNode(aOriginalNode))
     return NS_OK;
 
@@ -1072,7 +1085,9 @@ nsDocumentEncoder::EncodeToStringWithMaxLength(uint32_t aMaxLength,
   nsresult rv = NS_OK;
 
   bool rewriteEncodingDeclaration = !(mSelection || mRange || mNode) && !(mFlags & OutputDontRewriteEncodingDeclaration);
-  mSerializer->Init(mFlags, mWrapColumn, mCharset.get(), mIsCopying, rewriteEncodingDeclaration);
+  mSerializer->Init(mFlags, mWrapColumn, mCharset.get(),
+                    mIsCopying, rewriteEncodingDeclaration,
+                    &mNeedsPreformatScanning);
 
   if (mSelection) {
     nsCOMPtr<nsIDOMRange> range;

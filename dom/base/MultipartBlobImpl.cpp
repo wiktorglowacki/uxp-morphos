@@ -5,6 +5,7 @@
 
 #include "MultipartBlobImpl.h"
 #include "jsfriendapi.h"
+#include "mozilla/CheckedInt.h"
 #include "mozilla/dom/BlobSet.h"
 #include "mozilla/dom/FileBinding.h"
 #include "mozilla/dom/UnionTypes.h"
@@ -185,7 +186,31 @@ MultipartBlobImpl::InitializeBlob(JSContext* aCx,
 
     if (data.IsBlob()) {
       RefPtr<Blob> blob = data.GetAsBlob().get();
-      blobSet.AppendBlobImpl(blob->Impl());
+      // Local hardening: take the parts of a multipart blob, not the blob, so
+      // b = new Blob([b]) chains stay one level deep. Teardown, SetMutable,
+      // MayBeClonedToOtherThreads, CreateSlice, GetInternalStream and
+      // structured clone all recurse once per nesting level, and a deep chain
+      // overruns the thread stack (no guard page on MorphOS).
+      // Parts are copied only while the new blob stays within
+      // kMaxFlattenedBlobParts, so b = new Blob([b, b]) cannot grow a part
+      // list exponentially; past that a blob nests one level, and
+      // SetLengthAndModifiedDate() refuses more than kMaxBlobNestingDepth.
+      const nsTArray<RefPtr<BlobImpl>>* subBlobImpls = blob->GetSubBlobImpls();
+      if (subBlobImpls &&
+          blobSet.GetBlobImpls().Length() + subBlobImpls->Length() <=
+            kMaxFlattenedBlobParts) {
+        for (uint32_t j = 0; j < subBlobImpls->Length(); ++j) {
+          aRv = blobSet.AppendBlobImpl((*subBlobImpls)[j]);
+          if (aRv.Failed()) {
+            return;
+          }
+        }
+      } else {
+        aRv = blobSet.AppendBlobImpl(blob->Impl());
+        if (aRv.Failed()) {
+          return;
+        }
+      }
     }
 
     else if (data.IsUSVString()) {
@@ -233,6 +258,8 @@ MultipartBlobImpl::SetLengthAndModifiedDate(ErrorResult& aRv)
   uint64_t totalLength = 0;
   int64_t lastModified = 0;
   bool lastModifiedSet = false;
+  CheckedInt<size_t> allocationSize = 0;
+  uint32_t maxChildDepth = 0;
 
   for (uint32_t index = 0, count = mBlobImpls.Length(); index < count; index++) {
     RefPtr<BlobImpl>& blob = mBlobImpls[index];
@@ -250,6 +277,9 @@ MultipartBlobImpl::SetLengthAndModifiedDate(ErrorResult& aRv)
     MOZ_ASSERT(UINT64_MAX - subBlobLength >= totalLength);
     totalLength += subBlobLength;
 
+    allocationSize += blob->GetAllocationSize();
+    maxChildDepth = std::max(maxChildDepth, blob->NestingDepth());
+
     if (blob->IsFile()) {
       int64_t partLastModified = blob->GetLastModified(aRv);
       if (NS_WARN_IF(aRv.Failed())) {
@@ -263,7 +293,15 @@ MultipartBlobImpl::SetLengthAndModifiedDate(ErrorResult& aRv)
     }
   }
 
+  if (maxChildDepth >= kMaxBlobNestingDepth) {
+    // Too deep to walk recursively; the caller drops this impl.
+    aRv.Throw(NS_ERROR_DOM_QUOTA_EXCEEDED_ERR);
+    return;
+  }
+  mDepth = maxChildDepth + 1;
+
   mLength = totalLength;
+  mAllocationSize = allocationSize.isValid() ? allocationSize.value() : SIZE_MAX;
 
   if (mIsFile) {
     // We cannot use PR_Now() because bug 493756 and, for this reason:

@@ -145,7 +145,9 @@ nsStructuredCloneContainer::GetDataAsBase64(nsAString &aOut)
   }
 
   nsAutoCString binaryData;
-  binaryData.SetLength(size);
+  if (!binaryData.SetLength(size, fallible)) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
   Data().ReadBytes(iter, binaryData.BeginWriting(), size);
   nsAutoCString base64Data;
   nsresult rv = Base64Encode(binaryData, base64Data);
@@ -153,7 +155,11 @@ nsStructuredCloneContainer::GetDataAsBase64(nsAString &aOut)
     return rv;
   }
 
-  CopyASCIItoUTF16(base64Data, aOut);
+  // aOut was truncated above, so appending is copying.
+  if (!AppendASCIItoUTF16(base64Data, aOut, fallible)) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
+
   return NS_OK;
 }
 

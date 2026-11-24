@@ -172,6 +172,9 @@ public:
     // Execute the compiled script and ignore the return value.
     [[nodiscard]] nsresult ExecScript();
 
+    // Execute a script decoded before the request became ready to run.
+    [[nodiscard]] nsresult ExecScript(JS::Handle<JSScript*> aScript);
+
     // Execute the compiled script a get the return value.
     //
     // Copy the returned value into the mutable handle argument. In case of a

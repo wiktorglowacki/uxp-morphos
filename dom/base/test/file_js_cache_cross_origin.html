@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Preserve muted errors when executing cached cross-origin script</title>
+  <script>
+    window.bytecodeCacheResult = "cross-origin error pending";
+    window.bytecodeCachePromise = new Promise(function(resolve) {
+      window.onerror = function(message, source, line, column, error) {
+        window.bytecodeCacheResult =
+          [message, source || "", line, column, error == null].join("|");
+        resolve();
+        return true;
+      };
+    });
+
+    var script = document.createElement("script");
+    script.id = "watchme";
+    if (location.search == "?native=1") {
+      script.src = location.protocol + "//" + location.hostname + ":" +
+                   (Number(location.port) + 1) +
+                   "/file_js_cache_cross_origin_throw.js";
+    } else {
+      script.src = "http://example.org" +
+                   location.pathname.replace(/[^/]+$/, "") +
+                   "file_js_cache_cross_origin_throw.js";
+    }
+    document.head.appendChild(script);
+  </script>
+</head>
+<body></body>
+</html>

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>Firefox 54 nested object fallback and media suppression</title>
+    <script type="text/javascript" src="/tests/SimpleTest/SimpleTest.js"></script>
+    <link rel="stylesheet" type="text/css" href="/tests/SimpleTest/test.css"/>
+    <script type="application/javascript">
+     SimpleTest.waitForExplicitFinish();
+     var index = 0;
+     function startTest() {
+       is(index, 12, "Should have loaded all passing frames.");
+       for (let id of ["video-static", "audio-static", "video-dynamic", "audio-dynamic"]) {
+         is(document.getElementById(id).contentDocument, null,
+            "Object inside media has no loaded document: " + id);
+       }
+       is(document.querySelectorAll("video object, audio object, video embed, audio embed").length,
+          8, "All static and attribute-change media cases ran");
+       SimpleTest.finish();
+     }
+    </script>
+  </head>
+  <body onload="startTest()">
+    <object data="file_bug1263696_frame_pass.html" style="width: 100px; height: 100px">
+      <object type="text/html" data="file_bug1263696_frame_fail.html"></object>
+    </object>
+    <object style="width: 100px; height: 100px" data="data:application/x-does-not-exist,test">
+      <object type="text/html" data="file_bug1263696_frame_pass.html"></object>
+    </object>
+    <object style="width: 100px; height: 100px" data="data:application/x-does-not-exist,test">
+      <div></div>
+      <object type="text/html" data="file_bug1263696_frame_pass.html"></object>
+    </object>
+    <object style="width: 100px; height: 100px" data="data:application/x-does-not-exist,test">
+      <div>
+        <object type="text/html" data="file_bug1263696_frame_pass.html"></object>
+      </div>
+    </object>
+    <object style="width: 100px; height: 100px" data="data:application/x-does-not-exist,test">
+      <object type="text/html" data="file_bug1263696_frame_pass.html"></object>
+      <object type="text/html" data="file_bug1263696_frame_pass.html"></object>
+      <object data="file_bug1263696_frame_pass.html">
+        <object type="text/html" data="file_bug1263696_frame_fail.html"></object>
+      </object>
+      <object data="data:application/x-does-not-exist,test">
+        <object type="text/html" data="file_bug1263696_frame_pass.html"></object>
+      </object>
+    </object>
+    <div>
+      <object data="file_bug1263696_frame_pass.html" style="width: 100px; height: 100px"></object>
+      <object type="text/html" data="file_bug1263696_frame_pass.html"></object>
+    </div>
+    <div>
+      <object type="text/html" data="file_bug1263696_frame_pass.html"></object>
+      <object data="file_bug1263696_frame_pass.html" style="width: 100px; height: 100px"></object>
+    </div>
+    <video>
+      <object id="video-static" type="text/html" data="file_bug1263696_frame_fail.html"></object>
+      <embed type="text/html" src="file_bug1263696_frame_fail.html">
+    </video>
+    <audio>
+      <object id="audio-static" type="text/html" data="file_bug1263696_frame_fail.html"></object>
+      <embed type="text/html" src="file_bug1263696_frame_fail.html">
+    </audio>
+    <video>
+      <object id="video-dynamic" type="text/html"></object>
+      <embed id="video-embed-dynamic" type="text/html">
+    </video>
+    <audio>
+      <object id="audio-dynamic" type="text/html"></object>
+      <embed id="audio-embed-dynamic" type="text/html">
+    </audio>
+    <script>
+      for (let id of ["video-dynamic", "audio-dynamic"]) {
+        document.getElementById(id).data = "file_bug1263696_frame_fail.html";
+      }
+      for (let id of ["video-embed-dynamic", "audio-embed-dynamic"]) {
+        document.getElementById(id).src = "file_bug1263696_frame_fail.html";
+      }
+    </script>
+  </body>
+</html>

@@ -72,16 +72,20 @@ try {
 
   // Create a scoped DOMFile so the gc will happily get rid of it.
   {
-    let dirfile = File.createFromNsIFile(tmp, { temporary: true });
-    ok(true, "Temporary File() created");
-    let reader = new FileReader();
-    reader.readAsArrayBuffer(dirfile);
-    reader.onload = function(event) {
-      let buffer = event.target.result;
-      ok(buffer.byteLength > 0,
-         "Blob size should be > 0 : " + buffer.byteLength);
-      cleanup(tmp);
-    }
+    File.createFromNsIFile(tmp, { temporary: true }).then(function(dirfile) {
+      ok(true, "Temporary File() created");
+      let reader = new FileReader();
+      reader.readAsArrayBuffer(dirfile);
+      reader.onload = function(event) {
+        let buffer = event.target.result;
+        ok(buffer.byteLength > 0,
+           "Blob size should be > 0 : " + buffer.byteLength);
+        cleanup(tmp);
+      };
+    }, function(error) {
+      ok(false, "Unable to create temporary File: " + error);
+      SimpleTest.finish();
+    });
   }
 } catch (e) {
   ok(false, "Unable to create the File() object : " + e);

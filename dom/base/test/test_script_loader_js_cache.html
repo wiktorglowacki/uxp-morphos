@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html>
+<!-- https://bugzilla.mozilla.org/show_bug.cgi?id=900784 -->
+<!-- The JS bytecode cache is not supposed to be observable. To make it
+     observable, the ScriptLoader is instrumented to trigger events on the
+     script tag. These events are followed to reconstruct the code path taken by
+     the script loader and associate a simple name which is checked in these
+     test cases.
+-->
+<head>
+  <meta charset="utf-8">
+  <title>Test for saving and loading bytecode in/from the necko cache</title>
+  <script src="/resources/testharness.js"></script>
+  <script src="/resources/testharnessreport.js"></script>
+  <script type="application/javascript">
+    // This is the state machine of the trace events produced by the
+    // ScriptLoader. This state machine is used to give a name to each
+    // code path, such that we can assert each code path with a single word.
+    var scriptLoaderStateMachine = {
+      "scriptloader_load_source": {
+        "scriptloader_execute": {
+          "scriptloader_encode": {
+            "scriptloader_bytecode_saved": "bytecode_saved",
+            "scriptloader_bytecode_failed": "bytecode_failed"
+          },
+          "scriptloader_no_encode": "source_exec"
+        }
+      },
+      "scriptloader_load_bytecode": {
+        "scriptloader_fallback": {
+          // Replicate the top-level state machine without
+          // "scriptloader_load_bytecode" transition.
+          "scriptloader_load_source": {
+            "scriptloader_execute": {
+              "scriptloader_encode": {
+                "scriptloader_bytecode_saved": "fallback_bytecode_saved",
+                "scriptloader_bytecode_failed": "fallback_bytecode_failed"
+              },
+              "scriptloader_no_encode": "fallback_source_exec"
+            }
+          }
+        },
+        "scriptloader_execute": "bytecode_exec"
+      }
+    };
+
+    const bytecodeCacheResult = "compiled script executed";
+    var offThreadDecodeStarts = 0;
+    var cacheFlushObservers = [];
+
+    function FlushCache() {
+      const Ci = SpecialPowers.Ci;
+      const { Services } = SpecialPowers.Cu.import(
+        "resource://gre/modules/Services.jsm");
+      return new Promise((resolve, reject) => {
+        setTimeout(() => {
+          var observer;
+          var timeout;
+          var finished = false;
+          function finish(error) {
+            if (finished)
+              return;
+            finished = true;
+            if (timeout)
+              clearTimeout(timeout);
+            var index = cacheFlushObservers.indexOf(observer);
+            if (index != -1)
+              cacheFlushObservers.splice(index, 1);
+            if (observer) {
+              try {
+                Services.obs.removeObserver(
+                  observer, "cacheservice:purge-memory-pools");
+              } catch (unused) {}
+            }
+            if (error)
+              reject(error);
+            else
+              resolve();
+          }
+          try {
+            SpecialPowers.forceGC();
+            observer = {
+              observe() {
+                finish();
+              }
+            };
+            cacheFlushObservers.push(observer);
+            timeout = setTimeout(() => {
+              finish(new Error("Cache flush timed out after 45000 ms"));
+            }, 45000);
+            Services.cache2.QueryInterface(Ci.nsICacheTesting).flush(observer);
+          } catch (error) {
+            finish(error);
+          }
+        }, 0);
+      });
+    }
+
+    function WaitForScriptTagEvent(url, expectedResult, eventHook,
+                                   ignoreUnexpectedEvents, expectedCompleted) {
+      var iframe = document.createElement("iframe");
+      document.body.appendChild(iframe);
+
+      var stateMachine = scriptLoaderStateMachine;
+      var stateHistory = [];
+      var stateMachineResolve, stateMachineReject;
+      var statePromise = new Promise((resolve, reject) => {
+        stateMachineResolve = resolve;
+        stateMachineReject = reject;
+      });
+      var ping = 0;
+      var bytecodeCompleted = 0;
+      var settled = false;
+      var navigationResolve;
+      var navigationComplete = new Promise(resolveNavigation => {
+        navigationResolve = resolveNavigation;
+      });
+      const navigationURL = new URL(url, location.href).href;
+      function onNavigationLoad() {
+        if (iframe.contentWindow.location.href != navigationURL)
+          return;
+        iframe.removeEventListener("load", onNavigationLoad, true);
+        // Finish target onload work before removing the frame and flushing.
+        setTimeout(navigationResolve, 0);
+      }
+      iframe.addEventListener("load", onNavigationLoad, true);
+
+      // Walk the script loader state machine with the emitted events.
+      function log_event(evt) {
+        if (settled)
+          return;
+        // If we have multiple script tags in the loaded source, make sure
+        // we only watch a single one.
+        if (!evt.target || evt.target.id != "watchme" ||
+            evt.target.ownerDocument != iframe.contentDocument)
+          return;
+
+        try {
+          if (eventHook)
+            eventHook(evt);
+          if (ignoreUnexpectedEvents && typeof stateMachine == "object" &&
+              !Object.prototype.hasOwnProperty.call(stateMachine, evt.type)) {
+            return;
+          }
+
+          dump("## ScriptLoader event: " + evt.type + "\n");
+          stateHistory.push(evt.type)
+          if (typeof stateMachine == "object")
+            stateMachine = stateMachine[evt.type];
+          if (typeof stateMachine == "string") {
+            // We arrived to a final state, report the name of it.
+            settled = true;
+            var result = stateMachine;
+            if (ping) {
+              result = `${result} & ping(=${ping})`;
+            }
+            stateMachineResolve(result);
+          } else if (stateMachine === undefined) {
+            // We followed an unknown transition, report the known history.
+            settled = true;
+            stateMachineReject(stateHistory);
+          }
+        } catch (error) {
+          settled = true;
+          stateMachineReject(error);
+        }
+      }
+
+      var iwin = iframe.contentWindow;
+      iwin.addEventListener("scriptloader_load_source", log_event);
+      iwin.addEventListener("scriptloader_load_bytecode", log_event);
+      iwin.addEventListener("scriptloader_generate_bytecode", log_event);
+      iwin.addEventListener("scriptloader_execute", log_event);
+      iwin.addEventListener("scriptloader_bytecode_executed", (evt) => {
+        if (evt.target && evt.target.id == "watchme" &&
+            evt.target.ownerDocument == iframe.contentDocument)
+          bytecodeCompleted++;
+      });
+      iwin.addEventListener("scriptloader_encode", log_event);
+      iwin.addEventListener("scriptloader_no_encode", log_event);
+      iwin.addEventListener("scriptloader_bytecode_saved", log_event);
+      iwin.addEventListener("scriptloader_bytecode_failed", log_event);
+      iwin.addEventListener("scriptloader_fallback", log_event);
+      iwin.addEventListener("scriptloader_decode_offthread", (evt) => {
+        if (!settled && evt.target && evt.target.id == "watchme" &&
+            evt.target.ownerDocument == iframe.contentDocument)
+          offThreadDecodeStarts += 1;
+      });
+      iwin.addEventListener("ping", (evt) => {
+        if (settled)
+          return;
+        ping += 1;
+        dump(`## Content event: ${evt.type} (=${ping})\n`);
+      });
+      iframe.src = url;
+
+      return statePromise.then(async result => {
+        try {
+          var completions = [navigationComplete];
+          if (iwin.bytecodeCachePromise)
+            completions.push(iwin.bytecodeCachePromise);
+          var semanticTimer;
+          try {
+            await Promise.race([
+              Promise.all(completions),
+              new Promise((unused, rejectSemantic) => {
+                semanticTimer = setTimeout(() => {
+                  rejectSemantic(new Error(
+                    "Timed out waiting for document completion: " + url));
+                }, 90000);
+              })
+            ]);
+          } finally {
+            clearTimeout(semanticTimer);
+          }
+          if (expectedResult !== undefined) {
+            assert_equals(iwin.bytecodeCacheResult, expectedResult,
+                          "The compiled script produced the expected result");
+          }
+          if (expectedCompleted !== undefined) {
+            assert_equals(bytecodeCompleted, expectedCompleted,
+                          "Completed bytecode executions match expectation");
+          }
+        } finally {
+          iframe.removeEventListener("load", onNavigationLoad, true);
+          document.body.removeChild(iframe);
+        }
+        await FlushCache();
+        return result;
+      }, error => {
+        iframe.removeEventListener("load", onNavigationLoad, true);
+        document.body.removeChild(iframe);
+        throw error;
+      });
+    }
+
+    function CancelOffThreadDecode(url) {
+      return new Promise(resolve => {
+        var iframe = document.createElement("iframe");
+        var navigated = false;
+        document.body.appendChild(iframe);
+        var iwin = iframe.contentWindow;
+        iwin.addEventListener("scriptloader_decode_offthread", evt => {
+          if (!evt.target || evt.target.id != "watchme" || navigated ||
+              evt.target.ownerDocument != iframe.contentDocument)
+            return;
+          offThreadDecodeStarts += 1;
+          navigated = true;
+          iframe.src = "about:blank";
+        });
+        iframe.onload = function() {
+          if (!navigated || iframe.contentWindow.location.href != "about:blank")
+            return;
+          document.body.removeChild(iframe);
+          resolve();
+        };
+        iframe.src = url;
+      });
+    }
+
+    function LoadFrame(url) {
+      return new Promise(resolve => {
+        var iframe = document.createElement("iframe");
+        iframe.onload = function() {
+          var result = {
+            script: iframe.contentWindow.bytecodeCacheResult,
+            sri: iframe.contentWindow.bytecodeCacheSRIResult
+          };
+          document.body.removeChild(iframe);
+          resolve(result);
+        };
+        document.body.appendChild(iframe);
+        iframe.src = url;
+      });
+    }
+
+    function CorruptCachedBytecode(url) {
+      const Ci = SpecialPowers.Ci;
+      const Cr = SpecialPowers.Cr;
+      const { Services } = SpecialPowers.Cu.import(
+        "resource://gre/modules/Services.jsm");
+      const { LoadContextInfo } = SpecialPowers.Cu.import(
+        "resource://gre/modules/LoadContextInfo.jsm");
+      const storage = Services.cache2.diskCacheStorage(LoadContextInfo.default,
+                                                       false);
+      const uri = Services.io.newURI(new URL(url, location.href).href, null,
+                                     null);
+      const bytecodeType = "javascript/moz-bytecode-" +
+                           Services.appinfo.appBuildID;
+
+      return new Promise((resolve, reject) => {
+        const listener = {
+          QueryInterface(iid) {
+            if (iid.equals(Ci.nsICacheEntryOpenCallback) ||
+                iid.equals(Ci.nsISupports)) {
+              return this;
+            }
+            throw Cr.NS_ERROR_NO_INTERFACE;
+          },
+
+          onCacheEntryCheck() {
+            return Ci.nsICacheEntryOpenCallback.ENTRY_WANTED;
+          },
+
+          onCacheEntryAvailable(entry, isNew, appCache, status) {
+            try {
+              assert_equals(status, Cr.NS_OK,
+                            "The script cache entry was opened");
+              assert_equals(isNew, false,
+                            "The script cache entry already existed");
+              let output = entry.openAlternativeOutputStream(bytecodeType);
+              // SRICheckDataVerifier::EmptyDataSummaryLength() is five bytes:
+              // a zero hash type followed by a zero uint32 hash length. Keep
+              // that header valid so this reaches SpiderMonkey's decoder,
+              // rather than merely exercising the SRI-summary fallback.
+              const corrupt = "\x00\x00\x00\x00\x00broken XDR";
+              assert_equals(output.write(corrupt, corrupt.length),
+                            corrupt.length,
+                            "The complete corrupt alternate data was written");
+              output.close();
+              output = null;
+              entry = null;
+              FlushCache().then(resolve, reject);
+            } catch (error) {
+              reject(error);
+            }
+          }
+        };
+
+        storage.asyncOpenURI(uri, "", Ci.nsICacheStorage.OPEN_READONLY,
+                             listener);
+      });
+    }
+
+    function TruncateCachedBytecode(url, minimumLength) {
+      const Ci = SpecialPowers.Ci;
+      const Cr = SpecialPowers.Cr;
+      const { Services } = SpecialPowers.Cu.import(
+        "resource://gre/modules/Services.jsm");
+      const { NetUtil } = SpecialPowers.Cu.import(
+        "resource://gre/modules/NetUtil.jsm");
+      const { LoadContextInfo } = SpecialPowers.Cu.import(
+        "resource://gre/modules/LoadContextInfo.jsm");
+      const storage = Services.cache2.diskCacheStorage(LoadContextInfo.default,
+                                                       false);
+      const uri = Services.io.newURI(new URL(url, location.href).href, null,
+                                     null);
+      const bytecodeType = "javascript/moz-bytecode-" +
+                           Services.appinfo.appBuildID;
+
+      return new Promise((resolve, reject) => {
+        const listener = {
+          QueryInterface(iid) {
+            if (iid.equals(Ci.nsICacheEntryOpenCallback) ||
+                iid.equals(Ci.nsISupports)) {
+              return this;
+            }
+            throw Cr.NS_ERROR_NO_INTERFACE;
+          },
+
+          onCacheEntryCheck() {
+            return Ci.nsICacheEntryOpenCallback.ENTRY_WANTED;
+          },
+
+          onCacheEntryAvailable(entry, isNew, appCache, status) {
+            try {
+              assert_equals(status, Cr.NS_OK,
+                            "The truncation cache entry was opened");
+              assert_equals(isNew, false,
+                            "The truncation cache entry already existed");
+              let input = entry.openAlternativeInputStream(bytecodeType);
+              NetUtil.asyncFetch(input, (buffered, fetchStatus) => {
+                try {
+                  assert_equals(fetchStatus, Cr.NS_OK,
+                                "The saved bytecode was read");
+                  var length;
+                  var saved;
+                  try {
+                    length = buffered.available();
+                    assert_greater_than(length, minimumLength,
+                                        "Saved bytecode crosses cache2's chunk boundary");
+                    saved = NetUtil.readInputStreamToString(buffered, length);
+                  } finally {
+                    try {
+                      buffered.close();
+                    } finally {
+                      input.close();
+                    }
+                  }
+                  input = null;
+                  buffered = null;
+                  // Let NetUtil's pump release its source, then GC the stream
+                  // wrappers before replacing alternate data on this entry.
+                  setTimeout(() => {
+                    FlushCache().then(() => {
+                      try {
+                        const truncated = saved.slice(0, -1);
+                        let output =
+                          entry.openAlternativeOutputStream(bytecodeType);
+                        assert_equals(
+                          output.write(truncated, truncated.length),
+                          truncated.length,
+                          "The complete truncated bytecode was written");
+                        output.close();
+                        output = null;
+                        entry = null;
+                        FlushCache().then(resolve, reject);
+                      } catch (error) {
+                        reject(error);
+                      }
+                    }, reject);
+                  }, 0);
+                } catch (error) {
+                  reject(error);
+                }
+              });
+            } catch (error) {
+              reject(error);
+            }
+          }
+        };
+
+        storage.asyncOpenURI(uri, "", Ci.nsICacheStorage.OPEN_READONLY,
+                             listener);
+      });
+    }
+
+    promise_test(async function() {
+      // Setting dom.expose_test_interfaces pref causes the
+      // nsScriptLoadRequest to fire event on script tags, with information
+      // about its internal state. The ScriptLoader source send events to
+      // trace these and resolve a promise with the path taken by the
+      // script loader.
+      //
+      // Setting dom.script_loader.bytecode_cache.strategy to -1 causes the
+      // nsScriptLoadRequest to force all the conditions necessary to make a
+      // script be saved as bytecode in the alternate data storage provided
+      // by the channel (necko cache).
+      await SpecialPowers.pushPrefEnv({set: [
+        ['dom.script_loader.bytecode_cache.enabled', true],
+        ['dom.expose_test_interfaces', true],
+        ['dom.script_loader.bytecode_cache.strategy', -1]
+      ]});
+
+      // Load the test page, and verify that the code path taken by the
+      // nsScriptLoadRequest corresponds to the code path which is loading a
+      // source and saving it as bytecode.
+      var stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache.html", bytecodeCacheResult);
+      assert_equals(await stateMachineResult, "bytecode_saved",
+                    "[1] ScriptLoadRequest status after the first visit");
+
+      // Reload the same test page, and verify that the code path taken by the
+      // nsScriptLoadRequest corresponds to the code path which is
+      // loading bytecode and executing it.
+      stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache.html", bytecodeCacheResult,
+                                null, false, 1);
+      assert_equals(await stateMachineResult, "bytecode_exec",
+                    "[2] ScriptLoadRequest status after the second visit");
+
+      // Load another page which loads the same script with an SRI, while
+      // the cached bytecode does not have any. This should fallback to
+      // loading the source before saving the bytecode once more.
+      stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_with_sri.html",
+                                bytecodeCacheResult);
+      assert_equals(await stateMachineResult, "fallback_bytecode_saved",
+                    "[3] ScriptLoadRequest status after the SRI hash");
+
+      // Loading a page, which has the same SRI should verify the SRI and
+      // continue by executing the bytecode.
+      var stateMachineResult1 =
+          WaitForScriptTagEvent("file_js_cache_with_sri.html",
+                                bytecodeCacheResult);
+
+      // Loading a page which does not have a SRI while we have one in the
+      // cache should not change anything. We should also be able to load
+      // the cache simultanesouly.
+      var stateMachineResult2 =
+          WaitForScriptTagEvent("file_js_cache.html", bytecodeCacheResult);
+
+      assert_equals(await stateMachineResult1, "bytecode_exec",
+                    "[4] ScriptLoadRequest status after same SRI hash");
+      assert_equals(await stateMachineResult2, "bytecode_exec",
+                    "[5] ScriptLoadRequest status after visit with no SRI");
+
+      stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_with_unsupported_sri.html",
+                                bytecodeCacheResult);
+      assert_equals(await stateMachineResult, "bytecode_exec",
+                    "[6] Unsupported SRI metadata does not block warm bytecode");
+
+      var invalidSRIResult =
+          await LoadFrame("file_js_cache_with_invalid_sri.html");
+      assert_equals(invalidSRIResult.sri, "blocked",
+                    "[7] A mismatched SRI hash blocks the warm script");
+      assert_equals(invalidSRIResult.script, "script blocked",
+                    "[8] Blocked cached bytecode did not execute");
+
+    }, "Check the JS bytecode cache");
+
+    promise_test(async function() {
+      await SpecialPowers.pushPrefEnv({set: [
+        ['dom.script_loader.bytecode_cache.enabled', true],
+        ['dom.expose_test_interfaces', true],
+        ['dom.script_loader.bytecode_cache.strategy', -1]
+      ]});
+      const crossOriginURL = new URL(
+        "file_js_cache_cross_origin_throw.js",
+        "http://example.org" + location.pathname);
+      const muted = "Script error.|" + crossOriginURL.href + "|0|0|true";
+      var stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_cross_origin.html", muted);
+      assert_equals(await stateMachineResult, "bytecode_saved",
+                    "Cross-origin script was cached with muted errors");
+      stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_cross_origin.html", muted,
+                                null, false, 0);
+      assert_equals(await stateMachineResult, "bytecode_exec",
+                    "Cached cross-origin errors remain muted");
+    }, "Preserve muted errors for decoded cross-origin classic script");
+
+    promise_test(async function() {
+        await SpecialPowers.pushPrefEnv({set: [
+          ['dom.script_loader.bytecode_cache.enabled', true],
+          ['dom.expose_test_interfaces', true],
+          ['dom.script_loader.bytecode_cache.strategy', -1]
+        ]});
+
+        var stateMachineResult =
+            WaitForScriptTagEvent("file_js_cache_corrupt.html",
+                                  bytecodeCacheResult);
+        assert_equals(await stateMachineResult, "bytecode_saved",
+                      "The dedicated script was cached before corruption");
+
+        await CorruptCachedBytecode("file_js_cache.js?corrupt=1");
+
+        stateMachineResult =
+            WaitForScriptTagEvent("file_js_cache_corrupt.html",
+                                  bytecodeCacheResult);
+        assert_equals(await stateMachineResult, "fallback_bytecode_saved",
+                      "Invalid XDR fell back to source and was replaced");
+    }, "Fall back when cached XDR cannot be decoded");
+
+    promise_test(async function() {
+      await SpecialPowers.pushPrefEnv({set: [
+        ['dom.script_loader.bytecode_cache.enabled', true],
+        ['dom.expose_test_interfaces', true],
+        ['dom.script_loader.bytecode_cache.strategy', -1]
+      ]});
+
+      const modes = [
+        ["blocking", "file_js_cache_large_blocking.html"],
+        ["defer", "file_js_cache_large_defer.html"],
+        ["async", "file_js_cache_large_async.html"]
+      ];
+      for (const [mode, url] of modes) {
+        const expected = mode + ":6144";
+        var stateMachineResult =
+            WaitForScriptTagEvent(url, expected);
+        assert_equals(await stateMachineResult, "bytecode_saved",
+                      mode + " large script was compiled and cached");
+
+        stateMachineResult = WaitForScriptTagEvent(url, expected);
+        assert_equals(await stateMachineResult, "bytecode_exec",
+                      mode + " large script reused cached bytecode");
+
+        await CorruptCachedBytecode("file_js_cache_large.js?mode=" + mode);
+        stateMachineResult = WaitForScriptTagEvent(url, expected);
+        assert_equals(await stateMachineResult, "fallback_bytecode_saved",
+                      mode + " invalid XDR fell back and was replaced");
+        stateMachineResult = WaitForScriptTagEvent(url, expected);
+        assert_equals(await stateMachineResult, "bytecode_exec",
+                      mode + " replacement bytecode was reusable");
+      }
+
+      const multichunkURL = "file_js_cache_multichunk.html";
+      const multichunkScript = "file_js_cache_multichunk.js?multichunk=1";
+      const multichunkExpected = "multichunk:300000";
+      var multichunkResult =
+          WaitForScriptTagEvent(multichunkURL, multichunkExpected);
+      assert_equals(await multichunkResult, "bytecode_saved",
+                    "The multichunk script was compiled and cached");
+      multichunkResult =
+          WaitForScriptTagEvent(multichunkURL, multichunkExpected);
+      assert_equals(await multichunkResult, "bytecode_exec",
+                    "The multichunk script reused cached bytecode");
+      await CorruptCachedBytecode(multichunkScript);
+      multichunkResult =
+          WaitForScriptTagEvent(multichunkURL, multichunkExpected);
+      assert_equals(await multichunkResult, "fallback_bytecode_saved",
+                    "Short multichunk XDR fell back and was replaced");
+      multichunkResult =
+          WaitForScriptTagEvent(multichunkURL, multichunkExpected);
+      assert_equals(await multichunkResult, "bytecode_exec",
+                    "The short-XDR replacement was reusable");
+      await TruncateCachedBytecode(multichunkScript, 256 * 1024);
+      multichunkResult =
+          WaitForScriptTagEvent(multichunkURL, multichunkExpected);
+      assert_equals(await multichunkResult, "fallback_bytecode_saved",
+                    "Truncated multichunk XDR fell back and was replaced");
+      multichunkResult =
+          WaitForScriptTagEvent(multichunkURL, multichunkExpected);
+      assert_equals(await multichunkResult, "bytecode_exec",
+                    "The truncated-XDR replacement was reusable");
+    }, "Cache large parser-blocking, defer, and async scripts");
+
+    promise_test(function() {
+      assert_greater_than(offThreadDecodeStarts, 0,
+                          "At least one large warm decode started off-thread");
+    }, "Observe off-thread decode for an eligible large cached script");
+
+    promise_test(async function() {
+      await SpecialPowers.pushPrefEnv({set: [
+        ['dom.script_loader.bytecode_cache.enabled', true],
+        ['dom.expose_test_interfaces', true],
+        ['dom.script_loader.bytecode_cache.strategy', -1]
+      ]});
+
+      var primed = await WaitForScriptTagEvent(
+        "file_js_cache_large_async.html", "async:6144");
+      assert_not_equals([
+        "bytecode_saved", "bytecode_exec", "fallback_bytecode_saved"
+      ].indexOf(primed), -1, "The async cancellation fixture was primed");
+      await CancelOffThreadDecode("file_js_cache_large_async.html");
+      assert_equals(await WaitForScriptTagEvent(
+        "file_js_cache_large_async.html", "async:6144"), "bytecode_exec",
+        "Cached bytecode remains usable after navigation cancellation");
+    }, "Cancel an off-thread decode when its document navigates away");
+
+    promise_test(async function() {
+      await SpecialPowers.pushPrefEnv({set: [
+        ['dom.script_loader.bytecode_cache.enabled', true],
+        ['dom.expose_test_interfaces', true],
+        ['dom.script_loader.bytecode_cache.strategy', 0]
+      ]});
+
+      for (var fetch = 1; fetch <= 3; ++fetch) {
+        var stateMachineResult =
+            WaitForScriptTagEvent("file_js_cache_default.html",
+                                  "default:2048");
+        assert_equals(await stateMachineResult, "source_exec",
+                      "Fetch " + fetch + " stays below the default threshold");
+      }
+      stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_default.html", "default:2048");
+      assert_equals(await stateMachineResult, "bytecode_saved",
+                    "The fourth fetch records bytecode at strategy 0");
+      stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_default.html", "default:2048");
+      assert_equals(await stateMachineResult, "bytecode_exec",
+                    "The next fetch decodes strategy-0 bytecode");
+    }, "Use the default repeated-fetch bytecode-cache threshold");
+
+    promise_test(async function() {
+      await SpecialPowers.pushPrefEnv({set: [
+        ['dom.script_loader.bytecode_cache.enabled', true],
+        ['dom.expose_test_interfaces', true],
+        ['dom.script_loader.bytecode_cache.strategy', -1],
+        ['javascript.options.dynamicImport', true]
+      ]});
+
+      var stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_dynamic.html",
+                                "relative dynamic import executed", null, true);
+      assert_equals(await stateMachineResult, "bytecode_saved",
+                    "Classic script with a relative import was cached");
+      stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_dynamic.html",
+                                "relative dynamic import executed", null, true);
+      assert_equals(await stateMachineResult, "bytecode_exec",
+                    "Decoded classic script retained its relative import base");
+    }, "Resolve a relative dynamic import from decoded classic bytecode");
+
+    promise_test(async function() {
+      // (see above)
+      await SpecialPowers.pushPrefEnv({set: [
+        ['dom.script_loader.bytecode_cache.enabled', true],
+        ['dom.expose_test_interfaces', true],
+        ['dom.script_loader.bytecode_cache.strategy', -1]
+      ]});
+
+      // The test page add a new script which generate a "ping" event, which
+      // should be recorded before the bytecode is stored in the cache.
+      assert_true(typeof SpecialPowers.forceGC == "function",
+                  "The privileged harness exposes forceGC");
+      var forcedGC = false;
+      var stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_save_after_load.html", undefined,
+                                function(evt) {
+        if (evt.type == "scriptloader_encode") {
+          SpecialPowers.forceGC();
+          if (typeof SpecialPowers.gc == "function")
+            SpecialPowers.gc();
+          forcedGC = true;
+        }
+      });
+      assert_equals(await stateMachineResult, "bytecode_saved & ping(=3)",
+                    "Wait on all scripts to be executed");
+      assert_equals(forcedGC, true,
+                    "Forced GC after execution when the harness supports it");
+
+    }, "Save bytecode after the initialization of the page");
+
+    promise_test(async function() {
+      // (see above)
+      await SpecialPowers.pushPrefEnv({set: [
+        ['dom.script_loader.bytecode_cache.enabled', true],
+        ['dom.expose_test_interfaces', true],
+        ['dom.script_loader.bytecode_cache.strategy', -1]
+      ]});
+
+      // The test page loads a script which contains a syntax error, we should
+      // not attempt to encode any bytecode for it.
+      var stateMachineResult =
+          WaitForScriptTagEvent("file_js_cache_syntax_error.html");
+      assert_equals(await stateMachineResult, "source_exec",
+                    "Check the lack of bytecode encoding");
+
+    }, "Do not save bytecode on compilation errors");
+
+    done();
+  </script>
+</head>
+<body>
+  <a target="_blank" href="https://bugzilla.mozilla.org/show_bug.cgi?id=900784">Mozilla Bug 900784</a>
+</body>
+</html>

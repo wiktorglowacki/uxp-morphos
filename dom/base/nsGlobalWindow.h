@@ -898,6 +898,9 @@ public:
   already_AddRefed<mozilla::dom::Worklet>
   CreateWorklet(mozilla::ErrorResult& aRv);
 
+  void
+  GetAppLocales(nsTArray<nsString>& aLocales);
+
 protected:
   bool AlertOrConfirm(bool aAlert, const nsAString& aMessage,
                       nsIPrincipal& aSubjectPrincipal,
@@ -1766,6 +1769,9 @@ protected:
 
   // Fast way to tell if this is a chrome window (without having to QI).
   bool                          mIsChrome : 1;
+
+  // Remember this while the docshell is attached, for teardown GC selection.
+  bool                          mTopLevelOuterContentWindow : 1;
 
   // Hack to indicate whether a chrome window needs its message manager
   // to be disconnected, since clean up code is shared in the global

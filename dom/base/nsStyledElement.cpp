@@ -84,8 +84,9 @@ nsStyledElement::SetInlineStyleDeclaration(css::Declaration* aDeclaration,
   // getting a new stylerule here. And we can't compare the stringvalues of
   // the old and the new rules since both will point to the same declaration
   // and thus will be the same.
-  if (hasListeners) {
-    // save the old attribute so we can set up the mutation event properly
+  if (hasListeners || GetCustomElementData()) {
+    // Save the old attribute for mutation events and custom-element callbacks,
+    // including callbacks on detached elements.
     // XXXbz if the old rule points to the same declaration as the new one,
     // this is getting the new attr value, not the old one....
     nsAutoString oldValueStr;
@@ -96,13 +97,12 @@ nsStyledElement::SetInlineStyleDeclaration(css::Declaration* aDeclaration,
       oldValueSet = true;
     }
   }
-  else if (aNotify && IsInUncomposedDoc()) {
+  else {
     modification = !!mAttrsAndChildren.GetAttr(nsGkAtoms::style);
   }
 
   nsAttrValue attrValue(do_AddRef(aDeclaration), aSerialized);
 
-  // XXXbz do we ever end up with ADDITION here?  I doubt it.
   uint8_t modType = modification ?
     static_cast<uint8_t>(nsIDOMMutationEvent::MODIFICATION) :
     static_cast<uint8_t>(nsIDOMMutationEvent::ADDITION);

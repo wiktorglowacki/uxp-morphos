@@ -1,0 +1,120 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox54 chrome File Promise contract and retained temporary deletion</title>
+<script src="chrome://mochikit/content/tests/SimpleTest/SimpleTest.js"></script>
+<body><script>
+SimpleTest.waitForExplicitFinish();
+(async function() {
+  const Cc = Components.classes, Ci = Components.interfaces, Cu = Components.utils;
+  function readFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(file);
+    });
+  }
+  let directory;
+  try {
+    directory = Cc["@mozilla.org/file/directory_service;1"]
+                  .getService(Ci.nsIProperties).get("TmpD", Ci.nsIFile);
+    directory.append("bluefox54-file-é");
+    directory.createUnique(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+    const source = directory.clone();
+    source.append("source-é.txt");
+    const stream = Cc["@mozilla.org/network/file-output-stream;1"]
+                     .createInstance(Ci.nsIFileOutputStream);
+    stream.init(source, 0x02 | 0x08 | 0x20, 0o600, 0);
+    stream.write("BlueFox file data", 17);
+    stream.close();
+
+    const web = new File(["abc"], "web.txt", {type: "text/plain", lastModified: 124});
+    is(web.name, "web.txt", "Standard web File name is unchanged");
+    is(web.size, 3, "Standard web File content is unchanged");
+    is(web.lastModified, 124, "Standard web File metadata is unchanged");
+
+    const missing = directory.clone();
+    missing.append("missing-é.txt");
+    const creators = [
+      [(file, options) => File.createFromNsIFile(file, options), true],
+      [(file, options) => File.createFromFileName(file.path, options), false]
+    ];
+    for (const [create, fromNsIFile] of creators) {
+      let settled = false;
+      const promise = create(source, {name: "override-é", type: "text/custom", lastModified: 456});
+      ok(promise instanceof Promise, "Chrome File creator returns a real Promise");
+      promise.then(() => { settled = true; });
+      is(settled, false, "Promise reaction runs after the call returns");
+      const file = await promise;
+      ok(file instanceof File, "Promise resolves to a real File");
+      is(file.name, "override-é", "Custom Unicode name survives");
+      is(file.type, "text/custom", "Custom MIME type survives");
+      is(file.size, 17, "Resolved file has the real size");
+      is(file.lastModified, 456, "Custom last-modified time survives");
+      is(file.mozFullPath, fromNsIFile ? source.path : "",
+         "Historical path visibility depends on the creator API");
+      const data = await readFile(file);
+      is(data, "BlueFox file data", "Resolved file can be read by the real FileReader");
+      for (const invalid of [missing, directory]) {
+        let rejected = false;
+        try { await create(invalid); } catch (error) { rejected = true; }
+        ok(rejected, "Missing files and directories reject through the Promise boundary");
+      }
+    }
+
+    const plist = directory.clone();
+    plist.append("reader.plist");
+    const xml = '<?xml version="1.0"?><plist version="1.0"><dict><key>hello</key><string>BlueFox</string></dict></plist>';
+    const plistStream = Cc["@mozilla.org/network/file-output-stream;1"]
+                          .createInstance(Ci.nsIFileOutputStream);
+    plistStream.init(plist, 0x02 | 0x08 | 0x20, 0o600, 0);
+    plistStream.write(xml, xml.length);
+    plistStream.close();
+    const PropertyListUtils = Cu.import("resource://gre/modules/PropertyListUtils.jsm", {}).PropertyListUtils;
+    const parsed = await new Promise(resolve => PropertyListUtils.read(plist, resolve));
+    ok(parsed && parsed.get("hello") === "BlueFox", "Actual property-list consumer reads the resolved File");
+    const absent = await new Promise(resolve => PropertyListUtils.read(missing, resolve));
+    is(absent, null, "Actual property-list consumer reports a failed File Promise");
+
+    for (const [create] of creators) {
+      const lazy = await create(missing, {
+        existenceCheck: false, name: "lazy-é", type: "text/lazy", lastModified: 790
+      });
+      ok(lazy instanceof File, "Disabled existence checking resolves to a real File");
+      is(lazy.name, "lazy-é", "Lazy file keeps its supplied name");
+      is(lazy.type, "text/lazy", "Lazy file keeps its supplied type");
+      is(lazy.lastModified, 790, "Lazy file keeps its supplied millisecond timestamp");
+      is(missing.exists(), false, "Creating a lazy File does not create a filesystem entry");
+      let readFailed = false;
+      try { await readFile(lazy); } catch (error) { readFailed = true; }
+      ok(readFailed, "Missing lazy file fails when its deferred stream is read");
+
+      const inferred = await create(source, {existenceCheck: false});
+      is(inferred.size, 17, "Lazy default size is read from the real file");
+      is(inferred.type, "text/plain", "Lazy default MIME type is inferred from the file");
+      is(inferred.lastModified, source.lastModifiedTime,
+         "Lazy default timestamp is read from the filesystem in milliseconds");
+      is(await readFile(inferred), "BlueFox file data", "Lazy existing file remains readable");
+    }
+
+    for (const existenceCheck of [true, false]) {
+      const temporary = directory.clone();
+      temporary.append("temporary-" + existenceCheck);
+      temporary.create(Ci.nsIFile.NORMAL_FILE_TYPE, 0o600);
+      await (async function() {
+        const file = await File.createFromNsIFile(temporary, {temporary: true, existenceCheck});
+        ok(temporary.exists() && file instanceof File, "Temporary file remains alive while referenced");
+      })();
+      for (let attempt = 0; attempt < 10 && temporary.exists(); attempt++) {
+        Cu.forceCC();
+        Cu.forceGC();
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      is(temporary.exists(), false, "Retained temporary option deletes only after releasing the File");
+    }
+  } finally {
+    if (directory && directory.exists()) directory.remove(true);
+  }
+})().catch(error => ok(false, "File Promise regression: " + error))
+    .then(() => SimpleTest.finish());
+</script>

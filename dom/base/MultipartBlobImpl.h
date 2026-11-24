@@ -105,6 +105,16 @@ public:
 
   virtual bool MayBeClonedToOtherThreads() const override;
 
+  size_t GetAllocationSize() const override
+  {
+    return mAllocationSize;
+  }
+
+  uint32_t NestingDepth() const override
+  {
+    return mDepth;
+  }
+
 protected:
   MultipartBlobImpl(nsTArray<RefPtr<BlobImpl>>&& aBlobImpls,
                     const nsAString& aName,
@@ -127,8 +137,28 @@ protected:
 
   void SetLengthAndModifiedDate(ErrorResult& aRv);
 
+public:
+  // Largest part list built by copying the parts of multipart blobs given to
+  // a Blob/File constructor or Blob::ToFile (see InitializeBlob).
+  static const uint32_t kMaxFlattenedBlobParts = 256;
+
+  // ponytail: a fixed depth limit. Destruction, SetMutable, CreateSlice,
+  // GetInternalStream and structured clone recurse once per level (up to
+  // 160 bytes of stack each on PPC), so 256 levels cost at most ~40 KB of a
+  // 1 MB worker stack. Pages only get near it with a deliberate
+  // A = [big, B], B = [A] pattern; raise it only together with iterative walks.
+  static const uint32_t kMaxBlobNestingDepth = 256;
+
+protected:
+
   nsTArray<RefPtr<BlobImpl>> mBlobImpls;
   bool mIsFromNsIFile;
+  // Sum of the direct parts' GetAllocationSize(), saturated; set once by
+  // SetLengthAndModifiedDate(). Nested multipart parts report their own cached
+  // value, so this never recurses.
+  size_t mAllocationSize = 0;
+  // 1 + the deepest part's NestingDepth(); set by SetLengthAndModifiedDate().
+  uint32_t mDepth = 1;
 };
 
 } // dom namespace

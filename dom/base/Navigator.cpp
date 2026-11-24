@@ -871,7 +871,7 @@ Navigator::SendBeacon(const nsAString& aUrl,
 
   if (aData.Value().IsBlob()) {
     BodyExtractor<nsIXHRSendable> body(&aData.Value().GetAsBlob());
-    return SendBeaconInternal(aUrl, &body, eBeaconTypeOther, aRv);
+    return SendBeaconInternal(aUrl, &body, eBeaconTypeBlob, aRv);
   }
 
   if (aData.Value().IsFormData()) {
@@ -964,7 +964,9 @@ Navigator::SendBeaconInternal(const nsAString& aUrl,
     aRv.Throw(NS_ERROR_DOM_BAD_URI);
     return false;
   }
-  httpChannel->SetReferrer(documentURI);
+  mozilla::net::ReferrerPolicy referrerPolicy = doc->GetReferrerPolicy();
+  rv = httpChannel->SetReferrerWithPolicy(documentURI, referrerPolicy);
+  MOZ_ASSERT(NS_SUCCEEDED(rv));
 
   nsCOMPtr<nsIInputStream> in;
   nsAutoCString contentTypeWithCharset;
@@ -976,12 +978,6 @@ Navigator::SendBeaconInternal(const nsAString& aUrl,
                              contentTypeWithCharset, charset);
     if (NS_WARN_IF(aRv.Failed())) {
       return false;
-    }
-
-    if (aType == eBeaconTypeArrayBuffer) {
-      MOZ_ASSERT(contentTypeWithCharset.IsEmpty());
-      MOZ_ASSERT(charset.IsEmpty());
-      contentTypeWithCharset.Assign("application/octet-stream");
     }
 
     nsCOMPtr<nsIUploadChannel2> uploadChannel = do_QueryInterface(channel);
@@ -1200,7 +1196,7 @@ Navigator::GetConnection(ErrorResult& aRv)
       aRv.Throw(NS_ERROR_UNEXPECTED);
       return nullptr;
     }
-    mConnection = new network::Connection(mWindow);
+    mConnection = network::Connection::CreateForWindow(mWindow);
   }
 
   return mConnection;

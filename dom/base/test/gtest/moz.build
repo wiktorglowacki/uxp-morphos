@@ -4,9 +4,13 @@
 # file, you can obtain one at http://mozilla.org/MPL/2.0/.
 
 UNIFIED_SOURCES += [
+    'TestConsoleReportCollector.cpp',
+    'TestEventCycleCollection.cpp',
     'TestNativeXMLHttpRequest.cpp',
     'TestParserDialogOptions.cpp',
     'TestPlainTextSerializer.cpp',
+    'TestSimpleGlobalObject.cpp',
+    'TestUnlinkedEventHandler.cpp',
 ]
 
 LOCAL_INCLUDES += [

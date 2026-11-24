@@ -122,13 +122,26 @@ ContentAreaDropListener.prototype =
     if (disallowInherit)
       flags |= secMan.DISALLOW_INHERIT_PRINCIPAL;
 
-    // Use file:/// as the default uri so that drops of file URIs are always allowed
-    let principal = sourceNode ? sourceNode.nodePrincipal
-                               : secMan.createCodebasePrincipal(ioService.newURI("file:///", null, null), {});
-
+    let principal;
+    if (sourceNode) {
+      principal = this._getTriggeringPrincipalFromSourceNode(sourceNode);
+    } else {
+      // Use file:/// as the default uri so that drops of file URIs are always
+      // allowed.
+      principal = secMan.createCodebasePrincipal(ioService.newURI("file:///", null, null), {});
+    }
     secMan.checkLoadURIStrWithPrincipal(principal, uriString, flags);
 
     return uriString;
+  },
+
+  _getTriggeringPrincipalFromSourceNode: function(aSourceNode)
+  {
+    if (aSourceNode.localName == "browser" &&
+        aSourceNode.namespaceURI == "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul") {
+      return aSourceNode.contentPrincipal;
+    }
+    return aSourceNode.nodePrincipal;
   },
 
   canDropLink: function(aEvent, aAllowSameDocument)

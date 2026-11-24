@@ -26,6 +26,7 @@
 #include "nsIUUIDGenerator.h"
 #include "nsHostObjectProtocolHandler.h"
 #include "nsStringStream.h"
+#include "nsXULAppAPI.h"
 #include "nsJSUtils.h"
 #include "nsPrintfCString.h"
 #include "mozilla/TimerClamping.h"
@@ -33,6 +34,7 @@
 #include "mozilla/CheckedInt.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/Attributes.h"
+#include "mozilla/dom/Promise.h"
 #include "mozilla/dom/BlobBinding.h"
 #include "mozilla/dom/DOMError.h"
 #include "mozilla/dom/FileBinding.h"
@@ -266,7 +268,20 @@ Blob::ToFile()
 already_AddRefed<File>
 Blob::ToFile(const nsAString& aName, ErrorResult& aRv) const
 {
-  AutoTArray<RefPtr<BlobImpl>, 1> blobImpls({mImpl});
+  // Local hardening, as in MultipartBlobImpl::InitializeBlob: wrap the parts
+  // of a multipart blob, not the blob, so repeated FormData.append(name, blob,
+  // filename) / get() round trips do not nest one level per round.
+  AutoTArray<RefPtr<BlobImpl>, 1> blobImpls;
+  const nsTArray<RefPtr<BlobImpl>>* subBlobImpls = mImpl->GetSubBlobImpls();
+  if (subBlobImpls &&
+      subBlobImpls->Length() <= MultipartBlobImpl::kMaxFlattenedBlobParts) {
+    if (!blobImpls.AppendElements(*subBlobImpls, fallible)) {
+      aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
+      return nullptr;
+    }
+  } else {
+    blobImpls.AppendElement(mImpl);
+  }
 
   nsAutoString contentType;
   mImpl->GetType(contentType);
@@ -275,6 +290,16 @@ Blob::ToFile(const nsAString& aName, ErrorResult& aRv) const
     MultipartBlobImpl::Create(Move(blobImpls), aName, contentType, aRv);
   if (NS_WARN_IF(aRv.Failed())) {
     return nullptr;
+  }
+
+  // Same bytes, same date: keep a File's lastModified (the copied parts of a
+  // JS-created File are memory blobs and carry none).
+  if (mImpl->IsFile()) {
+    int64_t lastModified = mImpl->GetLastModified(aRv);
+    if (NS_WARN_IF(aRv.Failed())) {
+      return nullptr;
+    }
+    impl->SetLastModified(lastModified);
   }
 
   RefPtr<File> file = new File(mParent, impl);
@@ -322,6 +347,12 @@ Blob::Slice(const Optional<int64_t>& aStart,
 
   RefPtr<Blob> blob = Blob::Create(mParent, impl);
   return blob.forget();
+}
+
+size_t
+Blob::GetAllocationSize() const
+{
+  return mImpl->GetAllocationSize();
 }
 
 NS_IMETHODIMP
@@ -392,6 +423,13 @@ void
 Blob::GetInternalStream(nsIInputStream** aStream, ErrorResult& aRv)
 {
   mImpl->GetInternalStream(aStream, aRv);
+}
+
+uint64_t
+BindingJSObjectMallocBytes(Blob* aBlob)
+{
+  MOZ_ASSERT(aBlob);
+  return aBlob->GetAllocationSize();
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -566,61 +604,92 @@ File::Constructor(const GlobalObject& aGlobal,
   return file.forget();
 }
 
-/* static */ already_AddRefed<File>
-File::CreateFromNsIFile(const GlobalObject& aGlobal,
-                        nsIFile* aData,
-                        const ChromeFilePropertyBag& aBag,
-                        ErrorResult& aRv)
+// Shared parent-process implementation of the chrome File Promise API.
+static already_AddRefed<Promise>
+CreateChromeFile(const GlobalObject& aGlobal, nsIFile* aFile,
+                 const ChromeFilePropertyBag& aBag, bool aIsFromNsIFile,
+                 CallerType aCallerType, ErrorResult& aRv)
 {
   MOZ_ASSERT(NS_IsMainThread());
-  if (!nsContentUtils::IsCallerChrome()) {
+  if (aCallerType != CallerType::System) {
     aRv.Throw(NS_ERROR_FAILURE);
     return nullptr;
   }
 
-  nsCOMPtr<nsPIDOMWindowInner> window = do_QueryInterface(aGlobal.GetAsSupports());
-
-  RefPtr<MultipartBlobImpl> impl = new MultipartBlobImpl(EmptyString());
-  impl->InitializeChromeFile(window, aData, aBag, true, aRv);
+  nsCOMPtr<nsIGlobalObject> global = do_QueryInterface(aGlobal.GetAsSupports());
+  RefPtr<Promise> promise = Promise::Create(global, aRv);
   if (aRv.Failed()) {
     return nullptr;
   }
-  MOZ_ASSERT(impl->IsFile());
 
-  if (aBag.mLastModified.WasPassed()) {
-    impl->SetLastModified(aBag.mLastModified.Value());
+  // This fork has no isolated file-content process. Do not expose a parent
+  // filesystem IPC operation to ordinary content processes.
+  if (!XRE_IsParentProcess()) {
+    promise->MaybeReject(NS_ERROR_DOM_INVALID_STATE_ERR);
+    return promise.forget();
   }
 
-  RefPtr<File> domFile = new File(aGlobal.GetAsSupports(), impl);
-  return domFile.forget();
+  nsCOMPtr<nsPIDOMWindowInner> window = do_QueryInterface(aGlobal.GetAsSupports());
+  RefPtr<BlobImpl> impl;
+  if (aBag.mExistenceCheck) {
+    RefPtr<MultipartBlobImpl> multipart = new MultipartBlobImpl(EmptyString());
+    multipart->InitializeChromeFile(window, aFile, aBag, aIsFromNsIFile, aRv);
+    if (aRv.Failed()) {
+      return nullptr;
+    }
+    if (aBag.mLastModified.WasPassed()) {
+      multipart->SetLastModified(aBag.mLastModified.Value());
+    }
+    impl = multipart;
+  } else {
+    nsAutoString name(aBag.mName);
+    if (name.IsEmpty()) {
+      aRv = aFile->GetLeafName(name);
+      if (aRv.Failed()) {
+        return nullptr;
+      }
+    }
+    impl = new BlobImplFile(aFile, name, aBag.mType, aBag.mTemporary);
+    if (aBag.mLastModified.WasPassed()) {
+      nsAutoString type(aBag.mType);
+      type.SetIsVoid(type.IsEmpty());
+      // Real-file metadata is initialized in milliseconds, not mutated.
+      impl->SetLazyData(name, type, UINT64_MAX, aBag.mLastModified.Value());
+    }
+  }
+  RefPtr<File> file = File::Create(aGlobal.GetAsSupports(), impl);
+  promise->MaybeResolve(file);
+  return promise.forget();
 }
 
-/* static */ already_AddRefed<File>
+/* static */ already_AddRefed<Promise>
+File::CreateFromNsIFile(const GlobalObject& aGlobal,
+                        nsIFile* aData,
+                        const ChromeFilePropertyBag& aBag,
+                        CallerType aCallerType,
+                        ErrorResult& aRv)
+{
+  return CreateChromeFile(aGlobal, aData, aBag, true, aCallerType, aRv);
+}
+
+/* static */ already_AddRefed<Promise>
 File::CreateFromFileName(const GlobalObject& aGlobal,
                          const nsAString& aData,
                          const ChromeFilePropertyBag& aBag,
+                         CallerType aCallerType,
                          ErrorResult& aRv)
 {
-  if (!nsContentUtils::ThreadsafeIsCallerChrome()) {
-    aRv.ThrowTypeError<MSG_MISSING_ARGUMENTS>(NS_LITERAL_STRING("File"));
+  MOZ_ASSERT(NS_IsMainThread());
+  if (aCallerType != CallerType::System) {
+    aRv.Throw(NS_ERROR_FAILURE);
     return nullptr;
   }
-
-  nsCOMPtr<nsPIDOMWindowInner> window = do_QueryInterface(aGlobal.GetAsSupports());
-
-  RefPtr<MultipartBlobImpl> impl = new MultipartBlobImpl(EmptyString());
-  impl->InitializeChromeFile(window, aData, aBag, aRv);
+  nsCOMPtr<nsIFile> file;
+  aRv = NS_NewLocalFile(aData, false, getter_AddRefs(file));
   if (aRv.Failed()) {
     return nullptr;
   }
-  MOZ_ASSERT(impl->IsFile());
-
-  if (aBag.mLastModified.WasPassed()) {
-    impl->SetLastModified(aBag.mLastModified.Value());
-  }
-
-  RefPtr<File> domFile = new File(aGlobal.GetAsSupports(), impl);
-  return domFile.forget();
+  return CreateChromeFile(aGlobal, file, aBag, false, aCallerType, aRv);
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -1360,6 +1429,18 @@ BlobImplStream::CollectReports(nsIHandleReportCallback* aHandleReport,
     "Memory used to back a File/Blob based on an input stream.");
 
   return NS_OK;
+}
+
+size_t
+BlobImplStream::GetAllocationSize() const
+{
+  nsCOMPtr<nsIStringInputStream> stringInputStream =
+    do_QueryInterface(mInputStream);
+  if (!stringInputStream) {
+    return 0;
+  }
+
+  return stringInputStream->SizeOfIncludingThis(MallocSizeOf);
 }
 
 } // namespace dom

@@ -76,6 +76,49 @@ runTest(Cc["@mozilla.org/xmlextras/domparser;1"]
         Cc["@mozilla.org/xmlextras/xmlserializer;1"]
         .createInstance(Ci.nsIDOMSerializer));
 
+// Firefox 54 bug 1336213: preserve URI/principal semantics for both parser
+// entry points while system-created documents start with a null principal.
+{
+  let ssm = Cc["@mozilla.org/scriptsecuritymanager;1"]
+              .getService(Ci.nsIScriptSecurityManager);
+  let io = Cc["@mozilla.org/network/io-service;1"].getService(Ci.nsIIOService);
+  let documentURI = io.newURI("https://example.com/source/document", null, null);
+  let baseURI = io.newURI("https://example.com/relative/", null, null);
+  let principals = [ssm.getSystemPrincipal(),
+                    ssm.createCodebasePrincipal(documentURI, {}),
+                    ssm.createNullPrincipal({userContextId: 7})];
+  let factories = [
+    function(principal) { return new DOMParser(principal, documentURI, baseURI); },
+    function(principal) {
+      let parser = Cc["@mozilla.org/xmlextras/domparser;1"]
+                     .createInstance(Ci.nsIDOMParser);
+      parser.init(principal, documentURI, baseURI);
+      return parser;
+    }
+  ];
+  for (let factory of factories) {
+    for (let principal of principals) {
+      let parser = factory(principal);
+      for (let type of ["text/html", "application/xml"]) {
+        let doc = parser.parseFromString("<root>text</root>", type);
+        ok(!doc.nodePrincipal.isSystemPrincipal, "Parsed documents never get system authority");
+        if (principal.isSystemPrincipal) {
+          ok(doc.nodePrincipal.isNullPrincipal, "System parser produces an opaque principal");
+        } else {
+          ok(doc.nodePrincipal.equals(principal), "Explicit non-system principal is preserved");
+        }
+        is(doc.documentURI, documentURI.spec, "Document URI is preserved");
+        is(doc.baseURI, baseURI.spec, "Explicit base URI is preserved");
+        is(doc.querySelector("root").textContent, "text", "Document parsed successfully");
+        if (principal.isSystemPrincipal && type === "application/xml") {
+          let xul = doc.createElementNS("http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul", "button");
+          ok(xul instanceof XULElement, "System parser retains explicit XUL support");
+        }
+      }
+    }
+  }
+}
+
 function runTest(parser, serializer) {
   is(typeof parser.parseFromString, "function", "parseFromString should exist");
   is(typeof parser.parseFromBuffer, "function", "parseFromBuffer should exist");

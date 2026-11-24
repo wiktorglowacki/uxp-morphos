@@ -41,6 +41,7 @@ struct ChromeFilePropertyBag;
 struct FilePropertyBag;
 class BlobImpl;
 class File;
+class Promise;
 class OwningArrayBufferOrArrayBufferViewOrBlobOrUSVString;
 
 class Blob : public nsIDOMBlob
@@ -144,6 +145,8 @@ public:
                                const nsAString& aContentType,
                                ErrorResult& aRv);
 
+  size_t GetAllocationSize() const;
+
 protected:
   // File constructor should never be used directly. Use Blob::Create instead.
   Blob(nsISupports* aParent, BlobImpl* aImpl);
@@ -160,6 +163,10 @@ protected:
 private:
   nsCOMPtr<nsISupports> mParent;
 };
+
+// Override BindingJSObjectMallocBytes for blobs to tell the JS GC how much
+// memory is held live by the binding object.
+uint64_t BindingJSObjectMallocBytes(Blob* aBlob);
 
 class File final : public Blob
 {
@@ -211,17 +218,19 @@ public:
               ErrorResult& aRv);
 
   // ChromeOnly
-  static already_AddRefed<File>
+  static already_AddRefed<Promise>
   CreateFromFileName(const GlobalObject& aGlobal,
                      const nsAString& aData,
                      const ChromeFilePropertyBag& aBag,
+                    CallerType aCallerType,
                      ErrorResult& aRv);
 
   // ChromeOnly
-  static already_AddRefed<File>
+  static already_AddRefed<Promise>
   CreateFromNsIFile(const GlobalObject& aGlobal,
                     nsIFile* aData,
                     const ChromeFilePropertyBag& aBag,
+                    CallerType aCallerType,
                     ErrorResult& aRv);
 
   void GetName(nsAString& aName) const;
@@ -273,6 +282,11 @@ public:
   virtual uint64_t GetSize(ErrorResult& aRv) = 0;
 
   virtual void GetType(nsAString& aType) = 0;
+
+  virtual size_t GetAllocationSize() const = 0;
+
+  // Levels of MultipartBlobImpl below and including this one; 0 for a leaf.
+  virtual uint32_t NestingDepth() const { return 0; }
 
   /**
    * An effectively-unique serial number identifying this instance of FileImpl.
@@ -423,6 +437,11 @@ public:
 
   virtual void GetType(nsAString& aType) override;
 
+  size_t GetAllocationSize() const override
+  {
+    return 0;
+  }
+
   virtual uint64_t GetSerialNumber() const override { return mSerialNumber; }
 
   virtual already_AddRefed<BlobImpl>
@@ -530,6 +549,11 @@ public:
   CreateSlice(uint64_t aStart, uint64_t aLength,
               const nsAString& aContentType, ErrorResult& aRv) override;
 
+  size_t GetAllocationSize() const override
+  {
+    return mData.Length();
+  }
+
 private:
   BlobImplString(const nsACString& aData, const nsAString& aContentType);
 
@@ -573,6 +597,11 @@ public:
   virtual bool IsMemoryFile() const override
   {
     return true;
+  }
+
+  size_t GetAllocationSize() const override
+  {
+    return mLength;
   }
 
   class DataOwner final : public mozilla::LinkedListElement<DataOwner>
@@ -714,11 +743,11 @@ public:
 
   // Create as a file with custom name
   BlobImplFile(nsIFile* aFile, const nsAString& aName,
-               const nsAString& aContentType)
+               const nsAString& aContentType, bool aTemporary = false)
     : BlobImplBase(aName, aContentType, UINT64_MAX, INT64_MAX)
     , mFile(aFile)
     , mWholeFile(true)
-    , mIsTemporary(false)
+    , mIsTemporary(aTemporary)
   {
     NS_ASSERTION(mFile, "must have file");
     if (aContentType.IsEmpty()) {
@@ -847,6 +876,8 @@ public:
   {
     return true;
   }
+
+  size_t GetAllocationSize() const override;
 
 private:
   BlobImplStream(nsIInputStream* aInputStream,

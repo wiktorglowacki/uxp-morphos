@@ -1599,7 +1599,7 @@ private:
   nsRect GetClientAreaRect();
 
   nsIScrollableFrame* GetScrollFrame(nsIFrame **aStyledFrame = nullptr,
-                                     bool aFlushLayout = true);
+                                     mozFlushType aFlushType = Flush_Layout);
 
   // Data members
   EventStates mState;

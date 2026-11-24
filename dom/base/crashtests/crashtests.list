@@ -209,7 +209,13 @@ load 1230422.html
 load 1251361.html
 load 1304437.html
 pref(clipboard.autocopy,true) load 1385272-1.html
+load 1352453.html
 load 1393806.html
 pref(dom.webcomponents.enabled,true) load 1341693.html
 pref(dom.webcomponents.enabled,true) load 1419799.html
 pref(dom.webcomponents.enabled,false) load 1422931.html
+load 1377826.html
+pref(dom.IntersectionObserver.enabled,true) load 1370968.html
+load 1383478.html
+load 1370072.html
+load 1370737.html

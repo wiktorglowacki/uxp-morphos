@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Fall back from corrupt cached bytecode</title>
+</head>
+<body>
+  <script>
+    window.bytecodeCacheResult = "script blocked";
+    window.bytecodeCacheLoadError = false;
+  </script>
+  <script id="watchme" src="file_js_cache.js?corrupt=1"
+          onerror="window.bytecodeCacheLoadError = true"></script>
+</body>
+</html>

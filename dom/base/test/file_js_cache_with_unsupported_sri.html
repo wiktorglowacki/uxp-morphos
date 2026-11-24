@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Ignore an unsupported SRI algorithm with warm bytecode</title>
+</head>
+<body>
+  <script id="watchme" src="file_js_cache.js"
+          integrity="rot13-unsupported"
+          onload="window.bytecodeCacheSRIResult = 'loaded'"
+          onerror="window.bytecodeCacheSRIResult = 'blocked'">
+  </script>
+</body>
+</html>

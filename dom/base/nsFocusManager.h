@@ -107,9 +107,14 @@ public:
    * focused but no element within it is focused.
    *
    * aWindow and aFocusedWindow must both be non-null.
+   *
+   * With aDeep and aOnlyVisible, the traversal stops at a sub window without a
+   * pres shell (an invisible one, e.g. in a display: none iframe): the result
+   * is then the element owning that window, in the last visible window.
    */
   static nsIContent* GetFocusedDescendant(nsPIDOMWindowOuter* aWindow, bool aDeep,
-                                          nsPIDOMWindowOuter** aFocusedWindow);
+                                          nsPIDOMWindowOuter** aFocusedWindow,
+                                          bool aOnlyVisible = false);
 
   static uint32_t FocusOptionsToFocusManagerFlags(
       const mozilla::dom::FocusOptions& aOptions);
@@ -283,7 +288,8 @@ protected:
              nsIContent* aContentLostFocus = nullptr);
 
   /**
-   * Fires a focus or blur event at aTarget.
+   * Send a focus or blur event at aTarget. It may be added to the delayed
+   * event queue if the document is suppressing events.
    *
    * aEventMessage should be either eFocus or eBlur.
    * For blur events, aFocusMethod should normally be non-zero.
@@ -300,7 +306,22 @@ protected:
                             mozilla::dom::EventTarget* aRelatedTarget = nullptr);
 
   /**
-   *  Send a focusin or focusout event
+   * Fire a focus or blur event at aTarget.
+   *
+   * aEventMessage should be either eFocus or eBlur.
+   * For blur events, aFocusMethod should normally be non-zero.
+   *
+   * aWindowRaised should only be true if called from WindowRaised.
+   */
+  void FireFocusOrBlurEvent(mozilla::EventMessage aEventMessage,
+                            nsIPresShell* aPresShell,
+                            nsISupports* aTarget,
+                            bool aWindowRaised,
+                            bool aIsRefocus = false,
+                            mozilla::dom::EventTarget* aRelatedTarget = nullptr);
+
+  /**
+   *  Fire a focusin or focusout event
    *
    *  aEventMessage should be either eFocusIn or eFocusOut.
    *
@@ -316,7 +337,7 @@ protected:
    *  aRelatedTarget is the content related to the event (the object
    *  losing focus for focusin, the object getting focus for focusout).
    */
-  void SendFocusInOrOutEvent(mozilla::EventMessage aEventMessage,
+  void FireFocusInOrOutEvent(mozilla::EventMessage aEventMessage,
                              nsIPresShell* aPresShell,
                              nsISupports* aTarget,
                              nsPIDOMWindowOuter* aCurrentFocusedWindow,

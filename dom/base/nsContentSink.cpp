@@ -1259,8 +1259,11 @@ nsContentSink::StartLayout(bool aIgnorePendingSheets)
 
   if (!aIgnorePendingSheets && WaitForPendingSheets()) {
     // Bail out; we'll start layout when the sheets load
+    MorphOSTrace("sink-startlayout: waiting for sheets");
     return;
   }
+  MorphOSTrace("sink-startlayout: starting (ignoreSheets=%d)",
+               (int)aIgnorePendingSheets);
 
   mDeferredLayoutStart = false;
 
