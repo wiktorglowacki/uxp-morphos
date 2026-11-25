@@ -273,8 +273,14 @@ ModifiersForQualifier(uint16_t aQualifier)
      * that). */
     modifiers |= MODIFIER_ALTGRAPH;
   }
-  if (aQualifier & (IEQUALIFIER_LCOMMAND | IEQUALIFIER_RCOMMAND)) {
+  /* R-Amiga is the native app accelerator (ui.key.accelKey = 224 -> Meta);
+   * L-Amiga belongs to Ambient/OS shortcuts (screen cycling, etc.) and must
+   * not trigger browser accelerators. */
+  if (aQualifier & IEQUALIFIER_RCOMMAND) {
     modifiers |= MODIFIER_META;
+  }
+  if (aQualifier & IEQUALIFIER_LCOMMAND) {
+    modifiers |= MODIFIER_OS;
   }
   return modifiers;
 }
@@ -335,6 +341,9 @@ IsNativeEditShortcut(const WidgetKeyboardEvent& aEvent)
   char16_t ch = aEvent.mKeyValue[0];
   if (ch >= 'A' && ch <= 'Z') {
     ch += 'a' - 'A';
+  }
+  if (aEvent.mModifiers & MODIFIER_SHIFT) {
+    return ch == 'z';
   }
   switch (ch) {
     case 'a':
@@ -423,7 +432,7 @@ SpecialKeyInfo(uint16_t aCode, KeyInfo& aInfo)
     { RAWKEY_CONTROL, nsIDOMKeyEvent::DOM_VK_CONTROL, KEY_NAME_INDEX_Control },
     { RAWKEY_LALT, nsIDOMKeyEvent::DOM_VK_ALT, KEY_NAME_INDEX_Alt },
     { RAWKEY_RALT, nsIDOMKeyEvent::DOM_VK_ALT, KEY_NAME_INDEX_Alt },
-    { RAWKEY_LAMIGA, nsIDOMKeyEvent::DOM_VK_META, KEY_NAME_INDEX_Meta },
+    { RAWKEY_LAMIGA, nsIDOMKeyEvent::DOM_VK_WIN, KEY_NAME_INDEX_OS },
     { RAWKEY_RAMIGA, nsIDOMKeyEvent::DOM_VK_META, KEY_NAME_INDEX_Meta },
     { RAWKEY_F1, nsIDOMKeyEvent::DOM_VK_F1, KEY_NAME_INDEX_F1 },
     { RAWKEY_F2, nsIDOMKeyEvent::DOM_VK_F2, KEY_NAME_INDEX_F2 },
@@ -2402,6 +2411,15 @@ nsWindow::ExecuteNativeKeyBinding(NativeKeyBindingsType aType,
     key += 'a' - 'A';
   }
 
+  if (aEvent.mModifiers & MODIFIER_SHIFT) {
+    if (key == 'z') {
+      MorphOSInputTrace("native-binding cmd=redo");
+      return DispatchContentCommandEvent(eContentCommandRedo);
+    }
+    MorphOSInputTrace("native-binding cmd=none");
+    return false;
+  }
+
   switch (key) {
     case 'c':
       MorphOSInputTrace("native-binding cmd=copy");
@@ -2422,10 +2440,6 @@ nsWindow::ExecuteNativeKeyBinding(NativeKeyBindingsType aType,
     case 'z':
       /* This tree has no CommandUndo/CommandRedo; undo and redo travel as
        * content commands (the same messages gtk dispatches). */
-      if (aEvent.mModifiers & MODIFIER_SHIFT) {
-        MorphOSInputTrace("native-binding cmd=redo");
-        return DispatchContentCommandEvent(eContentCommandRedo);
-      }
       MorphOSInputTrace("native-binding cmd=undo");
       return DispatchContentCommandEvent(eContentCommandUndo);
     case 'y':
