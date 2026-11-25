@@ -78,6 +78,33 @@ static nsresult MacErrorMapper(OSErr inErr);
 #include "nsTraceRefcnt.h"
 #include "nsHashKeys.h"
 
+#ifdef XP_MORPHOS
+// SDK headers last: exec/types.h defines NULL/TRUE/FALSE, and -D_NO_PPCINLINE
+// leaves clib prototypes in place while ppcinline/wb.h dispatches via wbBase.
+#include <proto/exec.h>
+#include <utility/tagitem.h>
+#define WB_BASE_NAME wbBase
+#include <ppcinline/wb.h>
+
+static nsresult
+OpenWorkbenchPath(const nsCString& aPath)
+{
+  if (aPath.IsEmpty()) {
+    return NS_ERROR_FAILURE;
+  }
+  struct Library* wbBase = OpenLibrary(
+    reinterpret_cast<CONST_STRPTR>("workbench.library"), 44);
+  if (!wbBase) {
+    return NS_ERROR_FAILURE;
+  }
+  struct TagItem tags[] = { { TAG_DONE, 0 } };
+  BOOL ok = OpenWorkbenchObjectA(
+    reinterpret_cast<STRPTR>(const_cast<char*>(aPath.get())), tags);
+  CloseLibrary(wbBase);
+  return ok ? NS_OK : NS_ERROR_FAILURE;
+}
+#endif
+
 using namespace mozilla;
 
 #define ENSURE_STAT_CACHE()                     \
@@ -2194,6 +2221,28 @@ nsLocalFile::Reveal()
     return rv;
   }
   return NS_ERROR_FAILURE;
+#elif defined(XP_MORPHOS)
+  CHECK_mPath();
+
+  bool isDirectory = false;
+  if (NS_FAILED(IsDirectory(&isDirectory))) {
+    return NS_ERROR_FAILURE;
+  }
+
+  nsAutoCString targetPath;
+  if (isDirectory) {
+    targetPath = mPath;
+  } else {
+    nsCOMPtr<nsIFile> parentDir;
+    if (NS_SUCCEEDED(GetParent(getter_AddRefs(parentDir))) && parentDir) {
+      if (NS_FAILED(parentDir->GetNativePath(targetPath))) {
+        return NS_ERROR_FAILURE;
+      }
+    } else {
+      targetPath = mPath;
+    }
+  }
+  return OpenWorkbenchPath(targetPath);
 #else
   return NS_ERROR_FAILURE;
 #endif
@@ -2228,6 +2277,9 @@ nsLocalFile::Launch()
     return rv;
   }
   return NS_ERROR_FAILURE;
+#elif defined(XP_MORPHOS)
+  CHECK_mPath();
+  return OpenWorkbenchPath(mPath);
 #else
   return NS_ERROR_FAILURE;
 #endif
