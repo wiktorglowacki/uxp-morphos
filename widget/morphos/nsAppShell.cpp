@@ -7,23 +7,49 @@
 
 #include "mozilla/MathAlgorithms.h"
 #include "mozilla/Unused.h"
+#include "nsCDefaultURIFixup.h"
+#include "nsCOMPtr.h"
+#include "nsIAppStartup.h"
+#include "nsIBaseWindow.h"
+#include "nsIBrowserDOMWindow.h"
+#include "nsIDocShellTreeItem.h"
+#include "nsIDocShellTreeOwner.h"
+#include "nsIDOMChromeWindow.h"
+#include "nsIFile.h"
+#include "nsIInterfaceRequestorUtils.h"
+#include "nsIURI.h"
+#include "nsIURIFixup.h"
+#include "nsIWebNavigation.h"
+#include "nsIWindowMediator.h"
+#include "nsNetUtil.h"
+#include "nsPIDOMWindow.h"
 #include "nsScreenManagerMorphOS.h"
+#include "nsServiceManagerUtils.h"
 #include "nsString.h"
 #include "nsTArray.h"
+#include "nsToolkitCompsCID.h"
 #include "nsWindow.h"
 #include "WakeLockListenerMorphOS.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
 
 // SDK headers last: exec/types.h defines NULL/TRUE/FALSE, and the exec
 // prototypes are the ones -D_NO_PPCINLINE leaves in place.
 #include <proto/exec.h>
 #include <proto/dos.h>
+#include <proto/intuition.h>
 #include <proto/screennotify.h>
 #include <exec/ports.h>
 #include <devices/inputevent.h>
 #include <intuition/intuition.h>
 #include <libraries/screennotify.h>
+#include <rexx/errors.h>
+#include <rexx/storage.h>
 #include <workbench/startup.h>
 #include <workbench/workbench.h>
+#include "MorphOSRemote.h"
 
 using namespace mozilla;
 
@@ -36,6 +62,8 @@ nsAppShell::nsAppShell()
   : mIDCMPPort(nullptr)
   , mWakePort(nullptr)
   , mWorkbenchPort(nullptr)
+  , mRemotePort(nullptr)
+  , mARexxPort(nullptr)
   , mSignalMask(0)
   , mScreenNotifyPort(nullptr)
   , mPubScreenClient(nullptr)
@@ -50,6 +78,8 @@ nsAppShell::nsAppShell()
   , mPaintCountAtTrace(0)
   , mTraceWindowStart(0)
 {
+  mRemotePortName[0] = '\0';
+  mARexxPortName[0] = '\0';
 }
 
 nsAppShell::~nsAppShell()
@@ -63,6 +93,31 @@ nsAppShell::~nsAppShell()
   // Answer anything still queued so that no message node outlives the ports;
   // replying an IntuiMessage hands it back to Intuition.
   struct Message* message;
+  if (mRemotePort) {
+    Forbid();
+    RemPort(mRemotePort);
+    Permit();
+    while ((message = GetMsg(mRemotePort))) {
+      ReplyMsg(message);
+    }
+    DeleteMsgPort(mRemotePort);
+    mRemotePort = nullptr;
+  }
+  if (mARexxPort) {
+    Forbid();
+    RemPort(mARexxPort);
+    Permit();
+    while ((message = GetMsg(mARexxPort))) {
+      if (message->mn_Length >= sizeof(struct RexxMsg)) {
+        struct RexxMsg* rmsg = reinterpret_cast<struct RexxMsg*>(message);
+        rmsg->rm_Result1 = RC_FATAL;
+        rmsg->rm_Result2 = 0;
+      }
+      ReplyMsg(message);
+    }
+    DeleteMsgPort(mARexxPort);
+    mARexxPort = nullptr;
+  }
   if (mWakePort) {
     while ((message = GetMsg(mWakePort))) {
       ReplyMsg(message);
@@ -153,12 +208,57 @@ nsAppShell::Init()
 
   mWorkbenchPort = CreateMsgPort();
 
+  // Publish single-instance remote port only if no primary instance owns it
+  // (keeps -no-remote secondary instances safe).
+  if (struct MsgPort* candidate = CreateMsgPort()) {
+    snprintf(mRemotePortName, sizeof(mRemotePortName), "%s",
+             MORPHOS_REMOTE_PORT_NAME);
+    Forbid();
+    if (!FindPort(reinterpret_cast<CONST_STRPTR>(mRemotePortName))) {
+      candidate->mp_Node.ln_Name = mRemotePortName;
+      candidate->mp_Node.ln_Pri = 0;
+      AddPort(candidate);
+      mRemotePort = candidate;
+      candidate = nullptr;
+    }
+    Permit();
+    if (candidate) {
+      DeleteMsgPort(candidate);
+    }
+  }
+
+  if (struct MsgPort* candidate = CreateMsgPort()) {
+    memcpy(mARexxPortName, "BLUEFOX.1", 10);
+    Forbid();
+    for (int idx = 1; idx <= 9; ++idx) {
+      mARexxPortName[8] = static_cast<char>('0' + idx);
+      if (!FindPort(reinterpret_cast<CONST_STRPTR>(mARexxPortName))) {
+        candidate->mp_Node.ln_Name = mARexxPortName;
+        candidate->mp_Node.ln_Pri = 0;
+        AddPort(candidate);
+        mARexxPort = candidate;
+        candidate = nullptr;
+        break;
+      }
+    }
+    Permit();
+    if (candidate) {
+      DeleteMsgPort(candidate);
+    }
+  }
+
   mSignalMask = (1UL << mIDCMPPort->mp_SigBit) | (1UL << mWakePort->mp_SigBit);
   if (mWorkbenchPort) {
     mSignalMask |= (1UL << mWorkbenchPort->mp_SigBit);
   }
   if (mScreenNotifyPort) {
     mSignalMask |= (1UL << mScreenNotifyPort->mp_SigBit);
+  }
+  if (mRemotePort) {
+    mSignalMask |= (1UL << mRemotePort->mp_SigBit);
+  }
+  if (mARexxPort) {
+    mSignalMask |= (1UL << mARexxPort->mp_SigBit);
   }
   sInstance = this;
 
@@ -234,6 +334,14 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
     }
 
     if (DrainWorkbenchPort()) {
+      handled = true;
+    }
+
+    if (DrainRemotePort()) {
+      handled = true;
+    }
+
+    if (DrainARexxPort()) {
       handled = true;
     }
 
@@ -431,6 +539,427 @@ nsAppShell::DrainWorkbenchPort()
                !paths.IsEmpty()) {
       window->HandleAmbientDrop(mouseX, mouseY, paths);
     }
+  }
+
+  return handled;
+}
+
+static void
+BringDOMWindowToFront(mozIDOMWindowProxy* aWin)
+{
+  if (!aWin) {
+    return;
+  }
+  nsCOMPtr<nsIWebNavigation> webNav(do_GetInterface(aWin));
+  nsCOMPtr<nsIDocShellTreeItem> treeItem(do_QueryInterface(webNav));
+  if (!treeItem) {
+    return;
+  }
+  nsCOMPtr<nsIDocShellTreeItem> rootItem;
+  treeItem->GetRootTreeItem(getter_AddRefs(rootItem));
+  nsCOMPtr<nsIDocShellTreeOwner> treeOwner;
+  if (rootItem) {
+    rootItem->GetTreeOwner(getter_AddRefs(treeOwner));
+  }
+  nsCOMPtr<nsIBaseWindow> baseWin(do_QueryInterface(treeOwner));
+  if (!baseWin) {
+    return;
+  }
+  nsCOMPtr<nsIWidget> widget;
+  baseWin->GetMainWidget(getter_AddRefs(widget));
+  if (!widget) {
+    return;
+  }
+  widget->Show(true);
+  struct Window* nativeWin =
+    static_cast<struct Window*>(widget->GetNativeData(NS_NATIVE_WINDOW));
+  if (nativeWin) {
+    if (nativeWin->WScreen) {
+      ScreenToFront(nativeWin->WScreen);
+    }
+    WindowToFront(nativeWin);
+  }
+  widget->SetFocus(true);
+}
+
+static bool
+GetBrowserDOMWindowFromProxy(mozIDOMWindowProxy* aWin,
+                             nsIBrowserDOMWindow** aOut)
+{
+  *aOut = nullptr;
+  if (!aWin) {
+    return false;
+  }
+  nsCOMPtr<nsIWebNavigation> webNav(do_GetInterface(aWin));
+  nsCOMPtr<nsIDocShellTreeItem> treeItem(do_QueryInterface(webNav));
+  if (!treeItem) {
+    return false;
+  }
+  nsCOMPtr<nsIDocShellTreeItem> rootItem;
+  treeItem->GetRootTreeItem(getter_AddRefs(rootItem));
+  nsCOMPtr<nsPIDOMWindowOuter> rootWin =
+    rootItem ? rootItem->GetWindow() : nullptr;
+  nsCOMPtr<nsIDOMChromeWindow> chromeWin(do_QueryInterface(rootWin));
+  if (!chromeWin) {
+    return false;
+  }
+  chromeWin->GetBrowserDOMWindow(aOut);
+  return *aOut != nullptr;
+}
+
+static bool
+HasExplicitURIScheme(const nsACString& aStr)
+{
+  nsAutoCString s(aStr);
+  if (s.Find("://") >= 0) {
+    return true;
+  }
+  return StringBeginsWith(s, NS_LITERAL_CSTRING("about:"),
+                          nsCaseInsensitiveCStringComparator()) ||
+         StringBeginsWith(s, NS_LITERAL_CSTRING("data:"),
+                          nsCaseInsensitiveCStringComparator()) ||
+         StringBeginsWith(s, NS_LITERAL_CSTRING("chrome:"),
+                          nsCaseInsensitiveCStringComparator()) ||
+         StringBeginsWith(s, NS_LITERAL_CSTRING("javascript:"),
+                          nsCaseInsensitiveCStringComparator()) ||
+         StringBeginsWith(s, NS_LITERAL_CSTRING("mailto:"),
+                          nsCaseInsensitiveCStringComparator()) ||
+         StringBeginsWith(s, NS_LITERAL_CSTRING("view-source:"),
+                          nsCaseInsensitiveCStringComparator());
+}
+
+static nsresult
+ResolveRemoteURI(const nsACString& aInput, nsIURI** aOutURI)
+{
+  *aOutURI = nullptr;
+  nsAutoCString spec(aInput);
+  spec.Trim(" \t\r\n");
+  if (spec.IsEmpty()) {
+    return NS_ERROR_INVALID_ARG;
+  }
+
+  if (!HasExplicitURIScheme(spec)) {
+    char resolved[1024];
+    if (MorphOSResolveExistingPath(spec.get(), resolved, sizeof(resolved))) {
+      nsCOMPtr<nsIFile> file;
+      if (NS_SUCCEEDED(NS_NewNativeLocalFile(nsDependentCString(resolved),
+                                             false, getter_AddRefs(file))) &&
+          file &&
+          NS_SUCCEEDED(NS_NewFileURI(aOutURI, file)) && *aOutURI) {
+        return NS_OK;
+      }
+    }
+  }
+
+  if (NS_SUCCEEDED(NS_NewURI(aOutURI, spec)) && *aOutURI) {
+    return NS_OK;
+  }
+
+  nsCOMPtr<nsIURIFixup> fixup(do_GetService(NS_URIFIXUP_CONTRACTID));
+  if (fixup) {
+    return fixup->CreateFixupURI(spec, nsIURIFixup::FIXUP_FLAG_NONE,
+                                 nullptr, aOutURI);
+  }
+  return NS_ERROR_FAILURE;
+}
+
+static bool
+PrepareRemoteOpen(const nsACString& aURL,
+                  nsIURI** aURI,
+                  nsIWindowMediator** aWM,
+                  mozIDOMWindowProxy** aNavWin,
+                  nsIBrowserDOMWindow** aBWin)
+{
+  *aURI = nullptr;
+  *aWM = nullptr;
+  *aNavWin = nullptr;
+  *aBWin = nullptr;
+
+  nsCOMPtr<nsIURI> uri;
+  if (NS_FAILED(ResolveRemoteURI(aURL, getter_AddRefs(uri))) || !uri) {
+    return false;
+  }
+
+  nsCOMPtr<nsIWindowMediator> wm(do_GetService(NS_WINDOWMEDIATOR_CONTRACTID));
+  if (!wm) {
+    return false;
+  }
+
+  nsCOMPtr<mozIDOMWindowProxy> navWin;
+  wm->GetMostRecentWindow(u"navigator:browser", getter_AddRefs(navWin));
+  if (!navWin) {
+    return false;
+  }
+
+  nsCOMPtr<nsIBrowserDOMWindow> bwin;
+  if (!GetBrowserDOMWindowFromProxy(navWin, getter_AddRefs(bwin)) || !bwin) {
+    return false;
+  }
+
+  uri.forget(aURI);
+  wm.forget(aWM);
+  navWin.forget(aNavWin);
+  bwin.forget(aBWin);
+  return true;
+}
+
+static bool
+FinishRemoteOpen(nsIURI* aURI,
+                 nsIWindowMediator* aWM,
+                 mozIDOMWindowProxy* aNavWin,
+                 nsIBrowserDOMWindow* aBWin,
+                 bool aNewWindow)
+{
+  int16_t where = aNewWindow ? nsIBrowserDOMWindow::OPEN_NEWWINDOW
+                             : nsIBrowserDOMWindow::OPEN_NEWTAB;
+  nsCOMPtr<mozIDOMWindowProxy> opened;
+  nsresult rv = aBWin->OpenURI(aURI, nullptr, where,
+                               nsIBrowserDOMWindow::OPEN_EXTERNAL,
+                               getter_AddRefs(opened));
+  if (NS_FAILED(rv)) {
+    return false;
+  }
+
+  if (aNewWindow) {
+    nsCOMPtr<mozIDOMWindowProxy> topWin;
+    aWM->GetMostRecentWindow(u"navigator:browser", getter_AddRefs(topWin));
+    BringDOMWindowToFront(topWin ? topWin.get() : aNavWin);
+  } else {
+    BringDOMWindowToFront(aNavWin);
+  }
+  return true;
+}
+
+bool
+nsAppShell::HandleRemoteOpenURL(const nsACString& aURL, bool aNewWindow)
+{
+  nsCOMPtr<nsIURI> uri;
+  nsCOMPtr<nsIWindowMediator> wm;
+  nsCOMPtr<mozIDOMWindowProxy> navWin;
+  nsCOMPtr<nsIBrowserDOMWindow> bwin;
+  if (!PrepareRemoteOpen(aURL, getter_AddRefs(uri), getter_AddRefs(wm),
+                         getter_AddRefs(navWin), getter_AddRefs(bwin))) {
+    return false;
+  }
+  return FinishRemoteOpen(uri, wm, navWin, bwin, aNewWindow);
+}
+
+void
+nsAppShell::HandleRemoteShow()
+{
+  nsCOMPtr<nsIWindowMediator> wm(do_GetService(NS_WINDOWMEDIATOR_CONTRACTID));
+  if (!wm) {
+    return;
+  }
+  nsCOMPtr<mozIDOMWindowProxy> navWin;
+  wm->GetMostRecentWindow(u"navigator:browser", getter_AddRefs(navWin));
+  if (!navWin) {
+    wm->GetMostRecentWindow(nullptr, getter_AddRefs(navWin));
+  }
+  BringDOMWindowToFront(navWin);
+}
+
+void
+nsAppShell::HandleRemoteQuit()
+{
+  nsCOMPtr<nsIAppStartup> appStartup(do_GetService(NS_APPSTARTUP_CONTRACTID));
+  if (appStartup) {
+    appStartup->Quit(nsIAppStartup::eAttemptQuit);
+  }
+}
+
+bool
+nsAppShell::DrainRemotePort()
+{
+  if (!mRemotePort) {
+    return false;
+  }
+
+  RefPtr<nsAppShell> self(this);
+  bool handled = false;
+  struct Message* message;
+  while (mRemotePort && (message = GetMsg(mRemotePort))) {
+    bool valid = false;
+    uint32_t flags = 0;
+    nsAutoCString url;
+
+    if (message->mn_Length >= sizeof(struct MorphOSRemoteMsg)) {
+      struct MorphOSRemoteMsg* rmsg =
+        reinterpret_cast<struct MorphOSRemoteMsg*>(message);
+      if (rmsg->magic == MORPHOS_REMOTE_MAGIC) {
+        valid = true;
+        rmsg->accepted = 1;
+        flags = rmsg->flags;
+        size_t len = strnlen(rmsg->url, sizeof(rmsg->url) - 1);
+        url.Assign(rmsg->url, len);
+      }
+    }
+
+    // Reply before running Gecko actions that may spin nested event loops
+    // or initiate shutdown.
+    ReplyMsg(message);
+    handled = true;
+
+    if (!valid) {
+      continue;
+    }
+
+    if (flags & MORPHOS_REMOTE_FLAG_QUIT) {
+      HandleRemoteQuit();
+    } else if (!url.IsEmpty()) {
+      bool newWindow = (flags & MORPHOS_REMOTE_FLAG_NEWWINDOW) != 0;
+      HandleRemoteOpenURL(url, newWindow);
+    } else if (flags & MORPHOS_REMOTE_FLAG_SHOW) {
+      HandleRemoteShow();
+    }
+  }
+
+  return handled;
+}
+
+static bool
+NextARexxToken(const char*& aPtr, nsACString& aOut)
+{
+  aOut.Truncate();
+  while (*aPtr == ' ' || *aPtr == '\t' || *aPtr == '\r' || *aPtr == '\n') {
+    ++aPtr;
+  }
+  if (!*aPtr) {
+    return false;
+  }
+
+  if (*aPtr == '"' || *aPtr == '\'') {
+    char quote = *aPtr++;
+    while (*aPtr && *aPtr != quote) {
+      aOut.Append(*aPtr++);
+    }
+    if (*aPtr == quote) {
+      ++aPtr;
+    }
+    return true;
+  }
+
+  while (*aPtr && *aPtr != ' ' && *aPtr != '\t' &&
+         *aPtr != '\r' && *aPtr != '\n') {
+    if ((*aPtr == '"' || *aPtr == '\'') && !aOut.IsEmpty() &&
+        aOut.Last() == '=') {
+      char quote = *aPtr++;
+      while (*aPtr && *aPtr != quote) {
+        aOut.Append(*aPtr++);
+      }
+      if (*aPtr == quote) {
+        ++aPtr;
+      }
+      break;
+    }
+    aOut.Append(*aPtr++);
+  }
+  return true;
+}
+
+bool
+nsAppShell::DrainARexxPort()
+{
+  if (!mARexxPort) {
+    return false;
+  }
+
+  RefPtr<nsAppShell> self(this);
+  bool handled = false;
+  struct Message* message;
+  while (mARexxPort && (message = GetMsg(mARexxPort))) {
+    if (message->mn_Length < sizeof(struct RexxMsg)) {
+      ReplyMsg(message);
+      handled = true;
+      continue;
+    }
+
+    struct RexxMsg* rmsg = reinterpret_cast<struct RexxMsg*>(message);
+    rmsg->rm_Result1 = RC_OK;
+    rmsg->rm_Result2 = 0;
+
+    if ((rmsg->rm_Action & RXCODEMASK) != RXCOMM || !ARG0(rmsg)) {
+      rmsg->rm_Result1 = RC_ERROR;
+      ReplyMsg(message);
+      handled = true;
+      continue;
+    }
+
+    nsAutoCString cmdLine(reinterpret_cast<const char*>(ARG0(rmsg)));
+    const char* ptr = cmdLine.get();
+    nsAutoCString verb;
+    if (!NextARexxToken(ptr, verb)) {
+      rmsg->rm_Result1 = RC_ERROR;
+      ReplyMsg(message);
+      handled = true;
+      continue;
+    }
+
+    if (verb.LowerCaseEqualsLiteral("quit")) {
+      // Reply before Quit() unwinds the app shell.
+      ReplyMsg(message);
+      handled = true;
+      HandleRemoteQuit();
+      continue;
+    }
+
+    if (verb.LowerCaseEqualsLiteral("show") ||
+        verb.LowerCaseEqualsLiteral("screentofront")) {
+      ReplyMsg(message);
+      handled = true;
+      HandleRemoteShow();
+      continue;
+    }
+
+    if (verb.LowerCaseEqualsLiteral("open") ||
+        verb.LowerCaseEqualsLiteral("openurl") ||
+        verb.LowerCaseEqualsLiteral("gotourl")) {
+      nsAutoCString url;
+      bool newWindow = false;
+      nsAutoCString tok;
+      while (NextARexxToken(ptr, tok)) {
+        if (tok.LowerCaseEqualsLiteral("newwindow") ||
+            tok.LowerCaseEqualsLiteral("newwin")) {
+          newWindow = true;
+        } else if (tok.LowerCaseEqualsLiteral("newtab")) {
+          newWindow = false;
+        } else if (tok.LowerCaseEqualsLiteral("url")) {
+          continue;
+        } else if (tok.Length() >= 4 && !strncasecmp(tok.get(), "url=", 4)) {
+          url.Assign(tok.get() + 4, tok.Length() - 4);
+        } else if (url.IsEmpty()) {
+          url.Assign(tok);
+        }
+      }
+
+      if (url.IsEmpty()) {
+        ReplyMsg(message);
+        handled = true;
+        HandleRemoteShow();
+      } else {
+        nsCOMPtr<nsIURI> uri;
+        nsCOMPtr<nsIWindowMediator> wm;
+        nsCOMPtr<mozIDOMWindowProxy> navWin;
+        nsCOMPtr<nsIBrowserDOMWindow> bwin;
+        bool ready = PrepareRemoteOpen(url, getter_AddRefs(uri),
+                                       getter_AddRefs(wm),
+                                       getter_AddRefs(navWin),
+                                       getter_AddRefs(bwin));
+        rmsg->rm_Result1 = ready ? RC_OK : RC_ERROR;
+        // Reply before OpenURI so nested modal loops or shutdown unwinds
+        // cannot stall or leak the caller's RexxMsg.
+        ReplyMsg(message);
+        handled = true;
+        if (ready) {
+          FinishRemoteOpen(uri, wm, navWin, bwin, newWindow);
+        }
+      }
+      continue;
+    }
+
+    rmsg->rm_Result1 = RC_ERROR;
+    ReplyMsg(message);
+    handled = true;
   }
 
   return handled;

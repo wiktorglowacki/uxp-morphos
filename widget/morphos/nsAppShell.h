@@ -8,6 +8,7 @@
 
 #include "mozilla/Atomics.h"
 #include "nsBaseAppShell.h"
+#include "nsStringFwd.h"
 
 struct Message;
 struct MsgPort;
@@ -50,6 +51,11 @@ private:
   bool DrainIDCMPPort();
   bool DrainScreenNotifyPort();
   bool DrainWorkbenchPort();
+  bool DrainRemotePort();
+  bool DrainARexxPort();
+  bool HandleRemoteOpenURL(const nsACString& aURL, bool aNewWindow);
+  void HandleRemoteShow();
+  void HandleRemoteQuit();
   void TraceRates();
 
   static nsAppShell* sInstance;
@@ -57,6 +63,10 @@ private:
   struct MsgPort* mIDCMPPort;
   struct MsgPort* mWakePort;
   struct MsgPort* mWorkbenchPort;
+  struct MsgPort* mRemotePort;
+  struct MsgPort* mARexxPort;
+  char mRemotePortName[32];
+  char mARexxPortName[32];
   uint32_t mSignalMask;
 
   // screennotify.library clients: public-screen close/open events (a Screen

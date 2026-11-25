@@ -86,6 +86,10 @@ struct nsAppShell {
   bool DrainScreenNotifyPort() { bool q=screenNotify;screenNotify=false;return q; }
   bool workbench=false;
   bool DrainWorkbenchPort() { bool q=workbench;workbench=false;return q; }
+  bool remote=false;
+  bool DrainRemotePort() { bool q=remote;remote=false;return q; }
+  bool arexx=false;
+  bool DrainARexxPort() { bool q=arexx;arexx=false;return q; }
   void NativeEventCallback() { if(callbackAt<0)callbackAt=now; }
   void TraceRates() {}
 };
