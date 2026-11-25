@@ -27,6 +27,7 @@ SOURCES += [
     'nsClipboard.cpp',
     'nsFilePicker.cpp',
     'nsLookAndFeel.cpp',
+    'nsPromptServiceMorphOS.cpp',
     'nsScreenManagerMorphOS.cpp',
     'nsScreenMorphOS.cpp',
     'nsSound.cpp',

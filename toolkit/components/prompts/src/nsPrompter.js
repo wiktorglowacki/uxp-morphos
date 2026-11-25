@@ -333,7 +333,59 @@ XPCOMUtils.defineLazyGetter(PromptUtils, "ellipsis", function () {
 
 
 
-function openModalWindow(domWin, uri, args) {
+function tryNativeMorphOSPrompt(domWin, rawArgs) {
+    if (!rawArgs || rawArgs.checkLabel || rawArgs.enableDelay || rawArgs.button3Label)
+        return false;
+    if (rawArgs.promptType != "alert" &&
+        rawArgs.promptType != "confirm" &&
+        rawArgs.promptType != "confirmEx")
+        return false;
+    if (!("@mozilla.org/widget/morphos-requester;1" in Cc))
+        return false;
+
+    try {
+        let req = Cc["@mozilla.org/widget/morphos-requester;1"].
+                  getService(Ci.nsIPromptService);
+        let title = rawArgs.title || "";
+        let text = rawArgs.text || "";
+        if (rawArgs.promptType == "alert") {
+            req.alert(domWin, title, text);
+            return true;
+        }
+        if (rawArgs.promptType == "confirm") {
+            rawArgs.ok = req.confirm(domWin, title, text);
+            return true;
+        }
+
+        let flags = 0;
+        if (rawArgs.button0Label)
+            flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_0;
+        if (rawArgs.button1Label)
+            flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_1;
+        if (rawArgs.button2Label)
+            flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_2;
+        if (!flags)
+            return false;
+        if (rawArgs.defaultButtonNum == 1)
+            flags |= Ci.nsIPromptService.BUTTON_POS_1_DEFAULT;
+        else if (rawArgs.defaultButtonNum == 2)
+            flags |= Ci.nsIPromptService.BUTTON_POS_2_DEFAULT;
+
+        let checkDummy = { value: false };
+        let btn = req.confirmEx(domWin, title, text, flags,
+                                rawArgs.button0Label || null,
+                                rawArgs.button1Label || null,
+                                rawArgs.button2Label || null,
+                                null, checkDummy);
+        rawArgs.buttonNumClicked = btn;
+        rawArgs.ok = (btn == 0);
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+function openModalWindow(domWin, uri, args, rawArgs) {
     // There's an implied contract that says modal prompts should still work
     // when no "parent" window is passed for the dialog (eg, the "Master
     // Password" dialog does this).  These prompts must be shown even if there
@@ -374,12 +426,13 @@ function openModalWindow(domWin, uri, args) {
             domWin.QueryInterface(Ci.nsIInterfaceRequestor)
                   .getInterface(Ci.nsIDocShell);
             winUtils.enterModalState();
+            let handled = false;
             try {
-                openModalWindow(null, uri, args);
+                handled = openModalWindow(null, uri, args, rawArgs);
             } finally {
                 winUtils.leaveModalState();
             }
-            return;
+            return handled;
         }
         if (!parentVisible) {
             throw Components.Exception("Cannot call openModalWindow on a hidden window",
@@ -391,11 +444,17 @@ function openModalWindow(domWin, uri, args) {
         domWin = Services.ww.activeWindow;
         // domWin may still be null here if there are _no_ windows open.
     }
+
+    if (tryNativeMorphOSPrompt(domWin, rawArgs)) {
+        return true;
+    }
+
     // Note that we don't need to fire DOMWillOpenModalDialog and
     // DOMModalDialogClosed events here, wwatcher's OpenWindowInternal
     // will do that. Similarly for enterModalState / leaveModalState.
 
     Services.ww.openWindow(domWin, uri, "_blank", "centerscreen,chrome,modal,titlebar", args);
+    return false;
 }
 
 function openTabPrompt(domWin, tabPrompt, args) {
@@ -626,8 +685,9 @@ ModalPrompter.prototype = {
         }
 
         let propBag = PromptUtils.objectToPropBag(args);
-        openModalWindow(this.domWin, uri, propBag);
-        PromptUtils.propBagToObject(propBag, args);
+        if (!openModalWindow(this.domWin, uri, propBag, args)) {
+            PromptUtils.propBagToObject(propBag, args);
+        }
     },
 
 

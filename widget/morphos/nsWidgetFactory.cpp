@@ -16,6 +16,7 @@
 #include "nsHTMLFormatConverter.h"
 #include "nsIdleServiceMorphOS.h"
 #include "nsLookAndFeel.h"
+#include "nsPromptServiceMorphOS.h"
 #include "nsScreenManagerMorphOS.h"
 #include "nsSound.h"
 #include "nsTransferable.h"
@@ -28,9 +29,15 @@
     { 0xa2, 0x09, 0xdf, 0x7c, 0x50, 0x53, 0x70, 0xf8 } }
 static NS_DEFINE_CID(kXULFilePickerCID, XULFILEPICKER_CID);
 
+#define NS_MORPHOS_REQUESTER_CID \
+  { 0x8f3e4a12, 0x7b5c, 0x4d91, \
+    { 0xa4, 0x2e, 0x6c, 0x91, 0x3b, 0x8d, 0x52, 0xe7 } }
+static NS_DEFINE_CID(kMorphOSRequesterCID, NS_MORPHOS_REQUESTER_CID);
+
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsWindow)
 NS_GENERIC_FACTORY_SINGLETON_CONSTRUCTOR(nsIdleServiceMorphOS,
                                          nsIdleServiceMorphOS::GetInstance)
+NS_GENERIC_FACTORY_CONSTRUCTOR(nsPromptServiceMorphOS)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsScreenManagerMorphOS)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsSound)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsClipboard)
@@ -83,6 +90,8 @@ static const mozilla::Module::CIDEntry kWidgetCIDs[] = {
   { &kNS_APPSHELL_CID, false, nullptr, nsAppShellConstructor },
   { &kNS_FILEPICKER_CID, false, nullptr, nsFilePickerConstructor,
     mozilla::Module::MAIN_PROCESS_ONLY },
+  { &kMorphOSRequesterCID, false, nullptr, nsPromptServiceMorphOSConstructor,
+    mozilla::Module::MAIN_PROCESS_ONLY },
   { &kNS_SCREENMANAGER_CID, false, nullptr, nsScreenManagerMorphOSConstructor },
   { &kNS_IDLE_SERVICE_CID, false, nullptr, nsIdleServiceMorphOSConstructor },
   { &kNS_SOUND_CID, false, nullptr, nsSoundConstructor },
@@ -106,6 +115,8 @@ static const mozilla::Module::ContractIDEntry kWidgetContracts[] = {
   { "@mozilla.org/widgets/window/morphos;1", &kNS_WINDOW_CID },
   { "@mozilla.org/widget/appshell/morphos;1", &kNS_APPSHELL_CID },
   { "@mozilla.org/filepicker;1", &kNS_FILEPICKER_CID,
+    mozilla::Module::MAIN_PROCESS_ONLY },
+  { "@mozilla.org/widget/morphos-requester;1", &kMorphOSRequesterCID,
     mozilla::Module::MAIN_PROCESS_ONLY },
   { "@mozilla.org/gfx/screenmanager;1", &kNS_SCREENMANAGER_CID },
   { "@mozilla.org/widget/idleservice;1", &kNS_IDLE_SERVICE_CID },
