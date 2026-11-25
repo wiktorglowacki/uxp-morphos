@@ -656,12 +656,50 @@ nsDefaultURIFixup::ConvertFileToStringURI(const nsACString& aIn,
                                           nsCString& aResult)
 {
   bool attemptFixup = false;
+#if defined(XP_MORPHOS)
+  bool requireExisting = false;
+#endif
 
 #if defined(XP_WIN)
   // Check for \ in the url-string or just a drive (PC)
   if (aIn.Contains('\\') ||
       (aIn.Length() == 2 && (aIn.Last() == ':' || aIn.Last() == '|'))) {
     attemptFixup = true;
+  }
+#elif defined(XP_MORPHOS)
+  // Accept leading '/' or an existing AmigaDOS volume:path that does not
+  // shadow a registered URI scheme.
+  if (!aIn.IsEmpty() && aIn.First() == '/' &&
+      (aIn.Length() == 1 || aIn[1] != '/')) {
+    attemptFixup = true;
+  } else {
+    int32_t colon = aIn.FindChar(':');
+    bool isSchemeSlashSlash = (colon > 0 &&
+                               uint32_t(colon + 2) < aIn.Length() &&
+                               aIn[colon + 1] == '/' &&
+                               aIn[colon + 2] == '/');
+    if (colon > 0 && !isSchemeSlashSlash &&
+        Substring(aIn, 0, colon).FindChar('/') == kNotFound) {
+      bool knownScheme = false;
+      nsAutoCString prefix(Substring(aIn, 0, colon));
+      if (prefix.FindChar(' ') == kNotFound) {
+        nsCOMPtr<nsIIOService> ioService =
+          do_GetService(NS_IOSERVICE_CONTRACTID);
+        if (ioService) {
+          ToLowerCase(prefix);
+          nsCOMPtr<nsIProtocolHandler> ourHandler, extHandler;
+          ioService->GetProtocolHandler(prefix.get(),
+                                        getter_AddRefs(ourHandler));
+          extHandler =
+            do_GetService(NS_NETWORK_PROTOCOL_CONTRACTID_PREFIX "default");
+          knownScheme = (ourHandler && ourHandler != extHandler);
+        }
+      }
+      if (!knownScheme) {
+        attemptFixup = true;
+        requireExisting = true;
+      }
+    }
   }
 #elif defined(XP_UNIX)
   // Check if it starts with / (UNIX)
@@ -719,6 +757,15 @@ nsDefaultURIFixup::ConvertFileToStringURI(const nsACString& aIn,
     }
 
     if (NS_SUCCEEDED(rv)) {
+#if defined(XP_MORPHOS)
+      if (requireExisting) {
+        nsAutoCString nativePath;
+        if (NS_FAILED(filePath->GetNativePath(nativePath)) ||
+            !MorphOSLocalPathExists(nativePath.get())) {
+          return NS_ERROR_FAILURE;
+        }
+      }
+#endif
       NS_GetURLSpecFromFile(filePath, aResult);
       return NS_OK;
     }
