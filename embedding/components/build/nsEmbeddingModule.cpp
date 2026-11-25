@@ -18,12 +18,6 @@
 #include "nsNetCID.h"
 #include "nsEmbedCID.h"
 
-#if defined(XP_MORPHOS)
-// No nsPrintingPromptService implementation exists for MorphOS; compile the
-// printing-prompt registration out of this file (printing settings remain).
-#undef NS_PRINTING
-#endif
-
 #ifdef NS_PRINTING
 #include "nsPrintingPromptService.h"
 #include "nsPrintingProxy.h"

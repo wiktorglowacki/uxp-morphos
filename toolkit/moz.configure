@@ -162,15 +162,12 @@ set_define(gl_provider_define, True)
 # ==============================================================
 @depends(toolkit)
 def pdf_printing(toolkit):
-    if toolkit in ('windows', 'gtk2', 'gtk3'):
+    if toolkit in ('windows', 'gtk2', 'gtk3', 'morphos'):
         return True
 
-@depends(pdf_printing, toolkit)
-def pdf_surface_feature(pdf_printing, toolkit):
-    if pdf_printing or toolkit == 'morphos':
-        # The cairo PDF backend sources are built unconditionally
-        # (gfx/cairo/cairo/src/moz.build); the feature must match even
-        # though print-to-PDF UI stays off (MOZ_PDF_PRINTING).
+@depends(pdf_printing)
+def pdf_surface_feature(pdf_printing):
+    if pdf_printing:
         return '#define CAIRO_HAS_PDF_SURFACE 1'
     else:
         # CONFIGURE_SUBST_FILES need explicit empty values.

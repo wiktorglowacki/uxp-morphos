@@ -70,7 +70,8 @@ elif CONFIG['MOZ_WIDGET_TOOLKIT'] == 'beos':
     SOURCES += [
         'cairo-beos-surface.cpp',
     ]
-elif 'gtk' in CONFIG['MOZ_WIDGET_TOOLKIT']:
+elif ('gtk' in CONFIG['MOZ_WIDGET_TOOLKIT'] or
+      CONFIG['MOZ_WIDGET_TOOLKIT'] == 'morphos'):
     EXPORTS.cairo += [
         'cairo-ps.h',
     ]

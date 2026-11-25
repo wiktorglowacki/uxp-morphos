@@ -110,11 +110,17 @@ elif CONFIG['MOZ_WIDGET_TOOLKIT'] == 'morphos':
         'gfxMorphOSFontList.h',
         'gfxPlatformMorphOS.h',
     ]
+    EXPORTS.mozilla.gfx += [
+        'PrintTargetPDF.h',
+        'PrintTargetPS.h',
+    ]
     SOURCES += [
         'gfxFT2FontBase.cpp',
         'gfxFT2Utils.cpp',
         'gfxMorphOSFontList.cpp',
         'gfxPlatformMorphOS.cpp',
+        'PrintTargetPDF.cpp',
+        'PrintTargetPS.cpp',
     ]
     CXXFLAGS += CONFIG['CAIRO_FT_CFLAGS']
 

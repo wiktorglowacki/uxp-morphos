@@ -23,6 +23,12 @@
 #include "nsWidgetsCID.h"
 #include "nsWindow.h"
 
+#ifdef NS_PRINTING
+#include "nsDeviceContextSpecMorphOS.h"
+#include "nsPrintOptionsImpl.h"
+#include "nsPrintSession.h"
+#endif
+
 /* from nsFilePicker.js */
 #define XULFILEPICKER_CID \
   { 0x54ae32f8, 0x1dd2, 0x11b2, \
@@ -45,6 +51,13 @@ NS_GENERIC_FACTORY_CONSTRUCTOR(nsDragServiceMorphOS)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsTransferable)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsHTMLFormatConverter)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsClipboardHelper)
+
+#ifdef NS_PRINTING
+NS_GENERIC_FACTORY_CONSTRUCTOR(nsDeviceContextSpecMorphOS)
+NS_GENERIC_FACTORY_CONSTRUCTOR(nsPrinterEnumeratorMorphOS)
+NS_GENERIC_FACTORY_CONSTRUCTOR_INIT(nsPrintOptions, Init)
+NS_GENERIC_FACTORY_CONSTRUCTOR_INIT(nsPrintSession, Init)
+#endif
 
 static nsresult
 nsFilePickerConstructor(nsISupports* aOuter, REFNSIID aIID, void** aResult)
@@ -83,6 +96,12 @@ NS_DEFINE_NAMED_CID(NS_DRAGSERVICE_CID);
 NS_DEFINE_NAMED_CID(NS_TRANSFERABLE_CID);
 NS_DEFINE_NAMED_CID(NS_HTMLFORMATCONVERTER_CID);
 NS_DEFINE_NAMED_CID(NS_CLIPBOARDHELPER_CID);
+#ifdef NS_PRINTING
+NS_DEFINE_NAMED_CID(NS_DEVICE_CONTEXT_SPEC_CID);
+NS_DEFINE_NAMED_CID(NS_PRINTER_ENUMERATOR_CID);
+NS_DEFINE_NAMED_CID(NS_PRINTSETTINGSSERVICE_CID);
+NS_DEFINE_NAMED_CID(NS_PRINTSESSION_CID);
+#endif
 
 static const mozilla::Module::CIDEntry kWidgetCIDs[] = {
   { &kNS_WINDOW_CID, false, nullptr, nsWindowConstructor },
@@ -103,6 +122,14 @@ static const mozilla::Module::CIDEntry kWidgetCIDs[] = {
   { &kNS_HTMLFORMATCONVERTER_CID, false, nullptr,
     nsHTMLFormatConverterConstructor },
   { &kNS_CLIPBOARDHELPER_CID, false, nullptr, nsClipboardHelperConstructor },
+#ifdef NS_PRINTING
+  { &kNS_DEVICE_CONTEXT_SPEC_CID, false, nullptr,
+    nsDeviceContextSpecMorphOSConstructor },
+  { &kNS_PRINTER_ENUMERATOR_CID, false, nullptr,
+    nsPrinterEnumeratorMorphOSConstructor },
+  { &kNS_PRINTSETTINGSSERVICE_CID, false, nullptr, nsPrintOptionsConstructor },
+  { &kNS_PRINTSESSION_CID, false, nullptr, nsPrintSessionConstructor },
+#endif
   { nullptr }
 };
 
@@ -128,6 +155,12 @@ static const mozilla::Module::ContractIDEntry kWidgetContracts[] = {
   { "@mozilla.org/widget/transferable;1", &kNS_TRANSFERABLE_CID },
   { "@mozilla.org/widget/htmlformatconverter;1", &kNS_HTMLFORMATCONVERTER_CID },
   { "@mozilla.org/widget/clipboardhelper;1", &kNS_CLIPBOARDHELPER_CID },
+#ifdef NS_PRINTING
+  { "@mozilla.org/gfx/devicecontextspec;1", &kNS_DEVICE_CONTEXT_SPEC_CID },
+  { "@mozilla.org/gfx/printerenumerator;1", &kNS_PRINTER_ENUMERATOR_CID },
+  { "@mozilla.org/gfx/printsettings-service;1", &kNS_PRINTSETTINGSSERVICE_CID },
+  { "@mozilla.org/gfx/printsession;1", &kNS_PRINTSESSION_CID },
+#endif
   { nullptr }
 };
 

@@ -25,6 +25,7 @@ LOCAL_INCLUDES += [
 SOURCES += [
     'nsAppShell.cpp',
     'nsClipboard.cpp',
+    'nsDeviceContextSpecMorphOS.cpp',
     'nsFilePicker.cpp',
     'nsLookAndFeel.cpp',
     'nsPromptServiceMorphOS.cpp',
