@@ -5,6 +5,8 @@
 
 #include "nsSound.h"
 
+#include <proto/intuition.h>
+
 NS_IMPL_ISUPPORTS(nsSound, nsISound)
 
 nsSound::nsSound()
@@ -30,6 +32,7 @@ nsSound::PlaySystemSound(const nsAString& aSoundAlias)
 NS_IMETHODIMP
 nsSound::Beep()
 {
+  DisplayBeep(nullptr);
   return NS_OK;
 }
 

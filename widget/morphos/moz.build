@@ -28,6 +28,7 @@ SOURCES += [
     'nsLookAndFeel.cpp',
     'nsScreenManagerMorphOS.cpp',
     'nsScreenMorphOS.cpp',
+    'nsSound.cpp',
     'nsWindow.cpp',
     'WindowGPUMorphOS.cpp',
     'WindowSurfaceMorphOS.cpp',
@@ -42,7 +43,6 @@ SOURCES['WindowGPUMorphOS.cpp'].flags += [
 UNIFIED_SOURCES += [
     'nsDragServiceMorphOS.cpp',
     'nsIdleServiceMorphOS.cpp',
-    'nsSound.cpp',
     'nsWidgetFactory.cpp',
 ]
 
