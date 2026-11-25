@@ -513,6 +513,21 @@ prelude += (
 dts = (engine / "gfx/2d/DrawTargetSkia.cpp").read_text()
 rotated = (engine / "gfx/layers/RotatedBuffer.cpp").read_text()
 assert "static int sGPUCopyRectSelfTest;\n" in dts
+assert "const bool gpuRealloc = gpuLane && !canReuseBuffer && HaveBuffer();\n" in rotated
+assert "!(gpuRealloc && !sReallocKeep) &&\n" in rotated
+assert (
+    rotated.count(
+        "result.mRegionToInvalidate = aLayer->GetValidRegion();\n"
+        "    validRegion.SetEmpty();"
+    )
+    == 2
+)  # content/alpha change + noSelfCopy move
+assert (
+    "if (!sReallocKeep) {\n"
+    "      result.mRegionToInvalidate = aLayer->GetValidRegion();\n"
+    "      validRegion.SetEmpty();\n"
+    "    }"
+) in rotated
 prelude += (
     "\nnamespace mozilla { namespace gfx {\nstatic int sGPUCopyRectSelfTest;\n"
     + "".join(

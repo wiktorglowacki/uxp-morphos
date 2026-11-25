@@ -799,11 +799,12 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
 
   if (noSelfCopy && HaveBuffer() &&
       mBufferRect.TopLeft() != destBufferRect.TopLeft()) {
-    // The buffer would move: repaint the whole visible region instead of
-    // trusting a self-copy that can leave the kept area blank.
+    // The buffer would move: invalidate the old valid region and repaint the
+    // whole visible region instead of trusting a self-copy that can leave the
+    // kept area blank.
+    result.mRegionToInvalidate = aLayer->GetValidRegion();
     validRegion.SetEmpty();
 #ifdef XP_MORPHOS
-    // TEMP for the hardware A/B: why a requested GPU copy was not used.
     static int sRefusals;
     if (gpuCopyRefusal && sRefusals < 8) {
       ++sRefusals;
@@ -813,25 +814,20 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
 #endif
   }
 #ifdef XP_MORPHOS
-  // With the GPU copy on, noSelfCopy is false for the whole function, which
-  // also brought back the other way pixels are kept: a buffer that has to be
-  // replaced (the visible bounds grew past it) gets the old buffer drawn into
-  // the new one further down. That draw is the generic snapshot one, not
-  // CopyRectOnGPU, and on TinyGL/R300 the kept area comes out blank while the
-  // valid region still covers it (R64: every blank frame follows a
-  // retained-buffer line, every pure same-buffer copy is right). So a
-  // replaced buffer is repainted whole, as it is with the copy off.
-  // MOZ_MORPHOS_GPUCOPYRECT_REALLOC=1 is the A/B arm: keep the pixels and
-  // flush the new buffer before the old one is released.
+  // Replacing a GPU retained buffer (when visible bounds grow past it) would
+  // otherwise draw the old buffer into the new one via DrawBufferWithRotation.
+  // On TinyGL/R300 that cross-buffer snapshot draw leaves the kept area blank
+  // while the valid region still covers it. Invalidate and repaint whole
+  // unless MOZ_MORPHOS_GPUCOPYRECT_REALLOC=1 opts into keeping and flushing.
   static const bool sReallocKeep = [] {
     return MorphOSEnvValueIsOne(getenv("MOZ_MORPHOS_GPUCOPYRECT_REALLOC")) != 0;
   }();
-  const bool gpuRealloc = gpuCopy && !canReuseBuffer && HaveBuffer();
+  const bool gpuRealloc = gpuLane && !canReuseBuffer && HaveBuffer();
   if (gpuRealloc) {
     if (!sReallocKeep) {
+      result.mRegionToInvalidate = aLayer->GetValidRegion();
       validRegion.SetEmpty();
     }
-    // TEMP for the hardware A/B.
     static int sReallocs;
     if (sReallocs < 32) {
       ++sReallocs;
@@ -1020,7 +1016,11 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
   bool isClear = !HaveBuffer();
 
   if (destDTBuffer) {
-    if (!isClear && (mode != SurfaceMode::SURFACE_COMPONENT_ALPHA || HaveBufferOnWhite())) {
+    if (!isClear &&
+#ifdef XP_MORPHOS
+        !(gpuRealloc && !sReallocKeep) &&
+#endif
+        (mode != SurfaceMode::SURFACE_COMPONENT_ALPHA || HaveBufferOnWhite())) {
       // Copy the bits
       IntPoint offset = -destBufferRect.TopLeft();
       Matrix mat = Matrix::Translation(offset.x, offset.y);
