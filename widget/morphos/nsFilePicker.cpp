@@ -258,9 +258,6 @@ nsFilePicker::InitNative(nsIWidget* aParent, const nsAString& aTitle)
 NS_IMETHODIMP
 nsFilePicker::AppendFilter(const nsAString& aTitle, const nsAString& aFilter)
 {
-  if (aFilter.EqualsLiteral("..apps")) {
-    return NS_OK;
-  }
   nsAutoCString filter;
   CopyUTF16toUTF8(aFilter, filter);
   mFilters.AppendElement(filter);

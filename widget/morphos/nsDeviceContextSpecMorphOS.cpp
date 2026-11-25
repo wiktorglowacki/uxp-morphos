@@ -678,7 +678,7 @@ nsDeviceContextSpecMorphOS::Init(nsIWidget* aWidget,
   }
 
   if (mMode == OutputMode::SaveToPDF) {
-    if (toFileName && toFileName[0] != '\0') {
+    if (printToFile && toFileName && toFileName[0] != '\0') {
       return NS_NewLocalFile(toFileName, false, getter_AddRefs(mDestFile));
     }
     return PromptSavePDF(aWidget, getter_AddRefs(mDestFile));
