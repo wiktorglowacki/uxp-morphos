@@ -4,12 +4,15 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/ModuleUtils.h"
+#include "mozilla/Preferences.h"
 
 #include "nsAppShell.h"
 #include "nsAppShellSingleton.h"
 #include "nsClipboard.h"
-#include "nsDragServiceMorphOS.h"
 #include "nsClipboardHelper.h"
+#include "nsComponentManagerUtils.h"
+#include "nsDragServiceMorphOS.h"
+#include "nsFilePicker.h"
 #include "nsHTMLFormatConverter.h"
 #include "nsIdleServiceMorphOS.h"
 #include "nsLookAndFeel.h"
@@ -19,10 +22,12 @@
 #include "nsWidgetsCID.h"
 #include "nsWindow.h"
 
-// M4: window, child window, app shell, screen manager, idle service and the
-// nsSound stub.  M6 adds the clipboard family: the in-process nsClipboard
-// (no clipboard.device yet), plus the generic transferable, HTML format
-// converter and clipboard helper that browser.xul and the editors expect.
+/* from nsFilePicker.js */
+#define XULFILEPICKER_CID \
+  { 0x54ae32f8, 0x1dd2, 0x11b2, \
+    { 0xa2, 0x09, 0xdf, 0x7c, 0x50, 0x53, 0x70, 0xf8 } }
+static NS_DEFINE_CID(kXULFilePickerCID, XULFILEPICKER_CID);
+
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsWindow)
 NS_GENERIC_FACTORY_SINGLETON_CONSTRUCTOR(nsIdleServiceMorphOS,
                                          nsIdleServiceMorphOS::GetInstance)
@@ -34,9 +39,35 @@ NS_GENERIC_FACTORY_CONSTRUCTOR(nsTransferable)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsHTMLFormatConverter)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsClipboardHelper)
 
+static nsresult
+nsFilePickerConstructor(nsISupports* aOuter, REFNSIID aIID, void** aResult)
+{
+  *aResult = nullptr;
+  if (aOuter != nullptr) {
+    return NS_ERROR_NO_AGGREGATION;
+  }
+
+  bool allowPlatformPicker =
+    mozilla::Preferences::GetBool("ui.allow_platform_file_picker", true);
+
+  nsCOMPtr<nsIFilePicker> picker;
+  if (allowPlatformPicker) {
+    picker = new nsFilePicker;
+  } else {
+    picker = do_CreateInstance(kXULFilePickerCID);
+  }
+
+  if (!picker) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
+
+  return picker->QueryInterface(aIID, aResult);
+}
+
 NS_DEFINE_NAMED_CID(NS_WINDOW_CID);
 NS_DEFINE_NAMED_CID(NS_CHILD_CID);
 NS_DEFINE_NAMED_CID(NS_APPSHELL_CID);
+NS_DEFINE_NAMED_CID(NS_FILEPICKER_CID);
 NS_DEFINE_NAMED_CID(NS_SCREENMANAGER_CID);
 NS_DEFINE_NAMED_CID(NS_IDLE_SERVICE_CID);
 NS_DEFINE_NAMED_CID(NS_SOUND_CID);
@@ -50,6 +81,8 @@ static const mozilla::Module::CIDEntry kWidgetCIDs[] = {
   { &kNS_WINDOW_CID, false, nullptr, nsWindowConstructor },
   { &kNS_CHILD_CID, false, nullptr, nsWindowConstructor },
   { &kNS_APPSHELL_CID, false, nullptr, nsAppShellConstructor },
+  { &kNS_FILEPICKER_CID, false, nullptr, nsFilePickerConstructor,
+    mozilla::Module::MAIN_PROCESS_ONLY },
   { &kNS_SCREENMANAGER_CID, false, nullptr, nsScreenManagerMorphOSConstructor },
   { &kNS_IDLE_SERVICE_CID, false, nullptr, nsIdleServiceMorphOSConstructor },
   { &kNS_SOUND_CID, false, nullptr, nsSoundConstructor },
@@ -72,6 +105,8 @@ static const mozilla::Module::CIDEntry kWidgetCIDs[] = {
 static const mozilla::Module::ContractIDEntry kWidgetContracts[] = {
   { "@mozilla.org/widgets/window/morphos;1", &kNS_WINDOW_CID },
   { "@mozilla.org/widget/appshell/morphos;1", &kNS_APPSHELL_CID },
+  { "@mozilla.org/filepicker;1", &kNS_FILEPICKER_CID,
+    mozilla::Module::MAIN_PROCESS_ONLY },
   { "@mozilla.org/gfx/screenmanager;1", &kNS_SCREENMANAGER_CID },
   { "@mozilla.org/widget/idleservice;1", &kNS_IDLE_SERVICE_CID },
   { "@mozilla.org/sound;1", &kNS_SOUND_CID },
@@ -89,6 +124,7 @@ static void
 nsWidgetMorphOSModuleDtor()
 {
   nsLookAndFeel::Shutdown();
+  nsFilePicker::Shutdown();
   nsAppShellShutdown();
 }
 
