@@ -87,7 +87,7 @@ static int MorphOSErrnoFromIoErr(LONG err);
 #define MORPHOS_PAGE_SIZE 4096
 #define MORPHOS_CLK_TCK 100
 #define MORPHOS_OPEN_MAX 256
-#define MORPHOS_STACK_LIMIT (4 * 1024 * 1024) /* matches __stack in the app */
+#define MORPHOS_STACK_LIMIT (16 * 1024 * 1024) /* matches __stack in the app */
 
 /*
  * sysconf() -- fixed answers for the _SC_* names the tree asks for (the
@@ -4304,6 +4304,90 @@ MorphOSPathExists(const char* path)
   }
   MorphOSPathFailed(path, "exists");
   return 0;
+}
+
+static int
+MorphOSVolumePrefixValid(const char* aPath)
+{
+  const char* colon = strchr(aPath, ':');
+  if (colon) {
+    size_t len = (size_t)(colon - aPath);
+    if (len == 0 || len > 107) {
+      return 0;
+    }
+    for (const char* p = aPath; p < colon; ++p) {
+      unsigned char c = (unsigned char)*p;
+      if (c < 0x20 || c == 0x7f || c == '/') {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+int
+MorphOSLocalPathExists(const char* aPath)
+{
+  struct Process* me;
+  APTR oldWin = NULL;
+  BPTR lock;
+  int isProcess;
+
+  if (!aPath || !*aPath || !MorphOSVolumePrefixValid(aPath)) {
+    return 0;
+  }
+  me = (struct Process*)FindTask(NULL);
+  isProcess = (me && me->pr_Task.tc_Node.ln_Type == NT_PROCESS);
+  if (isProcess) {
+    oldWin = me->pr_WindowPtr;
+    me->pr_WindowPtr = (APTR)-1;
+  }
+  lock = Lock((CONST_STRPTR)aPath, SHARED_LOCK);
+  if (isProcess) {
+    me->pr_WindowPtr = oldWin;
+  }
+  if (!lock) {
+    return 0;
+  }
+  UnLock(lock);
+  return 1;
+}
+
+int
+MorphOSResolveExistingPath(const char* aPath, char* aOut, size_t aOutSize)
+{
+  struct Process* me;
+  APTR oldWin = NULL;
+  BPTR lock;
+  int isProcess;
+  int ok = 0;
+
+  if (aOut && aOutSize > 0) {
+    aOut[0] = '\0';
+  }
+  if (!aPath || !*aPath || !aOut || aOutSize == 0 || aOutSize > INT32_MAX ||
+      !MorphOSVolumePrefixValid(aPath)) {
+    return 0;
+  }
+  me = (struct Process*)FindTask(NULL);
+  isProcess = (me && me->pr_Task.tc_Node.ln_Type == NT_PROCESS);
+  if (isProcess) {
+    oldWin = me->pr_WindowPtr;
+    me->pr_WindowPtr = (APTR)-1;
+  }
+  lock = Lock((CONST_STRPTR)aPath, SHARED_LOCK);
+  if (lock) {
+    if (NameFromLock(lock, (STRPTR)aOut, (LONG)aOutSize) && aOut[0] != '\0') {
+      ok = 1;
+    } else {
+      aOut[0] = '\0';
+    }
+    UnLock(lock);
+  }
+  if (isProcess) {
+    me->pr_WindowPtr = oldWin;
+  }
+  return ok;
 }
 
 int

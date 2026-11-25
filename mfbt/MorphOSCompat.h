@@ -206,7 +206,7 @@ int sigprocmask(int how, const sigset_t* set, sigset_t* oldset);
 int sigemptyset(sigset_t* set);
 int sigaddset(sigset_t* set, int signo);
 
-/* Resource limits: fixed pretend values (NOFILE 256, STACK 4 MiB, else 0). */
+/* Resource limits: fixed pretend values (NOFILE 256, STACK 16 MiB, else 0). */
 int getrlimit(int resource, struct rlimit* rlp);
 int setrlimit(int resource, const struct rlimit* rlp);
 
@@ -515,6 +515,15 @@ int MorphOSPathIsWritable(const char* path);
 /* True when dos.library can Lock(ACCESS_READ) this path (avoids libnix
  * access(F_OK)'s AllocDosObject + Examine + FreeDosObject overhead). */
 int MorphOSPathExists(const char* path);
+
+/* Existence probe with pr_WindowPtr suppressed so speculative AmigaDOS paths
+ * (e.g. URL bar fixup) never raise a "Please insert volume" requester. */
+int MorphOSLocalPathExists(const char* aPath);
+
+/* Existence probe and canonical path resolution with pr_WindowPtr suppressed
+ * so speculative AmigaDOS paths (e.g. CLI/ARexx URLs) never raise a "Please
+ * insert volume" requester.  Returns 1 on success (aOut filled), 0 otherwise. */
+int MorphOSResolveExistingPath(const char* aPath, char* aOut, size_t aOutSize);
 
 /* True when dos.library sees this path as an existing directory.  mkdir()
  * cannot distinguish "already there" from "refused" on a write-protected
