@@ -620,10 +620,14 @@ nsWebShellWindow::OnStateChange(nsIWebProgress *aProgress,
 
   MorphOSTrace("webshell-state flags=%x chromeLoaded=%d", aStateFlags,
                (int)mChromeLoaded);
-  if (mChromeLoaded)
+  if (mChromeLoaded && (!networkStopped || mChromeNetworkLoaded))
     return NS_OK;
 
   // If this document notification is for a frame then ignore it...
+  nsCOMPtr<nsIWebProgress> rootProgress(do_GetInterface(mDocShell));
+  if (!rootProgress || aProgress != rootProgress) {
+    return NS_OK;
+  }
   nsCOMPtr<mozIDOMWindowProxy> eventWin;
   aProgress->GetDOMWindow(getter_AddRefs(eventWin));
   auto* eventPWin = nsPIDOMWindowOuter::From(eventWin);
@@ -633,7 +637,18 @@ nsWebShellWindow::OnStateChange(nsIWebProgress *aProgress,
       return NS_OK;
   }
 
+  // OnChromeLoaded() fired early at document-start before XUL layout finished;
+  // complete intrinsic sizing and centering now that the document is loaded.
+  if (mChromeLoaded) {
+    mChromeNetworkLoaded = true;
+    FinishChromeLoad();
+    return NS_OK;
+  }
+
   mChromeLoaded = true;
+  if (networkStopped) {
+    mChromeNetworkLoaded = true;
+  }
   mLockedUntilChromeLoad = false;
 
 #ifdef USE_NATIVE_MENUS

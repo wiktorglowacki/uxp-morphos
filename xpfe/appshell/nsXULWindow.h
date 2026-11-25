@@ -92,6 +92,7 @@ protected:
    NS_IMETHOD EnsureAuthPrompter();
 
    void OnChromeLoaded();
+   void FinishChromeLoad();
    void StaggerPosition(int32_t &aRequestedX, int32_t &aRequestedY,
                         int32_t aSpecWidth, int32_t aSpecHeight);
    bool       LoadPositionFromXUL(int32_t aSpecWidth, int32_t aSpecHeight);
@@ -150,6 +151,7 @@ protected:
    bool                    mContinueModalLoop;
    bool                    mDebuting;       // being made visible right now
    bool                    mChromeLoaded; // True when chrome has loaded
+   bool                    mChromeNetworkLoaded; // True once STATE_STOP|STATE_IS_NETWORK fired
    bool                    mShowAfterLoad;
    bool                    mIntrinsicallySized; 
    bool                    mCenterAfterLoad;

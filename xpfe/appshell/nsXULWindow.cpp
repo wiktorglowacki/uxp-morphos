@@ -92,7 +92,8 @@ nsXULWindow::nsXULWindow(uint32_t aChromeFlags)
     mModalStatus(NS_OK),
     mContinueModalLoop(false),
     mDebuting(false),
-    mChromeLoaded(false), 
+    mChromeLoaded(false),
+    mChromeNetworkLoaded(false),
     mShowAfterLoad(false),
     mIntrinsicallySized(false),
     mCenterAfterLoad(false),
@@ -1065,7 +1066,7 @@ void nsXULWindow::OnChromeLoaded()
       SetSpecifiedSize(specWidth, specHeight);
     }
 
-    if (mIntrinsicallySized) {
+    if (mIntrinsicallySized && mChromeNetworkLoaded) {
       // (if LoadSizeFromXUL set the size, mIntrinsicallySized will be false)
       nsCOMPtr<nsIContentViewer> cv;
       mDocShell->GetContentViewer(getter_AddRefs(cv));
@@ -1077,7 +1078,8 @@ void nsXULWindow::OnChromeLoaded()
           // GetContentSize can fail, so initialise |width| and |height| to be
           // on the safe side.
           int32_t width = 0, height = 0;
-          if (NS_SUCCEEDED(cv->GetContentSize(&width, &height))) {
+          if (NS_SUCCEEDED(cv->GetContentSize(&width, &height)) &&
+              width > 0 && height > 0) {
             treeOwner->SizeShellTo(docShellAsItem, width, height);
             // Update specified size for the final LoadPositionFromXUL call.
             specWidth = width;
@@ -1095,7 +1097,7 @@ void nsXULWindow::OnChromeLoaded()
 
     LoadMiscPersistentAttributesFromXUL();
 
-    if (mCenterAfterLoad && !positionSet) {
+    if (mCenterAfterLoad && mChromeNetworkLoaded && !positionSet) {
       Center(parentWindow, parentWindow ? false : true, false);
     }
 
@@ -1106,6 +1108,63 @@ void nsXULWindow::OnChromeLoaded()
     }
   }
   mPersistentAttributesMask |= PAD_POSITION | PAD_SIZE | PAD_MISC;
+}
+
+void nsXULWindow::FinishChromeLoad()
+{
+  if (mIsHiddenWindow || !mDocShell || !mWindow) {
+    return;
+  }
+
+  const bool isDialogOrCentered =
+    (mChromeFlags & nsIWebBrowserChrome::CHROME_OPENAS_DIALOG) ||
+    mCenterAfterLoad;
+
+  int32_t specWidth = -1, specHeight = -1;
+  bool gotSize = false;
+  if (!mIgnoreXULSize) {
+    gotSize = LoadSizeFromXUL(specWidth, specHeight);
+  }
+
+  // Apply deferred sizing only to dialogs/centered windows in normal mode so
+  // fresh-profile browser.xul and maximized/fullscreen windows are untouched.
+  if (isDialogOrCentered && mWindow->SizeMode() == nsSizeMode_Normal) {
+    if (gotSize) {
+      SetSpecifiedSize(specWidth, specHeight);
+    } else if (mIntrinsicallySized) {
+      nsCOMPtr<nsIContentViewer> cv;
+      mDocShell->GetContentViewer(getter_AddRefs(cv));
+      if (cv) {
+        nsCOMPtr<nsIDocShellTreeItem> docShellAsItem = do_QueryInterface(mDocShell);
+        nsCOMPtr<nsIDocShellTreeOwner> treeOwner;
+        docShellAsItem->GetTreeOwner(getter_AddRefs(treeOwner));
+        if (treeOwner) {
+          int32_t width = 0, height = 0;
+          if (NS_SUCCEEDED(cv->GetContentSize(&width, &height)) &&
+              width > 0 && height > 0) {
+            treeOwner->SizeShellTo(docShellAsItem, width, height);
+            specWidth = width;
+            specHeight = height;
+          }
+        }
+      }
+    }
+  }
+
+  nsCOMPtr<nsIXULWindow> parentWindow(do_QueryReferent(mParentWindow));
+  bool positionSet = !mIgnoreXULPosition;
+#if defined(XP_UNIX) && !defined(XP_MACOSX)
+  if (!parentWindow) {
+    positionSet = false;
+  }
+#endif
+  if (positionSet) {
+    positionSet = LoadPositionFromXUL(specWidth, specHeight);
+  }
+
+  if (mCenterAfterLoad && !positionSet) {
+    Center(parentWindow, parentWindow ? false : true, false);
+  }
 }
 
 // If aSpecWidth and/or aSpecHeight are > 0, we will use these CSS px sizes
