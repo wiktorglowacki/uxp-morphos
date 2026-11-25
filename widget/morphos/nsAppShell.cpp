@@ -11,6 +11,7 @@
 #include "nsString.h"
 #include "nsTArray.h"
 #include "nsWindow.h"
+#include "WakeLockListenerMorphOS.h"
 
 // SDK headers last: exec/types.h defines NULL/TRUE/FALSE, and the exec
 // prototypes are the ones -D_NO_PPCINLINE leaves in place.
@@ -53,6 +54,8 @@ nsAppShell::nsAppShell()
 
 nsAppShell::~nsAppShell()
 {
+  WakeLockListenerMorphOS::Shutdown();
+
   if (sInstance == this) {
     sInstance = nullptr;
   }
@@ -160,7 +163,11 @@ nsAppShell::Init()
   sInstance = this;
 
   MorphOSStage(48, 0);
-  return nsBaseAppShell::Init();
+  nsresult rv = nsBaseAppShell::Init();
+  if (NS_SUCCEEDED(rv)) {
+    WakeLockListenerMorphOS::Init();
+  }
+  return rv;
 }
 
 void

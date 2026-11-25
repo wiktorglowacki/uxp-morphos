@@ -33,6 +33,7 @@ SOURCES += [
     'nsScreenMorphOS.cpp',
     'nsSound.cpp',
     'nsWindow.cpp',
+    'WakeLockListenerMorphOS.cpp',
     'WindowGPUMorphOS.cpp',
     'WindowSurfaceMorphOS.cpp',
 ]
