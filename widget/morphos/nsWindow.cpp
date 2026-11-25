@@ -22,6 +22,10 @@
 #include "mozilla/gfx/2D.h"
 #include "Layers.h"
 #include "nsAppShell.h"
+#include "nsDragServiceMorphOS.h"
+#include "nsGkAtoms.h"
+#include "nsIDragService.h"
+#include "nsServiceManagerUtils.h"
 #include "mozilla/Unused.h"
 #include "nsDebug.h"
 #include "nsMathUtils.h"
@@ -38,15 +42,19 @@
 #include <proto/keymap.h>
 #include <proto/cgxvideo.h>
 #include <proto/cybergraphics.h>
+#include <proto/icon.h>
+#include <proto/wb.h>
 #include <devices/inputevent.h>
 #include <devices/rawkeycodes.h>
 #include <intuition/extensions.h>
 #include <intuition/intuition.h>
+#include <intuition/pointerclass.h>
 #include <intuition/screens.h>
 #include <graphics/gfx.h>
 #include <graphics/rastport.h>
 #include <cybergraphx/cgxvideo.h>
 #include <cybergraphx/cybergraphics.h>
+#include <workbench/workbench.h>
 #include <utility/tagitem.h>
 
 // The video overlay consumes decoder planes directly, so the frame layout comes
@@ -114,9 +122,68 @@ static nsWindow* sWindowList = nullptr;
 // upstrokes, which leaves Gecko without keydown/keyup pairs.
 static const ULONG kIDCMPFlags =
   IDCMP_REFRESHWINDOW | IDCMP_NEWSIZE | IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE |
-  IDCMP_RAWKEY | IDCMP_INTUITICKS |
+  IDCMP_RAWKEY | IDCMP_INTUITICKS | IDCMP_GADGETUP |
   IDCMP_ACTIVEWINDOW | IDCMP_INACTIVEWINDOW | IDCMP_CHANGEWINDOW |
   IDCMP_CLOSEWINDOW;
+
+static ULONG
+NativePointerTypeForCursor(nsCursor aCursor)
+{
+  switch (aCursor) {
+    case eCursor_standard:
+      return POINTERTYPE_NORMAL;
+    case eCursor_hyperlink:
+      return POINTERTYPE_SELECTLINK;
+    case eCursor_select:
+    case eCursor_vertical_text:
+      return POINTERTYPE_SELECTTEXT;
+    case eCursor_spinning:
+      return POINTERTYPE_WORKING;
+    case eCursor_wait:
+      return POINTERTYPE_BUSY;
+    case eCursor_crosshair:
+    case eCursor_cell:
+      return POINTERTYPE_AIMING;
+    case eCursor_move:
+    case eCursor_grab:
+    case eCursor_grabbing:
+    case eCursor_all_scroll:
+      return POINTERTYPE_MOVE;
+    case eCursor_e_resize:
+    case eCursor_w_resize:
+    case eCursor_ew_resize:
+    case eCursor_col_resize:
+      return POINTERTYPE_HORIZONTALRESIZE;
+    case eCursor_n_resize:
+    case eCursor_s_resize:
+    case eCursor_ns_resize:
+    case eCursor_row_resize:
+      return POINTERTYPE_VERTICALRESIZE;
+    case eCursor_ne_resize:
+    case eCursor_sw_resize:
+    case eCursor_nesw_resize:
+      return POINTERTYPE_DIAGONALRESIZE1;
+    case eCursor_nw_resize:
+    case eCursor_se_resize:
+    case eCursor_nwse_resize:
+      return POINTERTYPE_DIAGONALRESIZE2;
+    case eCursor_not_allowed:
+    case eCursor_no_drop:
+      return POINTERTYPE_NOTAVAILABLE;
+    case eCursor_context_menu:
+    case eCursor_alias:
+    case eCursor_copy:
+    case eCursor_zoom_in:
+    case eCursor_zoom_out:
+      return POINTERTYPE_ALTERNATIVECHOICE;
+    case eCursor_help:
+      return POINTERTYPE_HELP;
+    case eCursor_none:
+      return POINTERTYPE_INVISIBLE;
+    default:
+      return POINTERTYPE_NORMAL;
+  }
+}
 
 static int32_t
 NativeSizeLimit(int32_t aOuterSize)
@@ -614,6 +681,13 @@ nsWindow::nsWindow()
   , mOriginalClientW(0)
   , mOriginalClientH(0)
   , mFullscreenBorderless(false)
+  , mNativePointerType(POINTERTYPE_NORMAL)
+  , mHasNormalBounds(false)
+  , mPendingMaximize(false)
+  , mSizeModeBeforeMinimize(nsSizeMode_Normal)
+  , mAppIcon(nullptr)
+  , mAppIconDiskObj(nullptr)
+  , mAppWindow(nullptr)
   , mIsDestroyed(false)
   , mCreated(false)
   , mIsShown(false)
@@ -668,6 +742,17 @@ nsWindow::FindWindow(struct Window* aNativeWindow)
 {
   for (nsWindow* window = sWindowList; window; window = window->mNextWindow) {
     if (window->mWindow == aNativeWindow) {
+      return window;
+    }
+  }
+  return nullptr;
+}
+
+/* static */ nsWindow*
+nsWindow::FindWindowByPtr(void* aPtr)
+{
+  for (nsWindow* window = sWindowList; window; window = window->mNextWindow) {
+    if (window == aPtr) {
       return window;
     }
   }
@@ -812,6 +897,34 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
   int32_t openWidth = std::max<int32_t>(mBounds.width, 1);
   int32_t openHeight = std::max<int32_t>(mBounds.height, 1);
   ULONG windowFlags = NativeFlagsForBorderStyle(mBorderStyle, mWindowType);
+  const int32_t barH = ScreenTitlebarHeight(screen);
+  const bool isTopLevelFramed =
+    (mWindowType == eWindowType_toplevel && (windowFlags & WFLG_SIZEGADGET));
+
+  int32_t openLeft = mBounds.x;
+  int32_t openTop = mBounds.y;
+  if (!isPopup) {
+    // Keep framed windows out from behind the Ambient screen titlebar.
+    if (openTop < barH) {
+      openTop = barH;
+    }
+    if (openLeft < 0) {
+      openLeft = 0;
+    }
+    if (openLeft + openWidth > screen->Width) {
+      openLeft = std::max<int32_t>(0, screen->Width - openWidth);
+    }
+    if (openTop + openHeight > screen->Height) {
+      openTop = std::max<int32_t>(barH, screen->Height - openHeight);
+    }
+  }
+
+  WORD zoomBox[4] = {
+    0,
+    static_cast<WORD>(barH),
+    static_cast<WORD>(screen->Width),
+    static_cast<WORD>(std::max<int32_t>(screen->Height - barH, 1))
+  };
 
   if (isPopup) {
     MorphOSInputTrace("popup-create: request %dx%d+%d+%d (rect %dx%d)",
@@ -821,8 +934,8 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
 
   mWindow = OpenWindowTags(
     nullptr,
-    WA_Left, mBounds.x,
-    WA_Top, mBounds.y,
+    WA_Left, openLeft,
+    WA_Top, openTop,
     WA_InnerWidth, openWidth,
     WA_InnerHeight, openHeight,
     // Without explicit limits Intuition fixes both bounds at the opening size.
@@ -830,6 +943,8 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
     WA_MinHeight, 1,
     WA_MaxWidth, 0xffff,
     WA_MaxHeight, 0xffff,
+    isTopLevelFramed ? WA_Zoom : TAG_IGNORE, reinterpret_cast<ULONG>(zoomBox),
+    isTopLevelFramed ? WA_ExtraGadget_Iconify : TAG_IGNORE, TRUE,
     // Even an empty title reserves a native title bar on a borderless window.
     WA_Title, isPopup ? 0 : reinterpret_cast<ULONG>(mTitle.get()),
     // Open question 4: passing WA_SkinInfo (with a null SkinInfo, which the
@@ -878,6 +993,10 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
                                       mWindow->BorderRight, 0),
                   std::max<int32_t>(mWindow->Height - mWindow->BorderTop -
                                       mWindow->BorderBottom, 0));
+  if (mWindowType == eWindowType_toplevel) {
+    mNormalBounds = mBounds;
+    mHasNormalBounds = true;
+  }
 
   UpdateNativeSizeConstraints();
   ReallocateSurface();
@@ -889,6 +1008,7 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
   UnlockPubScreen(nullptr, screen);
 
   RegisterWindow();
+  RegisterAppWindow();
   return NS_OK;
 }
 
@@ -944,6 +1064,8 @@ nsWindow::Destroy()
 
   struct Window* win = mWindow;
   UnregisterWindow();
+  RemoveAppIconResources();
+  UnregisterAppWindow();
 
   // The plane is a screen resource that outlives the window's layers: detach
   // it (so nothing keeps scanning a freed buffer) and delete the handle before
@@ -1059,6 +1181,16 @@ nsWindow::GetTransparencyMode()
 NS_IMETHODIMP
 nsWindow::Show(bool aState)
 {
+  bool uniconified = false;
+  if (aState && mAppIcon) {
+    RemoveAppIconResources();
+    if (mSizeMode == nsSizeMode_Minimized) {
+      mSizeMode = (mSizeModeBeforeMinimize == nsSizeMode_Maximized)
+        ? nsSizeMode_Maximized : nsSizeMode_Normal;
+      uniconified = true;
+    }
+  }
+
   if (aState == mIsShown) {
     /* Already in the requested state, but a Show(true) is also the point where
      * the front end expects the window to be presented: repaint it so a window
@@ -1066,12 +1198,18 @@ nsWindow::Show(bool aState)
     if (aState) {
       Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
     }
+    if (uniconified && !mIsDestroyed && mWidgetListener) {
+      mWidgetListener->SizeModeChanged(mSizeMode);
+    }
     return NS_OK;
   }
 
   mIsShown = aState;
 
   if (!mWindow || mWindowType == eWindowType_invisible) {
+    if (uniconified && !mIsDestroyed && mWidgetListener) {
+      mWidgetListener->SizeModeChanged(mSizeMode);
+    }
     return NS_OK;
   }
 
@@ -1099,6 +1237,10 @@ nsWindow::Show(bool aState)
     Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
   }
 
+  if (uniconified && !mIsDestroyed && mWidgetListener) {
+    mWidgetListener->SizeModeChanged(mSizeMode);
+  }
+
   return NS_OK;
 }
 
@@ -1120,11 +1262,64 @@ nsWindow::IsVisible() const
   return mIsShown;
 }
 
+bool
+nsWindow::IsFramedNonFullscreen() const
+{
+  return !mFullscreenBorderless &&
+         mSizeMode != nsSizeMode_Fullscreen &&
+         (mWindowType == eWindowType_toplevel ||
+          mWindowType == eWindowType_dialog);
+}
+
+void
+nsWindow::ClampFramedPosition(bool aAllowSlop, int32_t aWidth, int32_t aHeight,
+                              int32_t* aX, int32_t* aY) const
+{
+  if (!aX || !aY || !mScreen || !IsFramedNonFullscreen()) {
+    return;
+  }
+
+  const int32_t borderL = mWindow ? mWindow->BorderLeft : 0;
+  const int32_t borderT = mWindow ? mWindow->BorderTop : 0;
+  const int32_t borderR = mWindow ? mWindow->BorderRight : 0;
+  const int32_t borderB = mWindow ? mWindow->BorderBottom : 0;
+  const int32_t barH = ScreenTitlebarHeight(mScreen);
+  const int32_t screenW = mScreen->Width;
+  const int32_t screenH = mScreen->Height;
+  const int32_t clientW = std::max<int32_t>(aWidth, 1);
+  const int32_t clientH = std::max<int32_t>(aHeight, 1);
+
+  const int32_t minX = borderL;
+  const int32_t minY = barH + borderT;
+  if (aAllowSlop) {
+    const int32_t kSlop = 100;
+    const int32_t slopMinX = borderL - clientW + kSlop;
+    const int32_t slopMaxX = std::max<int32_t>(slopMinX, screenW - kSlop);
+    const int32_t slopMaxY = std::max<int32_t>(minY, screenH - kSlop);
+    *aX = std::max<int32_t>(slopMinX, std::min<int32_t>(*aX, slopMaxX));
+    *aY = std::max<int32_t>(minY, std::min<int32_t>(*aY, slopMaxY));
+  } else {
+    const int32_t maxX = std::max<int32_t>(minX, screenW - clientW - borderR);
+    const int32_t maxY = std::max<int32_t>(minY, screenH - clientH - borderB);
+    *aX = std::max<int32_t>(minX, std::min<int32_t>(*aX, maxX));
+    *aY = std::max<int32_t>(minY, std::min<int32_t>(*aY, maxY));
+  }
+}
+
+void
+nsWindow::ConstrainPosition(bool aAllowSlop, int32_t* aX, int32_t* aY)
+{
+  ClampFramedPosition(aAllowSlop, mBounds.width, mBounds.height, aX, aY);
+}
+
 NS_IMETHODIMP
 nsWindow::Move(double aX, double aY)
 {
   int32_t x = NSToIntRound(aX);
   int32_t y = NSToIntRound(aY);
+  if (IsFramedNonFullscreen()) {
+    ClampFramedPosition(false, mBounds.width, mBounds.height, &x, &y);
+  }
 
   if (x == mBounds.x && y == mBounds.y) {
     return NS_OK;
@@ -1135,7 +1330,24 @@ nsWindow::Move(double aX, double aY)
   mBounds.y = y;
 
   if (mWindow) {
-    MoveWindow(mWindow, x - current.x, y - current.y);
+    const int32_t outerW =
+      mBounds.width + mWindow->BorderLeft + mWindow->BorderRight;
+    const int32_t outerH =
+      mBounds.height + mWindow->BorderTop + mWindow->BorderBottom;
+    if (IsFramedNonFullscreen() && outerW > 0 && outerH > 0) {
+      // Atomic box update avoids stale-size clamping when Move follows an
+      // asynchronous SizeWindow (e.g. XUL dialog SizeShellTo + Center).
+      ChangeWindowBox(mWindow, x - mWindow->BorderLeft, y - mWindow->BorderTop,
+                      outerW, outerH);
+    } else {
+      MoveWindow(mWindow, x - current.x, y - current.y);
+    }
+  }
+
+  if (mWindowType == eWindowType_toplevel && mSizeMode == nsSizeMode_Normal &&
+      !mHasFullscreenGeometry && !mAppIcon) {
+    mNormalBounds = mBounds;
+    mHasNormalBounds = true;
   }
 
   return NS_OK;
@@ -1157,6 +1369,9 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
 
   int32_t x = NSToIntRound(aX);
   int32_t y = NSToIntRound(aY);
+  if (IsFramedNonFullscreen() && (x != mBounds.x || y != mBounds.y)) {
+    ClampFramedPosition(false, width, height, &x, &y);
+  }
 
   int32_t oldWidth = mBounds.width;
   int32_t oldHeight = mBounds.height;
@@ -1183,15 +1398,17 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
   mBounds.SetRect(x, y, width, height);
 
   if (mWindow) {
-    // Move first: a window at a non-zero origin would otherwise be clamped by
-    // the screen edge while growing, and the requested fullscreen size would
-    // not be granted.
-    if (posChanged) {
+    const int32_t outerW =
+      std::max<int32_t>(width, 1) + mWindow->BorderLeft + mWindow->BorderRight;
+    const int32_t outerH =
+      std::max<int32_t>(height, 1) + mWindow->BorderTop + mWindow->BorderBottom;
+    if ((posChanged && sizeChanged) ||
+        (IsFramedNonFullscreen() && (posChanged || sizeChanged))) {
+      ChangeWindowBox(mWindow, x - mWindow->BorderLeft, y - mWindow->BorderTop,
+                      outerW, outerH);
+    } else if (posChanged) {
       MoveWindow(mWindow, x - current.x, y - current.y);
-    }
-    if (sizeChanged) {
-      // Relative deltas sidestep the inner/outer ambiguity of
-      // ChangeWindowBox with a skin (open question 4).
+    } else if (sizeChanged) {
       SizeWindow(mWindow, width - oldWidth, height - oldHeight);
     }
   }
@@ -1200,6 +1417,12 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
     MorphOSInputTrace("popup-resize win=%p %dx%d+%d+%d (size=%d pos=%d)",
                       (void*)mWindow, (int)width, (int)height, (int)x, (int)y,
                       (int)sizeChanged, (int)posChanged);
+  }
+
+  if (mWindowType == eWindowType_toplevel && mSizeMode == nsSizeMode_Normal &&
+      !mHasFullscreenGeometry && !mAppIcon) {
+    mNormalBounds = mBounds;
+    mHasNormalBounds = true;
   }
 
   if (sizeChanged) {
@@ -1218,6 +1441,318 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
   }
 
   return NS_OK;
+}
+
+void
+nsWindow::SetSizeMode(nsSizeMode aMode)
+{
+  if (mIsDestroyed || !mWindow || !mScreen ||
+      mWindowType == eWindowType_popup ||
+      mWindowType == eWindowType_invisible) {
+    nsBaseWidget::SetSizeMode(aMode);
+    return;
+  }
+  if (mHasFullscreenGeometry || mSizeMode == nsSizeMode_Fullscreen) {
+    return;
+  }
+
+  if (aMode == nsSizeMode_Minimized) {
+    if (!mAppIcon) {
+      IconifyWindow();
+    }
+    if (mAppIcon) {
+      nsBaseWidget::SetSizeMode(nsSizeMode_Minimized);
+    }
+    return;
+  }
+
+  // Restore from iconify before applying Normal or Maximized.
+  if (mAppIcon) {
+    UniconifyWindow();
+    if (mIsDestroyed || !mWindow) {
+      return;
+    }
+  }
+
+  if (aMode == nsSizeMode_Maximized) {
+    if (mSizeMode == nsSizeMode_Maximized) {
+      return;
+    }
+    mNormalBounds = GetScreenBounds();
+    mHasNormalBounds = true;
+
+    const int32_t barH = ScreenTitlebarHeight(mScreen);
+    const int32_t left = mWindow->BorderLeft;
+    const int32_t top = barH + mWindow->BorderTop;
+    const int32_t width = std::max<int32_t>(
+      mScreen->Width - mWindow->BorderLeft - mWindow->BorderRight, 1);
+    const int32_t height = std::max<int32_t>(
+      mScreen->Height - barH - mWindow->BorderTop - mWindow->BorderBottom, 1);
+
+    nsBaseWidget::SetSizeMode(nsSizeMode_Maximized);
+    mPendingMaximize = false;
+    if (NS_FAILED(Resize(left, top, width, height, true))) {
+      nsBaseWidget::SetSizeMode(nsSizeMode_Normal);
+      return;
+    }
+    if (!mIsDestroyed && mWindow && mScreen) {
+      const int32_t workH = std::max<int32_t>(mScreen->Height - barH, 1);
+      const bool targetAtWorkArea =
+        (mBounds.width + mWindow->BorderLeft + mWindow->BorderRight >=
+         mScreen->Width) &&
+        (mBounds.height + mWindow->BorderTop + mWindow->BorderBottom >= workH);
+      const bool nativeAtWorkArea =
+        mWindow->LeftEdge <= 0 && mWindow->TopEdge <= barH &&
+        mWindow->Width >= mScreen->Width && mWindow->Height >= workH;
+      if (targetAtWorkArea && !nativeAtWorkArea) {
+        mPendingMaximize = true;
+      }
+    }
+    return;
+  }
+
+  mPendingMaximize = false;
+  const bool wasMaximized = (mSizeMode == nsSizeMode_Maximized);
+  nsBaseWidget::SetSizeMode(nsSizeMode_Normal);
+  if (wasMaximized && mHasNormalBounds &&
+      mNormalBounds.width > 0 && mNormalBounds.height > 0) {
+    Resize(mNormalBounds.x, mNormalBounds.y,
+           mNormalBounds.width, mNormalBounds.height, true);
+  }
+}
+
+nsresult
+nsWindow::GetRestoredBounds(LayoutDeviceIntRect& aRect)
+{
+  if (mSizeMode == nsSizeMode_Normal || !mHasNormalBounds) {
+    aRect = GetScreenBounds();
+    return NS_OK;
+  }
+  aRect = mNormalBounds;
+  return NS_OK;
+}
+
+void
+nsWindow::UpdateSizeModeFromNative()
+{
+  if (mIsDestroyed || !mWindow || !mScreen ||
+      mWindowType != eWindowType_toplevel || mHasFullscreenGeometry ||
+      mSizeMode == nsSizeMode_Fullscreen || mSizeMode == nsSizeMode_Minimized ||
+      mAppIcon) {
+    return;
+  }
+
+  const int32_t barH = ScreenTitlebarHeight(mScreen);
+  const int32_t workH = std::max<int32_t>(mScreen->Height - barH, 1);
+  const bool atWorkArea =
+    mWindow->LeftEdge <= 0 &&
+    mWindow->TopEdge <= barH &&
+    mWindow->Width >= mScreen->Width &&
+    mWindow->Height >= workH;
+  const bool isMaximized =
+    atWorkArea ||
+    ((mWindow->Flags & WFLG_ZOOMED) != 0 &&
+     mWindow->Width >= mScreen->Width - 4 &&
+     mWindow->Height >= workH - 4);
+
+  if (mPendingMaximize) {
+    if (!isMaximized) {
+      // Wait for ChangeWindowBox from SetSizeMode(Maximized) to land.
+      return;
+    }
+    mPendingMaximize = false;
+  }
+
+  const nsSizeMode newMode =
+    isMaximized ? nsSizeMode_Maximized : nsSizeMode_Normal;
+  if (newMode != mSizeMode) {
+    mSizeMode = newMode;
+    if (mWidgetListener) {
+      mWidgetListener->SizeModeChanged(mSizeMode);
+    }
+  }
+}
+
+void
+nsWindow::RemoveAppIconResources()
+{
+  if (mAppIcon) {
+    if (WorkbenchBase) {
+      RemoveAppIcon(mAppIcon);
+    }
+    mAppIcon = nullptr;
+  }
+  if (mAppIconDiskObj) {
+    if (IconBase) {
+      FreeDiskObject(mAppIconDiskObj);
+    }
+    mAppIconDiskObj = nullptr;
+  }
+  mAppIconLabel.Truncate();
+}
+
+void
+nsWindow::IconifyWindow()
+{
+  if (mIsDestroyed || !mWindow || mAppIcon || mFullscreenBorderless ||
+      mHasFullscreenGeometry || mSizeMode == nsSizeMode_Fullscreen ||
+      mWindowType != eWindowType_toplevel || !WorkbenchBase || !IconBase ||
+      !mAppShell || !mAppShell->GetWorkbenchPort()) {
+    return;
+  }
+
+  struct DiskObject* diskObj =
+    GetDiskObject(const_cast<STRPTR>("PROGDIR:BlueFox"));
+  if (!diskObj) {
+    diskObj = GetDefDiskObject(WBTOOL);
+  }
+  if (!diskObj) {
+    return;
+  }
+
+  diskObj->do_Type = 0;
+  diskObj->do_CurrentX = NO_ICON_POSITION;
+  diskObj->do_CurrentY = NO_ICON_POSITION;
+
+  if (mTitle.IsEmpty()) {
+    mAppIconLabel.AssignLiteral("BlueFox");
+  } else {
+    mAppIconLabel = mTitle;
+  }
+  mAppIcon = AddAppIconA(
+    0, reinterpret_cast<ULONG>(this),
+    reinterpret_cast<UBYTE*>(const_cast<char*>(mAppIconLabel.get())),
+    mAppShell->GetWorkbenchPort(), 0, diskObj, nullptr);
+  if (!mAppIcon) {
+    FreeDiskObject(diskObj);
+    mAppIconLabel.Truncate();
+    return;
+  }
+  mAppIconDiskObj = diskObj;
+
+  if (mSizeMode != nsSizeMode_Minimized) {
+    mSizeModeBeforeMinimize = mSizeMode;
+  }
+  mSizeMode = nsSizeMode_Minimized;
+  UpdateMouseInside(false, mLastMousePoint);
+  CheckForRollup(LayoutDeviceIntPoint(0, 0), true);
+  Show(false);
+  if (!mIsDestroyed && mWidgetListener) {
+    mWidgetListener->SizeModeChanged(nsSizeMode_Minimized);
+  }
+}
+
+void
+nsWindow::UniconifyWindow()
+{
+  if (mIsDestroyed) {
+    RemoveAppIconResources();
+    return;
+  }
+  if (!mAppIcon) {
+    return;
+  }
+
+  RemoveAppIconResources();
+  mSizeMode = (mSizeModeBeforeMinimize == nsSizeMode_Maximized)
+    ? nsSizeMode_Maximized : nsSizeMode_Normal;
+  Show(true);
+  if (mWindow) {
+    WindowToFront(mWindow);
+    ActivateWindow(mWindow);
+  }
+  if (!mIsDestroyed && mWidgetListener) {
+    mWidgetListener->SizeModeChanged(mSizeMode);
+  }
+}
+
+void
+nsWindow::OnAppIconActivated(const nsTArray<nsCString>& aPaths)
+{
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+  UniconifyWindow();
+  if (!mIsDestroyed && !aPaths.IsEmpty()) {
+    LayoutDeviceIntPoint offset = ClientOffset();
+    HandleAmbientDrop(offset.x + mBounds.width / 2,
+                      offset.y + mBounds.height / 2, aPaths);
+  }
+}
+
+void
+nsWindow::RegisterAppWindow()
+{
+  if (mIsDestroyed || !mWindow || mAppWindow ||
+      mWindowType != eWindowType_toplevel || !WorkbenchBase ||
+      !mAppShell || !mAppShell->GetWorkbenchPort()) {
+    return;
+  }
+  mAppWindow = AddAppWindowA(0, reinterpret_cast<ULONG>(this), mWindow,
+                             mAppShell->GetWorkbenchPort(), nullptr);
+}
+
+void
+nsWindow::UnregisterAppWindow()
+{
+  if (mAppWindow) {
+    if (WorkbenchBase) {
+      RemoveAppWindow(mAppWindow);
+    }
+    mAppWindow = nullptr;
+  }
+}
+
+void
+nsWindow::HandleAmbientDrop(int32_t aWindowX, int32_t aWindowY,
+                            const nsTArray<nsCString>& aPaths)
+{
+  if (mIsDestroyed || !mEnabled || !mWindow || aPaths.IsEmpty()) {
+    return;
+  }
+
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+
+  nsCOMPtr<nsIDragService> service =
+    do_GetService("@mozilla.org/widget/dragservice;1");
+  nsDragServiceMorphOS* dragService = nsDragServiceMorphOS::GetInstance();
+  if (!service || !dragService || !dragService->BeginExternalFileDrop(aPaths)) {
+    return;
+  }
+
+  LayoutDeviceIntPoint offset = ClientOffset();
+  LayoutDeviceIntPoint point(aWindowX - offset.x, aWindowY - offset.y);
+  point.x = std::max<int32_t>(
+    0, std::min<int32_t>(point.x, std::max<int32_t>(mBounds.width - 1, 0)));
+  point.y = std::max<int32_t>(
+    0, std::min<int32_t>(point.y, std::max<int32_t>(mBounds.height - 1, 0)));
+
+  auto dispatchDrag = [&](EventMessage aMsg) {
+    WidgetDragEvent event(true, aMsg, this);
+    event.mRefPoint = point;
+    event.inputSource = nsIDOMMouseEvent::MOZ_SOURCE_MOUSE;
+    nsEventStatus status = nsEventStatus_eIgnore;
+    DispatchEvent(&event, status);
+  };
+
+  dispatchDrag(eDragEnter);
+
+  if (!mIsDestroyed) {
+    dragService->SetDragAction(nsIDragService::DRAGDROP_ACTION_COPY);
+    dragService->SetCanDrop(false);
+    dispatchDrag(eDragOver);
+  }
+
+  bool canDrop = false;
+  dragService->GetCanDrop(&canDrop);
+  if (!mIsDestroyed && canDrop) {
+    dragService->SetDragEndPoint(point + WidgetToScreenOffset());
+    dispatchDrag(eDrop);
+  }
+
+  if (!mIsDestroyed) {
+    dispatchDrag(eDragExit);
+  }
+
+  dragService->EndDragSession(true);
 }
 
 nsresult
@@ -1335,13 +1870,16 @@ nsWindow::SwapFullscreenWindow(struct Window* aNewWin, bool aFullScreen,
   InvalidateNativeSnapshot();
   mDirtyRegion.SetEmpty();
   UpdateNativeSizeConstraints();
+  ApplyNativeCursor(true);
   if (mIsShown) {
     WindowToFront(mWindow);
     ActivateWindow(mWindow);
   } else {
     WindowAction(mWindow, WAC_HIDEWINDOW, nullptr);
   }
+  UnregisterAppWindow();
   CloseNativeWindow(oldWin);
+  RegisterAppWindow();
 
   if (mWidgetListener &&
       (oldBounds.x != mBounds.x || oldBounds.y != mBounds.y)) {
@@ -1439,6 +1977,15 @@ nsWindow::ApplyFullscreenGeometry(bool aFullScreen)
         mOriginalClientW > 0 && mOriginalClientH > 0) {
       const ULONG framedFlags =
         NativeFlagsForBorderStyle(mBorderStyle, mWindowType) & ~WFLG_ACTIVATE;
+      const int32_t barH = ScreenTitlebarHeight(mScreen);
+      const bool isTopLevelFramed =
+        (mWindowType == eWindowType_toplevel && (framedFlags & WFLG_SIZEGADGET));
+      WORD zoomBox[4] = {
+        0,
+        static_cast<WORD>(barH),
+        static_cast<WORD>(mScreen->Width),
+        static_cast<WORD>(std::max<int32_t>(mScreen->Height - barH, 1))
+      };
       struct Window* newWin = OpenWindowTags(
         nullptr,
         WA_PubScreen, reinterpret_cast<ULONG>(mScreen),
@@ -1450,6 +1997,8 @@ nsWindow::ApplyFullscreenGeometry(bool aFullScreen)
         WA_MinHeight, 1,
         WA_MaxWidth, 0xffff,
         WA_MaxHeight, 0xffff,
+        isTopLevelFramed ? WA_Zoom : TAG_IGNORE, reinterpret_cast<ULONG>(zoomBox),
+        isTopLevelFramed ? WA_ExtraGadget_Iconify : TAG_IGNORE, TRUE,
         WA_Title, reinterpret_cast<ULONG>(mTitle.get()),
         WA_SkinInfo, static_cast<ULONG>(0),
         WA_UserPort, reinterpret_cast<ULONG>(mAppShell->GetMsgPort()),
@@ -1533,6 +2082,39 @@ nsWindow::SetSizeConstraints(const SizeConstraints& aConstraints)
 {
   nsBaseWidget::SetSizeConstraints(aConstraints);
   UpdateNativeSizeConstraints();
+}
+
+NS_IMETHODIMP
+nsWindow::SetCursor(nsCursor aCursor)
+{
+  if (mIsDestroyed) {
+    return NS_OK;
+  }
+  if (!mWindow && mWindowType == eWindowType_child && mParent) {
+    mCursor = aCursor;
+    return mParent->SetCursor(aCursor);
+  }
+  if (mCursor == aCursor && !mUpdateCursor) {
+    return NS_OK;
+  }
+  mCursor = aCursor;
+  mUpdateCursor = false;
+  ApplyNativeCursor(false);
+  return NS_OK;
+}
+
+void
+nsWindow::ApplyNativeCursor(bool aForce)
+{
+  if (!mWindow || mIsDestroyed) {
+    return;
+  }
+  const ULONG pointerType = NativePointerTypeForCursor(mCursor);
+  if (!aForce && pointerType == mNativePointerType) {
+    return;
+  }
+  SetWindowPointer(mWindow, WA_PointerType, pointerType, TAG_DONE);
+  mNativePointerType = pointerType;
 }
 
 void
@@ -1764,6 +2346,15 @@ NS_IMETHODIMP_(InputContext)
 nsWindow::GetInputContext()
 {
   return mInputContext;
+}
+
+bool
+nsWindow::DispatchCommandEvent(nsIAtom* aCommand)
+{
+  nsEventStatus status = nsEventStatus_eIgnore;
+  WidgetCommandEvent event(true, nsGkAtoms::onAppCommand, aCommand, this);
+  DispatchEvent(&event, status);
+  return true;
 }
 
 bool
@@ -2253,10 +2844,23 @@ nsWindow::DispatchWheel(struct IntuiMessage* aMessage)
 {
   WidgetWheelEvent event(true, eWheel, this);
   event.mDeltaMode = nsIDOMWheelEvent::DOM_DELTA_LINE;
-  // Wheel direction is inverted the same way gtk does it: up scrolls
-  // towards the start of the document.
-  event.mDeltaY = event.mLineOrPageDeltaY =
-    (aMessage->Code == NM_WHEEL_UP ? -3 : 3);
+  // Sign convention matches widget/gtk: negative scrolls up/left.
+  switch (aMessage->Code) {
+    case NM_WHEEL_UP:
+      event.mDeltaY = event.mLineOrPageDeltaY = -3;
+      break;
+    case NM_WHEEL_DOWN:
+      event.mDeltaY = event.mLineOrPageDeltaY = 3;
+      break;
+    case NM_WHEEL_LEFT:
+      event.mDeltaX = event.mLineOrPageDeltaX = -1;
+      break;
+    case NM_WHEEL_RIGHT:
+      event.mDeltaX = event.mLineOrPageDeltaX = 1;
+      break;
+    default:
+      return;
+  }
   event.mRefPoint = ClientPointForMessage(aMessage);
   event.mModifiers = ModifiersForQualifier(aMessage->Qualifier);
   event.buttons = ButtonMaskForQualifier(aMessage->Qualifier);
@@ -2279,12 +2883,19 @@ nsWindow::OnNativeResize()
     mWindow->Height - mWindow->BorderTop - mWindow->BorderBottom, 0);
 
   UpdateNativeSizeConstraints();
+  mPendingMaximize = false;
+  UpdateSizeModeFromNative();
   if (width == mBounds.width && height == mBounds.height) {
     return;
   }
 
   mBounds.SetRect(mWindow->LeftEdge + mWindow->BorderLeft,
                   mWindow->TopEdge + mWindow->BorderTop, width, height);
+  if (mWindowType == eWindowType_toplevel && mSizeMode == nsSizeMode_Normal &&
+      !mHasFullscreenGeometry && !mAppIcon) {
+    mNormalBounds = mBounds;
+    mHasNormalBounds = true;
+  }
   ReallocateSurface();
   mDirtyRegion.SetEmpty();
 
@@ -3163,6 +3774,7 @@ nsWindow::OnIDCMPMessage(struct IntuiMessage* aMessage)
         }
         // Fall through: disabled parents must not receive Gecko activation.
       case IDCMP_CLOSEWINDOW:
+      case IDCMP_GADGETUP:
       case IDCMP_MOUSEBUTTONS:
       case IDCMP_MOUSEMOVE:
       case IDCMP_RAWKEY:
@@ -3209,16 +3821,31 @@ nsWindow::OnIDCMPMessage(struct IntuiMessage* aMessage)
 
     case IDCMP_CHANGEWINDOW: {
       // Also sent for a depth change (WindowToFront on a shown popup): only a
-      // real move is reported.
+      // real move is reported.  Still check zoom/maximize state even when the
+      // top-left origin stayed fixed.
       int32_t x = mWindow->LeftEdge + mWindow->BorderLeft;
       int32_t y = mWindow->TopEdge + mWindow->BorderTop;
-      if (x == mBounds.x && y == mBounds.y) {
-        break;
+      UpdateSizeModeFromNative();
+      if (x != mBounds.x || y != mBounds.y) {
+        mBounds.x = x;
+        mBounds.y = y;
+        if (mWindowType == eWindowType_toplevel &&
+            mSizeMode == nsSizeMode_Normal &&
+            !mHasFullscreenGeometry && !mAppIcon) {
+          mNormalBounds = mBounds;
+          mHasNormalBounds = true;
+        }
+        if (mWidgetListener) {
+          mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
+        }
       }
-      mBounds.x = x;
-      mBounds.y = y;
-      if (mWidgetListener) {
-        mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
+      break;
+    }
+
+    case IDCMP_GADGETUP: {
+      struct Gadget* gadget = static_cast<struct Gadget*>(aMessage->IAddress);
+      if (gadget && gadget->GadgetID == ETI_Iconify) {
+        IconifyWindow();
       }
       break;
     }
@@ -3272,16 +3899,22 @@ nsWindow::OnIDCMPMessage(struct IntuiMessage* aMessage)
       break;
 
     case IDCMP_RAWKEY: {
+      // Poseidon maps the 5th mouse button to 0x7F (not named in SDK headers).
+      const uint16_t kNMButtonFifth = 0x7F;
       uint16_t code = aMessage->Code & ~IECODE_UP_PREFIX;
-      if (code == NM_WHEEL_UP || code == NM_WHEEL_DOWN) {
+      if (code == NM_WHEEL_UP || code == NM_WHEEL_DOWN ||
+          code == NM_WHEEL_LEFT || code == NM_WHEEL_RIGHT) {
         // NewMouse releases end a wheel key; they are not another scroll tick.
         if (!(aMessage->Code & IECODE_UP_PREFIX)) {
           DispatchWheel(aMessage);
         }
         break;
       }
-      if (code == NM_WHEEL_LEFT || code == NM_WHEEL_RIGHT ||
-          code == NM_BUTTON_FOURTH) {
+      if (code == NM_BUTTON_FOURTH || code == kNMButtonFifth) {
+        if (!(aMessage->Code & IECODE_UP_PREFIX)) {
+          DispatchCommandEvent(code == NM_BUTTON_FOURTH ? nsGkAtoms::Back
+                                                        : nsGkAtoms::Forward);
+        }
         break;
       }
       DispatchKey(aMessage);

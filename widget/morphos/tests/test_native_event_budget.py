@@ -25,6 +25,13 @@ stub = r'''
 #include <vector>
 #include <cstdio>
 using PRIntervalTime = uint32_t;
+using UWORD = uint16_t;
+enum {
+  IDCMP_MOUSEMOVE = 0x10,
+  IEQUALIFIER_LEFTBUTTON = 0x4000,
+  IEQUALIFIER_RBUTTON = 0x2000,
+  IEQUALIFIER_MIDBUTTON = 0x1000
+};
 static uint32_t now, cost, initial, total, created, dispatched, replies;
 static int paintAt, callbackAt;
 static bool replenishing, queuedWake;
@@ -37,13 +44,13 @@ struct Flag {
   operator bool() const { return value; }
 };
 struct Message {};
-struct IntuiMessage : Message { void* IDCMPWindow; unsigned ordinal; };
+struct IntuiMessage : Message { void* IDCMPWindow; unsigned Class=0; UWORD Qualifier=0; unsigned ordinal=0; };
 struct MsgPort { std::deque<IntuiMessage*> queue; };
 static MsgPort port;
 static IntuiMessage messages[300];
 void enqueue() {
   assert(created < 300); auto& m=messages[created];
-  m.IDCMPWindow=&port; m.ordinal=created++; port.queue.push_back(&m);
+  m.IDCMPWindow=&port; m.Class=0; m.Qualifier=0; m.ordinal=created++; port.queue.push_back(&m);
 }
 Message* GetMsg(MsgPort* p) {
   if(p->queue.empty()) return nullptr;
@@ -53,8 +60,12 @@ void ReplyMsg(Message*) { ++replies; }
 void SetSignal(unsigned,unsigned) {}
 void Wait(unsigned) { assert(false && "unexpected blocking wait"); }
 template<class T> struct RefPtr {
-  T* p;RefPtr(T* v):p(v) {} operator bool() const {return p;}
+  T* p=nullptr;
+  RefPtr()=default;
+  RefPtr(T* v):p(v) {}
+  operator bool() const {return p;}
   T* operator->() const {return p;}
+  RefPtr<T> forget() { T* t=p; p=nullptr; return RefPtr<T>(t); }
 };
 struct nsWindow {
   static nsWindow* FindWindow(void*) { static nsWindow w;return &w; }
@@ -73,6 +84,8 @@ struct nsAppShell {
   bool DrainWakePort() { bool q=queuedWake;queuedWake=false;return q; }
   bool screenNotify=false; // a screennotify.library message, off by default
   bool DrainScreenNotifyPort() { bool q=screenNotify;screenNotify=false;return q; }
+  bool workbench=false;
+  bool DrainWorkbenchPort() { bool q=workbench;workbench=false;return q; }
   void NativeEventCallback() { if(callbackAt<0)callbackAt=now; }
   void TraceRates() {}
 };

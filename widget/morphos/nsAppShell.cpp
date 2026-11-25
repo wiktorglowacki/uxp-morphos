@@ -8,6 +8,8 @@
 #include "mozilla/MathAlgorithms.h"
 #include "mozilla/Unused.h"
 #include "nsScreenManagerMorphOS.h"
+#include "nsString.h"
+#include "nsTArray.h"
 #include "nsWindow.h"
 
 // SDK headers last: exec/types.h defines NULL/TRUE/FALSE, and the exec
@@ -19,6 +21,8 @@
 #include <devices/inputevent.h>
 #include <intuition/intuition.h>
 #include <libraries/screennotify.h>
+#include <workbench/startup.h>
+#include <workbench/workbench.h>
 
 using namespace mozilla;
 
@@ -30,6 +34,7 @@ static struct Message sPaintMsg;
 nsAppShell::nsAppShell()
   : mIDCMPPort(nullptr)
   , mWakePort(nullptr)
+  , mWorkbenchPort(nullptr)
   , mSignalMask(0)
   , mScreenNotifyPort(nullptr)
   , mPubScreenClient(nullptr)
@@ -68,6 +73,13 @@ nsAppShell::~nsAppShell()
     }
     DeleteMsgPort(mIDCMPPort);
     mIDCMPPort = nullptr;
+  }
+  if (mWorkbenchPort) {
+    while ((message = GetMsg(mWorkbenchPort))) {
+      ReplyMsg(message);
+    }
+    DeleteMsgPort(mWorkbenchPort);
+    mWorkbenchPort = nullptr;
   }
 
   // Clients first so no new notification can arrive while we tear the port
@@ -136,7 +148,12 @@ nsAppShell::Init()
     mWorkbenchClient = AddWorkbenchClient(mScreenNotifyPort, 0);
   }
 
+  mWorkbenchPort = CreateMsgPort();
+
   mSignalMask = (1UL << mIDCMPPort->mp_SigBit) | (1UL << mWakePort->mp_SigBit);
+  if (mWorkbenchPort) {
+    mSignalMask |= (1UL << mWorkbenchPort->mp_SigBit);
+  }
   if (mScreenNotifyPort) {
     mSignalMask |= (1UL << mScreenNotifyPort->mp_SigBit);
   }
@@ -206,6 +223,10 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
     }
 
     if (DrainScreenNotifyPort()) {
+      handled = true;
+    }
+
+    if (DrainWorkbenchPort()) {
       handled = true;
     }
 
@@ -339,6 +360,70 @@ nsAppShell::DrainScreenNotifyPort()
     // Open of the public/Workbench screen: the geometry and depth may have
     // changed underneath us, re-read them into the cached screen.
     nsScreenManagerMorphOS::RefreshScreens();
+  }
+
+  return handled;
+}
+
+bool
+nsAppShell::DrainWorkbenchPort()
+{
+  if (!mWorkbenchPort) {
+    return false;
+  }
+
+  bool handled = false;
+  struct Message* message;
+  while ((message = GetMsg(mWorkbenchPort))) {
+    struct AppMessage* appMsg = reinterpret_cast<struct AppMessage*>(message);
+    const UWORD type = appMsg->am_Type;
+    void* userData = reinterpret_cast<void*>(appMsg->am_UserData);
+    const int32_t mouseX = appMsg->am_MouseX;
+    const int32_t mouseY = appMsg->am_MouseY;
+
+    // Extract paths before ReplyMsg: Workbench owns the locks and arg strings.
+    nsTArray<nsCString> paths;
+    if (appMsg->am_NumArgs > 0 && appMsg->am_ArgList) {
+      for (LONG i = 0; i < appMsg->am_NumArgs; ++i) {
+        const struct WBArg& arg = appMsg->am_ArgList[i];
+        char buf[1024];
+        buf[0] = '\0';
+        if (arg.wa_Lock) {
+          if (!NameFromLock(arg.wa_Lock, reinterpret_cast<STRPTR>(buf),
+                            sizeof(buf))) {
+            continue;
+          }
+          if (arg.wa_Name && arg.wa_Name[0] != '\0') {
+            if (!AddPart(reinterpret_cast<STRPTR>(buf),
+                         reinterpret_cast<CONST_STRPTR>(arg.wa_Name),
+                         sizeof(buf))) {
+              continue;
+            }
+          }
+          if (buf[0] != '\0') {
+            paths.AppendElement(nsCString(buf));
+          }
+        } else if (arg.wa_Name && arg.wa_Name[0] != '\0') {
+          paths.AppendElement(
+            nsCString(reinterpret_cast<const char*>(arg.wa_Name)));
+        }
+      }
+    }
+
+    ReplyMsg(message);
+    handled = true;
+
+    RefPtr<nsWindow> window = nsWindow::FindWindowByPtr(userData);
+    if (!window) {
+      continue;
+    }
+
+    if (type == AMTYPE_APPICON) {
+      window->OnAppIconActivated(paths);
+    } else if ((type == AMTYPE_APPWINDOW || type == AMTYPE_APPWINDOWZONE) &&
+               !paths.IsEmpty()) {
+      window->HandleAmbientDrop(mouseX, mouseY, paths);
+    }
   }
 
   return handled;

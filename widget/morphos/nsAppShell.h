@@ -35,6 +35,7 @@ public:
   static nsAppShell* GetInstance() { return sInstance; }
 
   struct MsgPort* GetMsgPort() const { return mIDCMPPort; }
+  struct MsgPort* GetWorkbenchPort() const { return mWorkbenchPort; }
 
   /**
    * Ask the loop to run one paint pass (main thread only): nsWindow passes
@@ -48,12 +49,14 @@ private:
   bool DrainWakePort();
   bool DrainIDCMPPort();
   bool DrainScreenNotifyPort();
+  bool DrainWorkbenchPort();
   void TraceRates();
 
   static nsAppShell* sInstance;
 
   struct MsgPort* mIDCMPPort;
   struct MsgPort* mWakePort;
+  struct MsgPort* mWorkbenchPort;
   uint32_t mSignalMask;
 
   // screennotify.library clients: public-screen close/open events (a Screen

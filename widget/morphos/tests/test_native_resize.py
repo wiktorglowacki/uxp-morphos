@@ -26,7 +26,7 @@ stub = r'''
 #define MEMF_LARGEST 0
 static void MorphOSTrace(const char*,...) {}
 static unsigned long AvailMem(int) { return 0; }
-constexpr int eTransparencyOpaque=0;
+constexpr int eTransparencyOpaque=0, eWindowType_toplevel=0, nsSizeMode_Normal=0;
 struct Point { int32_t width,height; Point(int a=0,int b=0):width(a),height(b) {} };
 struct SizeConstraints { Point mMinSize, mMaxSize; };
 struct LayoutDeviceIntRect {
@@ -69,7 +69,11 @@ struct nsWindow {
   Window* mWindow=nullptr;LayerManager* mLayerManager=nullptr;void* mScreen=nullptr;
   Listener* mWidgetListener=nullptr;Surface mSurface,mAlphaSurface;Region mDirtyRegion;
   bool mIsTransparent=false,mNativeSnapshotCurrent=false;uint64_t mNativeSnapshotGeneration=0;void InvalidateNativeSnapshot(){mNativeSnapshotCurrent=false;++mNativeSnapshotGeneration;}void SetTransparencyMode(int){mIsTransparent=false;}
-  LayoutDeviceIntRect mBounds{12,44,900,700};SizeConstraints constraints;int mWindowType=0;
+  LayoutDeviceIntRect mBounds{12,44,900,700}, mNormalBounds{};SizeConstraints constraints;
+  int mWindowType=eWindowType_toplevel, mSizeMode=nsSizeMode_Normal;
+  bool mHasFullscreenGeometry=false, mHasNormalBounds=false, mPendingMaximize=false;
+  void* mAppIcon=nullptr;
+  void UpdateSizeModeFromNative() {}
   void OverlayDetach(bool=false) { ++overlayDetaches; }
   const void* GpuOwner() const { return nullptr; }
   int invalidations=0;

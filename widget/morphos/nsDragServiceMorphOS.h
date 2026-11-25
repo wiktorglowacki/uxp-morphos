@@ -7,18 +7,13 @@
 #define nsDragServiceMorphOS_h__
 
 #include "nsBaseDragService.h"
+#include "nsString.h"
+#include "nsTArray.h"
 
 /**
- * There is no native drag implementation on MorphOS yet.  The service still
- * has to exist: nsXULTooltipListener::HandleEvent() does
- *
- *   dragService = do_GetService("@mozilla.org/widget/dragservice;1");
- *   NS_ENSURE_TRUE(dragService, NS_OK);
- *
- * before every mousemove/mouseout, so without a registered service no tooltip
- * is ever created (and any other caller that hard-requires the service fails).
- * GetCurrentSession() only reports a session while a drag is in progress, so
- * this stub answers "no drag" and the drag itself fails cleanly.
+ * External file drop target for Ambient AppWindow/AppIcon drops.  Outgoing
+ * drags remain unimplemented so GetCurrentSession() stays null unless an
+ * external drop is being dispatched (required by nsXULTooltipListener).
  */
 class nsDragServiceMorphOS final : public nsBaseDragService
 {
@@ -27,12 +22,30 @@ public:
 
   NS_DECL_ISUPPORTS_INHERITED
 
+  static nsDragServiceMorphOS* GetInstance() { return sInstance; }
+
+  bool BeginExternalFileDrop(const nsTArray<nsCString>& aNativePaths);
+
+  // nsIDragSession overrides for external drops:
+  NS_IMETHOD GetData(nsITransferable* aTransferable,
+                     uint32_t aItemIndex) override;
+  NS_IMETHOD GetNumDropItems(uint32_t* aNumItems) override;
+  NS_IMETHOD IsDataFlavorSupported(const char* aDataFlavor,
+                                   bool* aRetval) override;
+
+  // nsIDragService override:
+  NS_IMETHOD EndDragSession(bool aDoneDrag) override;
+
 protected:
   virtual ~nsDragServiceMorphOS();
 
   nsresult InvokeDragSessionImpl(nsIArray* aTransferableArray,
                                  nsIScriptableRegion* aDragRgn,
                                  uint32_t aActionType) override;
+
+private:
+  static nsDragServiceMorphOS* sInstance;
+  nsTArray<nsCOMPtr<nsITransferable>> mExternalDropItems;
 };
 
 #endif /* nsDragServiceMorphOS_h__ */

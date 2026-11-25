@@ -30,10 +30,15 @@ bool MorphOSOverlayEnabled();
 // The MorphOS SDK structures stay opaque in this header so that it can be
 // included from unified translation units without pulling struct Window,
 // struct List/Node or struct MsgPort into them.
+struct AppIcon;
+struct AppWindow;
+struct DiskObject;
 struct IntuiMessage;
 struct Screen;
 struct VLayerHandle;
 struct Window;
+
+class nsIAtom;
 
 namespace mozilla {
 namespace layers {
@@ -73,11 +78,16 @@ public:
   NS_IMETHOD Resize(double aWidth, double aHeight, bool aRepaint) override;
   NS_IMETHOD Resize(double aX, double aY, double aWidth, double aHeight,
                     bool aRepaint) override;
+  void ConstrainPosition(bool aAllowSlop, int32_t* aX, int32_t* aY) override;
+  void SetSizeMode(nsSizeMode aMode) override;
+  [[nodiscard]] nsresult GetRestoredBounds(LayoutDeviceIntRect& aRect) override;
   nsresult MakeFullScreen(bool aFullScreen, nsIScreen* aScreen = nullptr) override;
   // False when the new geometry has no back buffer; nothing was torn down, so
   // the window still shows its previous geometry.
   bool ApplyFullscreenGeometry(bool aFullScreen);
   void SetSizeConstraints(const mozilla::widget::SizeConstraints& aConstraints) override;
+  using nsBaseWidget::SetCursor;
+  NS_IMETHOD SetCursor(nsCursor aCursor) override;
   NS_IMETHOD Enable(bool aState) override;
   bool IsEnabled() const override;
   NS_IMETHOD SetFocus(bool aRaise = false) override;
@@ -113,6 +123,9 @@ public:
 
   // MorphOS-specific, main thread only.
   void OnIDCMPMessage(struct IntuiMessage* aMessage);
+  void OnAppIconActivated(const nsTArray<nsCString>& aPaths);
+  void HandleAmbientDrop(int32_t aWindowX, int32_t aWindowY,
+                         const nsTArray<nsCString>& aPaths);
   void PaintDirtyRegion();
 
   /* cgxvideo VLayer for one <video> (GPU-REVIEW §1-§3).  True: the frame is on
@@ -158,6 +171,7 @@ public:
   bool OverlayPushFrame(mozilla::layers::ImageContainer* aContainer);
 
   static nsWindow* FindWindow(struct Window* aNativeWindow);
+  static nsWindow* FindWindowByPtr(void* aPtr);
   static void PaintDirtyWindows();
 
 protected:
@@ -181,7 +195,18 @@ private:
   void DispatchWheel(struct IntuiMessage* aMessage);
   void DispatchKey(struct IntuiMessage* aMessage);
   void UpdateDeadKeyState(uint16_t aCode, uint16_t aQualifier);
+  bool DispatchCommandEvent(nsIAtom* aCommand);
   bool DispatchContentCommandEvent(mozilla::EventMessage aMessage);
+  bool IsFramedNonFullscreen() const;
+  void ClampFramedPosition(bool aAllowSlop, int32_t aWidth, int32_t aHeight,
+                           int32_t* aX, int32_t* aY) const;
+  void ApplyNativeCursor(bool aForce = false);
+  void UpdateSizeModeFromNative();
+  void IconifyWindow();
+  void UniconifyWindow();
+  void RemoveAppIconResources();
+  void RegisterAppWindow();
+  void UnregisterAppWindow();
   void OnNativeResize();
   void UpdateNativeSizeConstraints();
   // Returns false when a buffer of the new size could not be allocated; the
@@ -298,6 +323,16 @@ private:
   int32_t mOriginalClientW;
   int32_t mOriginalClientH;
   bool mFullscreenBorderless;
+
+  uint32_t mNativePointerType;
+  LayoutDeviceIntRect mNormalBounds;
+  bool mHasNormalBounds;
+  bool mPendingMaximize;
+  nsSizeMode mSizeModeBeforeMinimize;
+  struct AppIcon* mAppIcon;
+  struct DiskObject* mAppIconDiskObj;
+  nsCString mAppIconLabel;
+  struct AppWindow* mAppWindow;
 
   bool mIsDestroyed;
   bool mCreated;
