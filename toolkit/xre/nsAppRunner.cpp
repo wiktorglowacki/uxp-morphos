@@ -220,6 +220,11 @@ nsString gAbsoluteArgv0Path;
 #include <fontconfig/fontconfig.h>
 #endif
 #include "BinaryPath.h"
+#if defined(XP_MORPHOS)
+#include <proto/exec.h>
+#define MUIMASTER_BASE_NAME muiBase
+#include <ppcinline/muimaster.h>
+#endif
 #ifndef MOZ_BUILDID
 // See comment in Makefile.in why we want to avoid including buildid.h.
 // Still include it when MOZ_BUILDID is not set, which can happen with some
@@ -1564,12 +1569,8 @@ private:
 } // namespace
 
 #if defined(XP_MORPHOS)
-/* The prompt this dialog needs is the chrome alert (nsPrompter ->
- * commonDialog.xul), and the port has no chrome before the browser starts:
- * XRE would initialise XPCOM from inside XRE_mainStartup and then block instead
- * of showing anything.  A second launch on a profile that is already open is
- * reported on the console and refused, which leaves the running instance and
- * the desktop intact. */
+/* XPCOM is not initialized yet when ProfileLockedDialog runs, so use
+ * muimaster.library directly for a native requester instead of XUL chrome. */
 static ReturnAbortOnError
 ProfileLockedDialog(nsIFile* aProfileDir, nsIFile* aProfileLocalDir,
                     nsIProfileUnlocker* aUnlocker,
@@ -1577,12 +1578,37 @@ ProfileLockedDialog(nsIFile* aProfileDir, nsIFile* aProfileLocalDir,
 {
   nsAutoCString lockPath;
   aProfileDir->GetNativePath(lockPath);
+  const char* appName = (gAppData && gAppData->name && gAppData->name[0])
+                        ? gAppData->name : "BlueFox";
   MorphOSTrace("xre-profilelocked [%s]", lockPath.get());
   printf("\n%s is already running with this profile:\n  %s\n"
          "Quit that copy, or start this one with a different -profile.\n\n",
-         gAppData->name, lockPath.get());
+         appName, lockPath.get());
   fflush(stdout);
   fflush(stderr);
+
+  struct Library* muiBase =
+    OpenLibrary(reinterpret_cast<CONST_STRPTR>("muimaster.library"), 19);
+  if (muiBase) {
+    nsAutoCString safePath;
+    for (uint32_t i = 0; i < lockPath.Length(); ++i) {
+      if (lockPath[i] != '\033') {
+        safePath.Append(lockPath[i]);
+      }
+    }
+    nsAutoCString body;
+    body.AppendPrintf("%s is already running with this profile:\n  %s\n\n"
+                      "Quit that copy, or start this one with a different -profile.",
+                      appName, safePath.get());
+    ULONG params[1] = { reinterpret_cast<ULONG>(body.get()) };
+    char gadgets[] = "*_OK";
+    char fmt[] = "%s";
+    MUI_RequestA(nullptr, nullptr, 0,
+                 const_cast<char*>(appName),
+                 gadgets, fmt, reinterpret_cast<APTR>(params));
+    CloseLibrary(muiBase);
+  }
+
   /* Nothing has been initialised yet: no XPCOM, no window, no server, and the
    * profile lock of the running copy is not ours.  End the process here
    * instead of unwinding back through XRE_mainStartup/XRE_main/main, which
