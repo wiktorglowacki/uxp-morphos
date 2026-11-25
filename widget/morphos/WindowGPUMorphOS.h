@@ -44,46 +44,14 @@ private:
   explicit WindowGPU(const void* aOwner);
   const char* Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
                    RefPtr<gfx::DrawTarget>* aTarget);
-#ifdef XP_MORPHOS
-  static WindowGPU* FindForDrawTarget(gfx::DrawTarget* aDT);
-  friend bool MorphOSGetSkiaGPUMaxBitMapSize(gfx::DrawTarget* aDT,
-                                             int32_t* aOutW, int32_t* aOutH);
-  friend already_AddRefed<gfx::SourceSurface>
-  MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
-                               int32_t aWidth, int32_t aHeight, bool aHasAlpha);
-#endif
 
   const void* mOwner;
   WindowGPU* mNext;
   struct BitMap* mBitMap;
-  int32_t mWidth;
-  int32_t mHeight;
   struct _GLContext* mGL;
   bool mInitialized;
   GrContext* mGrContext;
-
-#ifdef XP_MORPHOS
-  struct VramTexSlot {
-    struct BitMap* key;
-    uint32_t tex;
-    int32_t width;
-    int32_t height;
-    uint32_t lastUse;
-    bool pendingFlush;
-  };
-  static const int kVramTexSlots = 4;
-  VramTexSlot mVramTex[kVramTexSlots];
-  uint32_t mVramTexTick;
-#endif
 };
-
-#ifdef XP_MORPHOS
-bool MorphOSGetSkiaGPUMaxBitMapSize(gfx::DrawTarget* aDT,
-                                    int32_t* aOutW, int32_t* aOutH);
-already_AddRefed<gfx::SourceSurface>
-MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
-                             int32_t aWidth, int32_t aHeight, bool aHasAlpha);
-#endif
 
 } // namespace widget
 } // namespace mozilla

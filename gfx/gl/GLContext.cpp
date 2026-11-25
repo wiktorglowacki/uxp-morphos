@@ -2629,10 +2629,6 @@ GLContext::Readback(SharedSurface* src, gfx::DataSourceSurface* dest)
 
         if (src->mAttachType == AttachmentType::Screen) {
             fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
-        } else if (mScreen && mScreen->ReadFB() && src == mScreen->SharedSurf() &&
-                   !src->NeedsIndirectReads() &&
-                   mScreen->GetReadBufferMode() == LOCAL_GL_BACK) {
-            fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, mScreen->ReadFB());
         } else {
             fGenFramebuffers(1, &tempFB);
             fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, tempFB);

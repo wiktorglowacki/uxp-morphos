@@ -16,28 +16,6 @@
 #include "gfxUtils.h"
 #include "mozilla/layers/PersistentBufferProvider.h"
 #include "client/TextureClientSharedSurface.h"
-#ifdef XP_MORPHOS
-#include <stdlib.h>
-#include "mozilla/Preferences.h"
-#include "SharedSurface.h"
-
-struct BitMap;
-namespace mozilla {
-namespace gl {
-bool MorphOSWebGLBlitToBitMap(GLContext* aGL, SharedSurface* aFrontbuffer,
-                              int32_t aMaxW, int32_t aMaxH,
-                              struct BitMap** aOutBitMap,
-                              int32_t* aOutW, int32_t* aOutH);
-} // namespace gl
-namespace widget {
-bool MorphOSGetSkiaGPUMaxBitMapSize(gfx::DrawTarget* aDT,
-                                    int32_t* aOutW, int32_t* aOutH);
-already_AddRefed<gfx::SourceSurface>
-MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
-                             int32_t aWidth, int32_t aHeight, bool aHasAlpha);
-} // namespace widget
-} // namespace mozilla
-#endif
 
 class gfxContext;
 
@@ -101,24 +79,6 @@ BasicCanvasLayer::UpdateSurface()
   return resultSurf.forget();
 }
 
-#ifdef XP_MORPHOS
-static bool
-MorphOSWebGLVramPresentEnabled()
-{
-  static const bool sEnabled = [] {
-    const char* env = getenv("MOZ_MORPHOS_WEBGL_VRAM_PRESENT");
-    if (MorphOSEnvValueIsZero(env)) {
-      return false;
-    }
-    if (MorphOSEnvValueIsOne(env)) {
-      return true;
-    }
-    return Preferences::GetBool("morphos.webgl.vram-present", true);
-  }();
-  return sEnabled;
-}
-#endif
-
 void
 BasicCanvasLayer::Paint(DrawTarget* aDT,
                         const Point& aDeviceOffset,
@@ -127,52 +87,12 @@ BasicCanvasLayer::Paint(DrawTarget* aDT,
   if (IsHidden())
     return;
 
-  bool vramPresented = false;
-  int32_t vramW = 0;
-  int32_t vramH = 0;
   RefPtr<SourceSurface> surface;
   if (IsDirty()) {
     Painted();
 
     FirePreTransactionCallback();
-#ifdef XP_MORPHOS
-    if (!mAsyncRenderer && mGLContext &&
-        mGLContext->GetContextType() == GLContextType::MorphOS &&
-        mOriginPos == gl::OriginPos::BottomLeft &&
-        MorphOSWebGLVramPresentEnabled()) {
-      SharedSurface* frontbuffer = nullptr;
-      if (mGLFrontbuffer) {
-        frontbuffer = mGLFrontbuffer.get();
-      } else if (GLScreenBuffer* screen = mGLContext->Screen()) {
-        if (const auto& front = screen->Front()) {
-          frontbuffer = front->Surf();
-        }
-      }
-      int32_t maxW = 0;
-      int32_t maxH = 0;
-      if (frontbuffer && !(frontbuffer->mHasAlpha && !mIsAlphaPremultiplied) &&
-          widget::MorphOSGetSkiaGPUMaxBitMapSize(aDT, &maxW, &maxH)) {
-        struct BitMap* bm = nullptr;
-        int32_t copyW = 0;
-        int32_t copyH = 0;
-        if (MorphOSWebGLBlitToBitMap(mGLContext, frontbuffer, maxW, maxH,
-                                     &bm, &copyW, &copyH)) {
-          const bool hasAlpha = !(GetContentFlags() & CONTENT_OPAQUE) &&
-                                frontbuffer->mHasAlpha;
-          surface = widget::MorphOSImportBitMapToSkiaGPU(aDT, bm, copyW, copyH,
-                                                         hasAlpha);
-          if (surface) {
-            vramPresented = true;
-            vramW = copyW;
-            vramH = copyH;
-          }
-        }
-      }
-    }
-#endif
-    if (!surface) {
-      surface = UpdateSurface();
-    }
+    surface = UpdateSurface();
     FireDidTransactionCallback();
   }
 
@@ -186,33 +106,23 @@ BasicCanvasLayer::Paint(DrawTarget* aDT,
     return;
   }
 
-  const bool needsYFlip = !vramPresented && (mOriginPos == gl::OriginPos::BottomLeft);
-  const bool needsVramScale = vramPresented &&
-                              (vramW != mBounds.width || vramH != mBounds.height) &&
-                              vramW > 0 && vramH > 0;
+  const bool needsYFlip = (mOriginPos == gl::OriginPos::BottomLeft);
 
   Matrix oldTM;
-  if (needsYFlip || needsVramScale) {
+  if (needsYFlip) {
     oldTM = aDT->GetTransform();
-    if (needsYFlip) {
-      aDT->SetTransform(Matrix(oldTM).
-                          PreTranslate(0.0f, mBounds.height).
-                          PreScale(1.0f, -1.0f));
-    } else {
-      aDT->SetTransform(Matrix(oldTM).
-                          PreScale(Float(mBounds.width) / Float(vramW),
-                                   Float(mBounds.height) / Float(vramH)));
-    }
+    aDT->SetTransform(Matrix(oldTM).
+                        PreTranslate(0.0f, mBounds.height).
+                        PreScale(1.0f, -1.0f));
   }
 
   FillRectWithMask(aDT, aDeviceOffset,
-                   needsVramScale ? Rect(0, 0, vramW, vramH)
-                                  : Rect(0, 0, mBounds.width, mBounds.height),
+                   Rect(0, 0, mBounds.width, mBounds.height),
                    surface, mSamplingFilter,
                    DrawOptions(GetEffectiveOpacity(), GetEffectiveOperator(this)),
                    aMaskLayer);
 
-  if (needsYFlip || needsVramScale) {
+  if (needsYFlip) {
     aDT->SetTransform(oldTM);
   }
 

@@ -3420,10 +3420,6 @@ pref("morphos.webgl.r500-rules", "auto");
 // R500 varying budget and the GLSL preprocessor workaround; both on by default.
 pref("morphos.webgl.keep-varyings", true);
 pref("morphos.webgl.trust-r500fix", true);
-// Zero-readback VRAM-to-VRAM WebGL presentation into the Skia GPU lane
-// (via GLA_EXTERNAL_READBUFFER_BITMAP + glCopyTexImage2D). Overridden by
-// MOZ_MORPHOS_WEBGL_VRAM_PRESENT=0|1; falls back to CPU readback if unavailable.
-pref("morphos.webgl.vram-present", true);
 pref("accessibility.force_disabled", 1);
 // No GfxInfo component on MorphOS, and no hardware video decoding either.
 pref("media.hardware-video-decoding.enabled", false);

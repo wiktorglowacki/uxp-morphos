@@ -41,7 +41,6 @@
 #include <unistd.h>
 
 #include "GLContext.h"
-#include "SharedSurface.h"
 #include "TinyGLMorphOS.h"
 #include "mozilla/ArrayUtils.h"
 #include "mozilla/Preferences.h"
@@ -141,10 +140,7 @@ typedef void (GLAPIENTRY *ShaderSourceProc)(GLuint, GLsizei, const GLchar* const
 typedef void (GLAPIENTRY *ProgramProc)(GLuint);
 typedef void (GLAPIENTRY *AttachShaderProc)(GLuint, GLuint);
 typedef GLuint (GLAPIENTRY *CreateShaderProc)(GLenum);
-typedef GLuint (GLAPIENTRY *CreateProgramProc)();
-typedef void (GLAPIENTRY *BindAttribLocationProc)(GLuint, GLuint, const GLchar*);
 typedef void (GLAPIENTRY *PixelStoreiProc)(GLenum, GLint);
-typedef void (GLAPIENTRY *GetShaderivProc)(GLuint, GLenum, GLint*);
 typedef void (GLAPIENTRY *GetProgramivProc)(GLuint, GLenum, GLint*);
 typedef void (GLAPIENTRY *GetProgramInfoLogProc)(GLuint, GLsizei, GLsizei*, GLchar*);
 typedef GLint (GLAPIENTRY *GetUniformLocationProc)(GLuint, const GLchar*);
@@ -215,9 +211,6 @@ static AttachShaderProc sAttachShader;
 static AttachShaderProc sDetachShader;
 static ProgramProc sDeleteShader;
 static CreateShaderProc sCreateShader;
-static CreateProgramProc sCreateProgram;
-static BindAttribLocationProc sBindAttribLocation;
-static GetShaderivProc sGetShaderiv;
 static PixelStoreiProc sPixelStorei;
 
 // ---------------------------------------------------------------------------
@@ -1097,20 +1090,9 @@ TraceText(const char* aTitle, unsigned aName, const char* aText)
 // ---------------------------------------------------------------------------
 // Per-context state the wrappers keep. GL object names are per context.
 
-// Scratch kept between draws (CPU copy and GPU buffer each), and the
-// per-context VRAM budget for cached widened element VBOs.
-static const size_t kKeepScratchBytes = size_t(1) << 20;
-static const size_t kMaxWideCacheBytes = size_t(8) << 20;
-
 struct Shadow {          // CPU copy of one buffer object's data
-    uint8_t* data = nullptr;
-    size_t size = 0;
-    GLuint wideVBO = 0;
-    uint32_t wideCount = 0;
-    uint32_t wideMin = 0;
-    uint32_t wideMax = 0;
-    bool wideDirty = true;
-    uint8_t drawsSinceWrite = 0;
+    uint8_t* data;
+    size_t size;
 };
 
 struct Attrib {
@@ -1160,10 +1142,6 @@ struct TinyGLShim {
     GLint scissor[4];
     // For the trace: what was last sent to the driver.
     GLint sentScissor[4] = { 0, 0, 0, 0 };
-    // R300 viewport-scissor latch: while true, the driver's scissor box and
-    // GL_SCISSOR_TEST hold clippedBox rather than the page's scissor state.
-    bool driverScissorClipped = false;
-    GLint clippedBox[4] = { 0, 0, 0, 0 };
     bool viewportSet = false;
     GLint viewport[4] = { 0, 0, 0, 0 };
     bool scissorTest = false, depthTest = false, blend = false;
@@ -1182,10 +1160,6 @@ struct TinyGLShim {
     // Consecutive draws per program that raised a driver error; at
     // kLatchAfter the program is not drawn again (DrawAllowed, RunDraw).
     std::map<GLuint, uint8_t> drawErrors;
-    // Programs that have completed at least one clean draw since their last
-    // link: subsequent draws skip per-draw glGetError round-trips when !sTrace.
-    std::set<GLuint> verifiedPrograms;
-    bool programVerified = false;
     // For the stall watchdog: each shader's source as sent to the driver,
     // the shaders attached to each program, the fragment source each program
     // was last linked with, and the programs whose link was refused.
@@ -1206,7 +1180,6 @@ struct TinyGLShim {
     // glFinish before the NEXT draw, so the program in use at that moment
     // is not the one to blame.
     std::shared_ptr<const Fragment> currentFragment;
-    bool currentFragmentNoted = false;
     std::vector<std::shared_ptr<const Fragment>> drawn;
     bool drawnOverflow = false;   // more than kMaxDrawn different ones
     static const size_t kMaxDrawn = 16;
@@ -1242,7 +1215,6 @@ struct TinyGLShim {
     GLuint tex2D[kMaxUnits];
     GLuint texCube[kMaxUnits];
     GLuint renderbuffer = 0;
-    GLint boundFBHeight = -1;
 
     GLint Height(const Attachment& aAt) const
     {
@@ -1257,7 +1229,9 @@ struct TinyGLShim {
         return h != texHeight.end() ? h->second : -1;
     }
 
-    GLint ComputeFBHeight() const
+    // The bound framebuffer's height: its colour attachment's, else its
+    // depth attachment's; -1 for the default framebuffer or when unknown.
+    GLint FBHeight() const
     {
         const auto fb = drawFB ? fbAttach.find(drawFB) : fbAttach.end();
         if (fb == fbAttach.end()) {
@@ -1265,18 +1239,6 @@ struct TinyGLShim {
         }
         const GLint color = Height(fb->second.color);
         return color >= 0 ? color : Height(fb->second.depth);
-    }
-
-    void RefreshFBHeight()
-    {
-        boundFBHeight = ComputeFBHeight();
-    }
-
-    // The bound framebuffer's height: its colour attachment's, else its
-    // depth attachment's; -1 for the default framebuffer or when unknown.
-    GLint FBHeight() const
-    {
-        return boundFBHeight;
     }
 
     // GL detaches a deleted texture or renderbuffer from the bound
@@ -1298,22 +1260,8 @@ struct TinyGLShim {
 
     GLuint arrayBuffer = 0;
     GLuint elementBuffer = 0;
-    Shadow* boundElementShadow = nullptr;
     std::map<GLuint, Shadow> buffers;
-    size_t wideCacheBytes = 0;
     Attrib attribs[kMaxAttribs];
-
-    void ReleaseWideVBO(Shadow& aShadow)
-    {
-        if (aShadow.wideVBO) {
-            sDeleteBuffers(1, &aShadow.wideVBO);
-            const size_t bytes = size_t(aShadow.wideCount) * 4;
-            wideCacheBytes = wideCacheBytes >= bytes ? wideCacheBytes - bytes : 0;
-            aShadow.wideVBO = 0;
-            aShadow.wideCount = 0;
-            aShadow.wideDirty = true;
-        }
-    }
     uint16_t enabledMask = 0;
     uint16_t short16Mask = 0;
     uint16_t heldMask = 0;
@@ -1327,10 +1275,6 @@ struct TinyGLShim {
     GLuint scratchIndices = 0;
     GLuint scratchConstants = 0;
     size_t constantsBytes = 0;  // of the draw in progress
-    // Internal fullscreen quad blit for zero-readback VRAM presentation.
-    GLuint blitProg = 0;
-    GLuint blitVBO = 0;
-    bool blitFailed = false;
     uint8_t* scratch = nullptr;
     size_t scratchSize = 0;
     uint32_t* indexScratch = nullptr;
@@ -1433,7 +1377,6 @@ SyncReturnedInTime()
     if (sShim) {
         sShim->drawn.clear();
         sShim->drawnOverflow = false;
-        sShim->currentFragmentNoted = false;
     }
 }
 
@@ -1441,20 +1384,15 @@ SyncReturnedInTime()
 static void
 NoteDraw(TinyGLShim& s)
 {
-    if (!sStallMs || !s.currentFragment || (s.currentFragmentNoted && !s.drawn.empty())) {
-        return;
-    }
-    if (std::find(s.drawn.begin(), s.drawn.end(), s.currentFragment) != s.drawn.end()) {
-        s.currentFragmentNoted = true;
+    if (!sStallMs || !s.currentFragment ||
+        std::find(s.drawn.begin(), s.drawn.end(), s.currentFragment) != s.drawn.end()) {
         return;
     }
     if (s.drawn.size() >= TinyGLShim::kMaxDrawn) {
         s.drawnOverflow = true;
-        s.currentFragmentNoted = true;
         return;
     }
     s.drawn.push_back(s.currentFragment);
-    s.currentFragmentNoted = true;
 }
 
 static void
@@ -1759,9 +1697,6 @@ UNIFORM_WRAPPERS(UNIFORM_DEFINE)
     X("glDetachShader", "glDetachObjectARB", sDetachShader) \
     X("glDeleteShader", "glDeleteObjectARB", sDeleteShader) \
     X("glCreateShader", "glCreateShaderObjectARB", sCreateShader) \
-    X("glCreateProgram", "glCreateProgramObjectARB", sCreateProgram) \
-    X("glBindAttribLocation", "glBindAttribLocationARB", sBindAttribLocation) \
-    X("glGetShaderiv", nullptr, sGetShaderiv) \
     X("glPixelStorei", nullptr, sPixelStorei)
 
 struct Real { const char* name; const char* alt; PRFuncPtr* real; };
@@ -1984,8 +1919,6 @@ GuardedQuery(const char* aKind, GLenum aName, T* aParams, Call aCall)
     }
 }
 
-static void RestoreDriverScissor(TinyGLShim& s);
-
 static void GLAPIENTRY
 GetIntegervMorphOS(GLenum aName, GLint* aParams)
 {
@@ -2011,22 +1944,13 @@ GetIntegervMorphOS(GLenum aName, GLint* aParams)
     default: break;
     }
     // Rejected by the driver (X5000 logs); Gecko's scoped binders read it.
-    if (sShim) {
-        if (aName == LOCAL_GL_RENDERBUFFER_BINDING) {
-            aParams[0] = GLint(sShim->renderbuffer);
-            return;
-        }
-        if (aName == LOCAL_GL_PACK_ALIGNMENT) {
-            aParams[0] = sShim->packAlignment;
-            return;
-        }
-        if (aName == LOCAL_GL_SCISSOR_TEST) {  // see RunDraw R300 scissor latch
-            aParams[0] = sShim->scissorTest ? 1 : 0;
-            return;
-        }
-        if (aName == LOCAL_GL_SCISSOR_BOX && sShim->driverScissorClipped) {
-            RestoreDriverScissor(*sShim);
-        }
+    if (aName == LOCAL_GL_RENDERBUFFER_BINDING && sShim) {
+        aParams[0] = GLint(sShim->renderbuffer);
+        return;
+    }
+    if (aName == LOCAL_GL_PACK_ALIGNMENT && sShim) {
+        aParams[0] = sShim->packAlignment;
+        return;
     }
     GuardedQuery("glGetIntegerv", aName, aParams, [&] { sGetIntegerv(aName, aParams); });
     // The page reads back what it set (FrontFaceMorphOS).
@@ -2046,33 +1970,15 @@ GetFloatvMorphOS(GLenum aName, GLfloat* aParams)
             return;
         }
     }
-    if (sShim) {
-        if (aName == LOCAL_GL_SCISSOR_TEST) {  // see RunDraw R300 scissor latch
-            aParams[0] = sShim->scissorTest ? 1.0f : 0.0f;
-            return;
-        }
-        if (aName == LOCAL_GL_SCISSOR_BOX && sShim->driverScissorClipped) {
-            RestoreDriverScissor(*sShim);
-        }
-    }
     GuardedQuery("glGetFloatv", aName, aParams, [&] { sGetFloatv(aName, aParams); });
 }
 
 static void GLAPIENTRY
 GetBooleanvMorphOS(GLenum aName, realGLboolean* aParams)
 {
-    if (sShim) {
-        if (aName == LOCAL_GL_STENCIL_TEST) {  // see EnableMorphOS
-            aParams[0] = sShim->stencilTest;
-            return;
-        }
-        if (aName == LOCAL_GL_SCISSOR_TEST) {  // see RunDraw R300 scissor latch
-            aParams[0] = sShim->scissorTest;
-            return;
-        }
-        if (aName == LOCAL_GL_SCISSOR_BOX && sShim->driverScissorClipped) {
-            RestoreDriverScissor(*sShim);
-        }
+    if (aName == LOCAL_GL_STENCIL_TEST && sShim) {  // see EnableMorphOS
+        aParams[0] = sShim->stencilTest;
+        return;
     }
     GuardedQuery("glGetBooleanv", aName, aParams, [&] { sGetBooleanv(aName, aParams); });
 }
@@ -2181,13 +2087,8 @@ DriverCap(GLenum aCap)
 static realGLboolean GLAPIENTRY
 IsEnabledMorphOS(GLenum aCap)
 {
-    if (sShim) {
-        if (aCap == LOCAL_GL_STENCIL_TEST) {
-            return sShim->stencilTest;
-        }
-        if (aCap == LOCAL_GL_SCISSOR_TEST) {
-            return sShim->scissorTest;
-        }
+    if (aCap == LOCAL_GL_STENCIL_TEST && sShim) {
+        return sShim->stencilTest;
     }
     return sIsEnabled(aCap);
 }
@@ -2195,9 +2096,6 @@ IsEnabledMorphOS(GLenum aCap)
 static void GLAPIENTRY
 EnableMorphOS(GLenum aCap)
 {
-    if (aCap == LOCAL_GL_SCISSOR_TEST && sShim) {
-        RestoreDriverScissor(*sShim);
-    }
     if (DriverCap(aCap)) {
         sEnable(aCap);
     }
@@ -2207,9 +2105,6 @@ EnableMorphOS(GLenum aCap)
 static void GLAPIENTRY
 DisableMorphOS(GLenum aCap)
 {
-    if (aCap == LOCAL_GL_SCISSOR_TEST && sShim) {
-        RestoreDriverScissor(*sShim);
-    }
     if (DriverCap(aCap)) {
         sDisable(aCap);
     }
@@ -2306,28 +2201,6 @@ ApplyScissor(TinyGLShim& s)
     SendFlippedScissor(s, s.scissor);
 }
 
-static void
-RestoreDriverScissor(TinyGLShim& s)
-{
-    if (!s.driverScissorClipped) {
-        return;
-    }
-    s.driverScissorClipped = false;
-    if (!s.scissorTest) {
-        sDisable(LOCAL_GL_SCISSOR_TEST);
-    }
-    if (s.scissorSet) {
-        ApplyScissor(s);
-    } else {
-        const GLint side = MaxDrawingBufferSide();
-        sScissor(0, 0, side, side);
-        s.sentScissor[0] = 0;
-        s.sentScissor[1] = 0;
-        s.sentScissor[2] = side;
-        s.sentScissor[3] = side;
-    }
-}
-
 static void GLAPIENTRY
 ViewportMorphOS(GLint aX, GLint aY, GLsizei aWidth, GLsizei aHeight)
 {
@@ -2360,11 +2233,7 @@ ScissorMorphOS(GLint aX, GLint aY, GLsizei aWidth, GLsizei aHeight)
     s->scissor[2] = aWidth;
     s->scissor[3] = aHeight;
     s->scissorSet = true;
-    if (s->driverScissorClipped) {
-        RestoreDriverScissor(*s);
-    } else {
-        ApplyScissor(*s);
-    }
+    ApplyScissor(*s);
 }
 
 static void GLAPIENTRY
@@ -2375,12 +2244,7 @@ BindFramebufferMorphOS(GLenum aTarget, GLuint aFB)
     TinyGLShim* s = sShim;
     if (s && (aTarget == LOCAL_GL_FRAMEBUFFER || aTarget == LOCAL_GL_DRAW_FRAMEBUFFER)) {
         s->drawFB = aFB;
-        s->RefreshFBHeight();
-        if (s->driverScissorClipped) {
-            RestoreDriverScissor(*s);
-        } else {
-            ApplyScissor(*s);
-        }
+        ApplyScissor(*s);
     }
 }
 
@@ -2407,12 +2271,7 @@ Attached(TinyGLShim* s, GLenum aAttachment, GLenum aTarget, GLuint aName)
     }
     sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
     sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, s->drawFB);
-    s->RefreshFBHeight();
-    if (s->driverScissorClipped) {
-        RestoreDriverScissor(*s);
-    } else {
-        ApplyScissor(*s);
-    }
+    ApplyScissor(*s);
     if (Tracing(kTraceAttach)) {
         MorphOSTraceFile(kLog, "webgl-trace: attach %#x %#x name %u to fb %u (height %d), "
                          "status %#x", (unsigned)aAttachment, (unsigned)aTarget,
@@ -2502,12 +2361,7 @@ Respecified(TinyGLShim& s, GLenum aTarget, GLuint aName)
         sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
         sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, s.drawFB);
         DrainErrors();
-        s.RefreshFBHeight();
-        if (s.driverScissorClipped) {
-            RestoreDriverScissor(s);
-        } else {
-            ApplyScissor(s);
-        }
+        ApplyScissor(s);
     }
 }
 
@@ -2548,12 +2402,7 @@ DeleteFramebuffersMorphOS(GLsizei aCount, const GLuint* aNames)
         s->fbAttach.erase(aNames[i]);
         if (s->drawFB == aNames[i]) {  // GL binds 0 in its place
             s->drawFB = 0;
-            s->boundFBHeight = -1;
-            if (s->driverScissorClipped) {
-                RestoreDriverScissor(*s);
-            } else {
-                ApplyScissor(*s);
-            }
+            ApplyScissor(*s);
         }
     }
 }
@@ -2587,12 +2436,7 @@ DeleteTexturesMorphOS(GLsizei aCount, const GLuint* aNames)
         detached |= s->DetachFromBoundFB(false, name);
     }
     if (detached) {
-        s->RefreshFBHeight();
-        if (s->driverScissorClipped) {
-            RestoreDriverScissor(*s);
-        } else {
-            ApplyScissor(*s);
-        }
+        ApplyScissor(*s);
     }
 }
 
@@ -2616,12 +2460,7 @@ DeleteRenderbuffersMorphOS(GLsizei aCount, const GLuint* aNames)
         detached |= s->DetachFromBoundFB(true, name);
     }
     if (detached) {
-        s->RefreshFBHeight();
-        if (s->driverScissorClipped) {
-            RestoreDriverScissor(*s);
-        } else {
-            ApplyScissor(*s);
-        }
+        ApplyScissor(*s);
     }
 }
 
@@ -3078,8 +2917,6 @@ BindBufferMorphOS(GLenum aTarget, GLuint aBuffer)
         s->arrayBuffer = aBuffer;
     } else if (aTarget == LOCAL_GL_ELEMENT_ARRAY_BUFFER) {
         s->elementBuffer = aBuffer;
-        const auto it = aBuffer ? s->buffers.find(aBuffer) : s->buffers.end();
-        s->boundElementShadow = it != s->buffers.end() ? &it->second : nullptr;
     }
 }
 
@@ -3094,33 +2931,20 @@ BufferDataMorphOS(GLenum aTarget, GLsizeiptr aSize, const GLvoid* aData, GLenum 
         return;
     }
     Shadow& shadow = s->buffers[buffer];
-    shadow.wideDirty = true;
-    shadow.drawsSinceWrite = 0;
     free(shadow.data);
     // Fallible: without a copy this buffer has no entry and is drawn
     // unconverted (Convert16BitAttribs).
     shadow.data = static_cast<uint8_t*>(aSize ? malloc(size_t(aSize)) : nullptr);
     shadow.size = shadow.data ? size_t(aSize) : 0;
-    if (shadow.wideVBO && (aSize < 2 || uint64_t(aSize) * 2 > kKeepScratchBytes || !shadow.data)) {
-        s->ReleaseWideVBO(shadow);
-    }
     if (shadow.data) {
         if (aData) {
             memcpy(shadow.data, aData, shadow.size);
         } else {
             memset(shadow.data, 0, shadow.size);
         }
-        if (buffer == s->elementBuffer) {
-            s->boundElementShadow = &shadow;
-        }
     } else if (aSize) {
-        if (buffer == s->elementBuffer) {
-            s->boundElementShadow = nullptr;
-        }
         s->buffers.erase(buffer);
         MorphOSTraceFile(kLog, "webgl: no memory for a %ld-byte buffer copy", (long)aSize);
-    } else if (buffer == s->elementBuffer) {
-        s->boundElementShadow = &shadow;
     }
 }
 
@@ -3135,22 +2959,10 @@ BufferSubDataMorphOS(GLenum aTarget, GLintptr aOffset, GLsizeiptr aSize, const G
         return;
     }
     const GLuint buffer = s->BoundBuffer(aTarget);
-    Shadow* shadow = nullptr;
-    if (buffer) {
-        if (aTarget == LOCAL_GL_ELEMENT_ARRAY_BUFFER && buffer == s->elementBuffer) {
-            shadow = s->boundElementShadow;
-        } else {
-            const auto it = s->buffers.find(buffer);
-            if (it != s->buffers.end()) {
-                shadow = &it->second;
-            }
-        }
-    }
-    if (shadow && aData && aOffset >= 0 && aSize >= 0 &&
-        uint64_t(aOffset) + uint64_t(aSize) <= shadow->size) {
-        memcpy(shadow->data + aOffset, aData, size_t(aSize));
-        shadow->wideDirty = true;
-        shadow->drawsSinceWrite = 0;
+    const auto shadow = buffer ? s->buffers.find(buffer) : s->buffers.end();
+    if (buffer && shadow != s->buffers.end() && aData && aOffset >= 0 && aSize >= 0 &&
+        uint64_t(aOffset) + uint64_t(aSize) <= shadow->second.size) {
+        memcpy(shadow->second.data + aOffset, aData, size_t(aSize));
     }
 }
 
@@ -3163,10 +2975,6 @@ DeleteBuffersMorphOS(GLsizei aCount, const GLuint* aBuffers)
     for (GLsizei i = 0; s && i < aCount; ++i) {
         const auto shadow = s->buffers.find(aBuffers[i]);
         if (shadow != s->buffers.end()) {
-            if (&shadow->second == s->boundElementShadow) {
-                s->boundElementShadow = nullptr;
-            }
-            s->ReleaseWideVBO(shadow->second);
             free(shadow->second.data);
             s->buffers.erase(shadow);
         }
@@ -3175,7 +2983,6 @@ DeleteBuffersMorphOS(GLsizei aCount, const GLuint* aBuffers)
         }
         if (s->elementBuffer == aBuffers[i]) {
             s->elementBuffer = 0;
-            s->boundElementShadow = nullptr;
         }
         for (GLuint idx = 0; idx < kMaxAttribs; ++idx) {
             if (s->attribs[idx].buffer == aBuffers[i]) {
@@ -3452,13 +3259,11 @@ static const uint8_t kLatchAfter = 3;
 static bool
 DrawAllowed(TinyGLShim& s, TracedCall& aTraced)
 {
-    if (s.program && !s.drawErrors.empty()) {
-        const auto errors = s.drawErrors.find(s.program);
-        if (errors != s.drawErrors.end() && errors->second >= kLatchAfter) {
-            s.Defer(LOCAL_GL_INVALID_OPERATION);
-            aTraced.Skipped("program latched");
-            return false;
-        }
+    const auto errors = s.program ? s.drawErrors.find(s.program) : s.drawErrors.end();
+    if (errors != s.drawErrors.end() && errors->second >= kLatchAfter) {
+        s.Defer(LOCAL_GL_INVALID_OPERATION);
+        aTraced.Skipped("program latched");
+        return false;
     }
     if (sMaxDrawsPerFrame > 0 && ++s.drawsSinceRead > unsigned(sMaxDrawsPerFrame)) {
         aTraced.Skipped("draw limit");
@@ -3546,15 +3351,12 @@ RunDraw(TinyGLShim& s, TracedCall& aTraced, uint64_t aVertices, uint64_t aUpper,
         Draw aDraw)
 {
     ChargeBudget(s, aVertices, aUpper);
-    const bool checkErrors = sTrace || !s.programVerified || !s.drawErrors.empty();
-    if (checkErrors) {
-        s.DeferPending("a draw");
-    }
+    s.DeferPending("a draw");
     // On R300 (e.g. QEMU Radeon 9700, !sR500Rules) the viewport transform does
     // not clip primitives to the viewport rectangle when GL_SCISSOR_TEST is
     // off. Clip the draw to the viewport (intersected with the page's scissor
-    // box when GL_SCISSOR_TEST is on), latching the driver scissor across
-    // consecutive draws until RestoreDriverScissor restores logical state.
+    // box when GL_SCISSOR_TEST is on), skipping when the active scissor box is
+    // already completely contained inside the viewport.
     bool clipViewport = !sR500Rules && s.viewportSet;
     if (clipViewport && s.scissorTest && s.scissorSet &&
         int64_t(s.scissor[0]) >= int64_t(s.viewport[0]) &&
@@ -3577,31 +3379,32 @@ RunDraw(TinyGLShim& s, TracedCall& aTraced, uint64_t aVertices, uint64_t aUpper,
             box[2] = GLint(std::max<int64_t>(0, x1 - x0));
             box[3] = GLint(std::max<int64_t>(0, y1 - y0));
         }
-        if (!s.driverScissorClipped || memcmp(s.clippedBox, box, sizeof(box)) != 0) {
-            SendFlippedScissor(s, box);
-            if (!s.driverScissorClipped && !s.scissorTest) {
-                sEnable(LOCAL_GL_SCISSOR_TEST);
-            }
-            memcpy(s.clippedBox, box, sizeof(box));
-            s.driverScissorClipped = true;
+        SendFlippedScissor(s, box);
+        if (!s.scissorTest) {
+            sEnable(LOCAL_GL_SCISSOR_TEST);
         }
-    } else if (s.driverScissorClipped) {
-        RestoreDriverScissor(s);
     }
     aDraw();
-    if (!checkErrors) {
-        return true;
-    }
     const GLenum error = sGetError();
+    if (clipViewport) {
+        if (!s.scissorTest) {
+            sDisable(LOCAL_GL_SCISSOR_TEST);
+        }
+        if (s.scissorSet) {
+            ApplyScissor(s);
+        } else {
+            const GLint side = MaxDrawingBufferSide();
+            sScissor(0, 0, side, side);
+            s.sentScissor[0] = 0;
+            s.sentScissor[1] = 0;
+            s.sentScissor[2] = side;
+            s.sentScissor[3] = side;
+        }
+        DrainErrors();
+    }
     if (error == LOCAL_GL_NO_ERROR) {
         if (aLast && s.program) {
-            if (!s.drawErrors.empty()) {
-                s.drawErrors.erase(s.program);
-            }
-            if (!s.programVerified) {
-                s.verifiedPrograms.insert(s.program);
-                s.programVerified = true;
-            }
+            s.drawErrors.erase(s.program);
         }
         return true;
     }
@@ -3665,9 +3468,6 @@ ClearColorMorphOS(GLfloat aRed, GLfloat aGreen, GLfloat aBlue, GLfloat aAlpha)
 static void GLAPIENTRY
 ClearMorphOS(GLbitfield aMask)
 {
-    if (sShim) {
-        RestoreDriverScissor(*sShim);
-    }
     aMask &= ~GLbitfield(LOCAL_GL_STENCIL_BUFFER_BIT);
     if (sShim && sShim->colorMaskOff) {
         aMask &= ~GLbitfield(LOCAL_GL_COLOR_BUFFER_BIT);
@@ -3691,6 +3491,8 @@ ClearMorphOS(GLbitfield aMask)
 // One draw converts at most this much (floats x 4 bytes); a draw that would
 // need more fails with GL_OUT_OF_MEMORY. 32 MiB is 2.8M vec3 vertices.
 static const uint64_t kMaxConvertBytes = uint64_t(32) << 20;
+// Scratch kept between draws (CPU copy and GPU buffer each).
+static const size_t kKeepScratchBytes = size_t(1) << 20;
 
 void
 TinyGLShim::ShrinkScratch()
@@ -4196,14 +3998,14 @@ DrawElementsMorphOS(GLenum aMode, GLsizei aCount, GLenum aType, const GLvoid* aI
     }
     NoteDraw(*s);
     const size_t offset = reinterpret_cast<uintptr_t>(aIndices);
-    Shadow* shadow = s->boundElementShadow;
+    const auto shadow = s->elementBuffer ? s->buffers.find(s->elementBuffer) : s->buffers.end();
     const size_t indexSize = aType == LOCAL_GL_UNSIGNED_BYTE ? 1
                            : aType == LOCAL_GL_UNSIGNED_SHORT ? 2 : 4;
     // The indices, when the CPU copy holds them (WebGL has validated the
     // range, so only a missing copy lacks them).
-    const uint8_t* src = shadow && aCount > 0 &&
-                         uint64_t(offset) + uint64_t(aCount) * indexSize <= shadow->size
-                         ? shadow->data + offset : nullptr;
+    const uint8_t* src = shadow != s->buffers.end() && aCount > 0 &&
+                         uint64_t(offset) + uint64_t(aCount) * indexSize <= shadow->second.size
+                         ? shadow->second.data + offset : nullptr;
     const auto indexAt = [&](GLsizei i) -> uint32_t {
         if (indexSize == 1) {
             return src[i];
@@ -4233,82 +4035,6 @@ DrawElementsMorphOS(GLenum aMode, GLsizei aCount, GLenum aType, const GLvoid* aI
         s->Defer(LOCAL_GL_INVALID_OPERATION);
         traced.Skipped("more than 65535 indices");
         return;
-    }
-    // Static UNSIGNED_SHORT element VBO widening cache: after one draw without
-    // a write, promote the full buffer once into a static UNSIGNED_INT VBO so
-    // repeated draws skip CPU widening, ScratchUpload and upload-budget syncs.
-    if (aType == LOCAL_GL_UNSIGNED_SHORT && offset == 0 && chunk >= aCount && src && aCount > 0 &&
-        !(s->short16Mask & s->enabledMask) && !s->heldMask) {
-        if (!shadow->wideDirty && uint32_t(aCount) <= shadow->wideCount && shadow->wideVBO) {
-            CallLine("  ^ as glDrawElements(%#x, %d, UNSIGNED_INT, 0) from cached wide VBO %u",
-                     (unsigned)aMode, (int)aCount, (unsigned)shadow->wideVBO);
-            sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, shadow->wideVBO);
-            const uint64_t cachedVerts =
-                std::max<uint64_t>(uint64_t(aCount),
-                                   uint64_t(shadow->wideMax - shadow->wideMin) + 1);
-            RunDraw(*s, traced, cachedVerts, uint64_t(shadow->wideMax) + 1, true,
-                    [&] { sDrawElements(aMode, aCount, LOCAL_GL_UNSIGNED_INT, nullptr); });
-            sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, s->elementBuffer);
-            return;
-        }
-        const size_t fullCount = shadow->size / 2;
-        const size_t wideBytes = fullCount * 4;
-        const size_t oldBytes = shadow->wideVBO ? size_t(shadow->wideCount) * 4 : 0;
-        if (shadow->drawsSinceWrite >= 1 && fullCount > 0 &&
-            uint64_t(shadow->size) * 2 <= kKeepScratchBytes &&
-            wideBytes <= kMaxWideCacheBytes &&
-            s->wideCacheBytes - oldBytes <= kMaxWideCacheBytes - wideBytes) {
-            uint32_t* wideBuf = s->IndexScratch(fullCount);
-            if (wideBuf) {
-                uint32_t wMin = UINT32_MAX, wMax = 0;
-                const uint8_t* raw = shadow->data;
-                for (size_t i = 0; i < fullCount; ++i) {
-                    uint16_t u16;
-                    memcpy(&u16, raw + i * 2, 2);  // native order
-                    const uint32_t index = u16;
-                    wideBuf[i] = index;
-                    wMin = std::min(wMin, index);
-                    wMax = std::max(wMax, index);
-                }
-                s->DeferPending("a cached index upload");
-                if (!shadow->wideVBO) {
-                    sGenBuffers(1, &shadow->wideVBO);
-                }
-                GLenum error = LOCAL_GL_NO_ERROR;
-                if (shadow->wideVBO) {
-                    sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, shadow->wideVBO);
-                    Staged(uint64_t(wideBytes), [&] {
-                        sBufferData(LOCAL_GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(wideBytes), wideBuf,
-                                    LOCAL_GL_STATIC_DRAW);
-                    });
-                    error = sGetError();
-                }
-                if (shadow->wideVBO && error == LOCAL_GL_NO_ERROR) {
-                    s->wideCacheBytes = s->wideCacheBytes - oldBytes + wideBytes;
-                    shadow->wideCount = uint32_t(fullCount);
-                    shadow->wideMin = wMin;
-                    shadow->wideMax = wMax;
-                    shadow->wideDirty = false;
-                    CallLine("  ^ as glDrawElements(%#x, %d, UNSIGNED_INT, 0) promoting wide VBO %u",
-                             (unsigned)aMode, (int)aCount, (unsigned)shadow->wideVBO);
-                    const uint64_t cachedVerts =
-                        std::max<uint64_t>(uint64_t(aCount), uint64_t(wMax - wMin) + 1);
-                    RunDraw(*s, traced, cachedVerts, uint64_t(wMax) + 1, true,
-                            [&] { sDrawElements(aMode, aCount, LOCAL_GL_UNSIGNED_INT, nullptr); });
-                    sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, s->elementBuffer);
-                    return;
-                }
-                DrainErrors();
-                s->ReleaseWideVBO(*shadow);
-                sBindBuffer(LOCAL_GL_ELEMENT_ARRAY_BUFFER, s->elementBuffer);
-                s->Defer(LOCAL_GL_OUT_OF_MEMORY);
-                traced.Skipped("cached index upload failed");
-                return;
-            }
-        }
-        if (shadow->drawsSinceWrite < 2) {
-            ++shadow->drawsSinceWrite;
-        }
     }
     const bool copyIndices = chunk < aCount || aType == LOCAL_GL_UNSIGNED_SHORT ||
                              (aType == LOCAL_GL_UNSIGNED_INT && offset != 0 && sEmulateDrawOffsets);
@@ -4459,9 +4185,6 @@ ReadPixelsMorphOS(GLint aX, GLint aY, GLsizei aWidth, GLsizei aHeight, GLenum aF
                              (double)s->clearedColor[2], (unsigned long long)(sUnsyncedBytes >> 10),
                              (unsigned long long)(sUnsyncedUploads >> 10));
         }
-    }
-    if (aWidth > 0 && aHeight > 0 && !gMorphOSWebGLStalled) {
-        sUnsyncedBytes = 0;
     }
 }
 
@@ -4859,10 +4582,6 @@ LinkProgram(GLuint aProgram, bool aRetry = false)
         sShim->refused.erase(aProgram);
         sShim->hiddenUniform.erase(aProgram);
         sShim->zeroPending.erase(aProgram);
-        sShim->verifiedPrograms.erase(aProgram);
-        if (aProgram == sShim->program) {
-            sShim->programVerified = false;
-        }
         if (fragment && sRefuseStalledShaders && KnownToStall(*fragment)) {
             sShim->refused[aProgram] = kRefusedLog;
             sShim->drawErrors.erase(aProgram);
@@ -4908,16 +4627,13 @@ LinkProgram(GLuint aProgram, bool aRetry = false)
         MorphOSTraceFile(kLog, "webgl: driver error %#x from glLinkProgram(%u)",
                          (unsigned)error, (unsigned)aProgram);
     }
-    if (!sShim->drawErrors.empty()) {
-        sShim->drawErrors.erase(aProgram);
-    }
+    sShim->drawErrors.erase(aProgram);
     GLint linkStatus = 0;
     sGetProgramiv(aProgram, LOCAL_GL_LINK_STATUS, &linkStatus);
     if (linkStatus) {
         sShim->linkedFragment[aProgram] = linked;
         if (aProgram == sShim->program) {
             sShim->currentFragment = linked;
-            sShim->currentFragmentNoted = false;
         }
     }
     if (!sTrace) {
@@ -4951,17 +4667,10 @@ UseProgramMorphOS(GLuint aProgram)
     CallLine("glUseProgram(%u)", (unsigned)aProgram);
     sUseProgram(aProgram);
     if (sShim) {
-        if (aProgram != sShim->program) {
-            sShim->program = aProgram;
-            sShim->currentFragmentNoted = false;
-            sShim->programVerified = aProgram != 0 && !sShim->verifiedPrograms.empty() &&
-                                     sShim->verifiedPrograms.count(aProgram) != 0;
-            const auto linked = sShim->linkedFragment.find(aProgram);
-            sShim->currentFragment =
-                linked != sShim->linkedFragment.end() ? linked->second : nullptr;
-        }
-        if (!sShim->zeroPending.empty() && sShim->zeroPending.count(aProgram)) {
-            // linked with the term since its last bind
+        sShim->program = aProgram;
+        const auto linked = sShim->linkedFragment.find(aProgram);
+        sShim->currentFragment = linked != sShim->linkedFragment.end() ? linked->second : nullptr;
+        if (sShim->zeroPending.count(aProgram)) {   // linked with the term since its last bind
             sShim->DeferPending("the keep-alive uniform");   // the page's, this bind's included
             SetKeepUniform(aProgram);
             DrainErrors();
@@ -4975,15 +4684,7 @@ DeleteProgramMorphOS(GLuint aProgram)
     CallLine("glDeleteProgram(%u)", (unsigned)aProgram);
     sDeleteProgram(aProgram);
     if (sShim) {
-        if (!sShim->drawErrors.empty()) {
-            sShim->drawErrors.erase(aProgram);
-        }
-        if (!sShim->verifiedPrograms.empty()) {
-            sShim->verifiedPrograms.erase(aProgram);
-        }
-        if (aProgram == sShim->program) {
-            sShim->programVerified = false;
-        }
+        sShim->drawErrors.erase(aProgram);
         const auto attached = sShim->attached.find(aProgram);
         if (attached != sShim->attached.end()) {
             const std::set<GLuint> shaders = attached->second;
@@ -4995,9 +4696,7 @@ DeleteProgramMorphOS(GLuint aProgram)
         sShim->linkedFragment.erase(aProgram);
         sShim->refused.erase(aProgram);
         sShim->hiddenUniform.erase(aProgram);
-        if (!sShim->zeroPending.empty()) {
-            sShim->zeroPending.erase(aProgram);
-        }
+        sShim->zeroPending.erase(aProgram);
     }
 }
 
@@ -5033,23 +4732,12 @@ public:
             return;
         }
         if (MakeCurrent()) {
-            for (auto& entry : mShim.buffers) {
-                mShim.ReleaseWideVBO(entry.second);
-            }
             GLuint scratch[] = { mShim.scratchVertices, mShim.scratchIndices,
-                                 mShim.scratchConstants, mShim.blitVBO };
-            sDeleteBuffers(4, scratch);
-            mShim.blitVBO = 0;
-            if (mShim.blitProg) {
-                sDeleteProgram(mShim.blitProg);
-                mShim.blitProg = 0;
-            }
+                                 mShim.scratchConstants };
+            sDeleteBuffers(3, scratch);
         }
         // Frees the screen buffer's GL objects with this context current.
         MarkDestroyed();
-        if (sCurrentContext == this) {
-            sCurrentContext = nullptr;
-        }
         const bool current = sShim == &mShim;
         if (current) {
             sShim = nullptr;
@@ -5073,12 +4761,8 @@ public:
 
     bool SetupLookupFunction() override;
 
-    bool MakeCurrentImpl(bool aForce) override
+    bool MakeCurrentImpl(bool) override
     {
-        if (MOZ_LIKELY(!aForce && !gMorphOSWebGLStalled &&
-                       sCurrentContext == this && sShim == &mShim)) {
-            return true;
-        }
         if (gMorphOSWebGLStalled) {
             StopCalls();
             return false;
@@ -5305,25 +4989,16 @@ LookupTinyGL(const char* aName)
         WRAP("glCompileShaderARB", CompileShaderMorphOS),
         WRAP("glFlush", FlushMorphOS),
         WRAP("glFinish", FinishMorphOS),
+#define UNIFORM_WRAP(Name, Params, Args) WRAP("gl" #Name, Name##MorphOS),
+        UNIFORM_WRAPPERS(UNIFORM_WRAP)
+#undef UNIFORM_WRAP
     };
+#undef WRAP
     for (const Wrap& wrap : kWraps) {
         if (!strcmp(aName, wrap.name)) {
             return wrap.wrapper;
         }
     }
-    if (sCallTrace >= 2) {
-        static const Wrap kUniformWraps[] = {
-#define UNIFORM_WRAP(Name, Params, Args) WRAP("gl" #Name, Name##MorphOS),
-            UNIFORM_WRAPPERS(UNIFORM_WRAP)
-#undef UNIFORM_WRAP
-        };
-        for (const Wrap& wrap : kUniformWraps) {
-            if (!strcmp(aName, wrap.name)) {
-                return wrap.wrapper;
-            }
-        }
-    }
-#undef WRAP
     return reinterpret_cast<PRFuncPtr>(real);
 }
 
@@ -5584,275 +5259,6 @@ GLContext*
 GLContextProviderMorphOS::GetGlobalContext()
 {
     return nullptr;
-}
-
-bool
-MorphOSWebGLBlitToBitMap(GLContext* aGL, SharedSurface* aFrontbuffer,
-                         int32_t aMaxW, int32_t aMaxH,
-                         struct BitMap** aOutBitMap,
-                         int32_t* aOutW, int32_t* aOutH)
-{
-    if (!aGL || aGL->GetContextType() != GLContextType::MorphOS ||
-        gMorphOSWebGLStalled || !aFrontbuffer ||
-        aFrontbuffer->mAttachType != AttachmentType::GLTexture ||
-        aFrontbuffer->ProdTextureTarget() != LOCAL_GL_TEXTURE_2D ||
-        aFrontbuffer->ProdTexture() == 0 ||
-        aMaxW <= 0 || aMaxH <= 0 ||
-        !aOutBitMap || !aOutW || !aOutH) {
-        return false;
-    }
-    if (!aGL->MakeCurrent()) {
-        return false;
-    }
-    TinyGLShim* s = sShim;
-    MorphOSTinyGL* tgl = sShimGL;
-    if (!s || !tgl || s->blitFailed || gMorphOSWebGLStalled) {
-        return false;
-    }
-    struct BitMap* bm = MorphOSTinyGLBitMap(tgl);
-    const int bmSide = MorphOSTinyGLBitMapSide(tgl);
-    if (!bm || bmSide <= 0) {
-        return false;
-    }
-    int32_t copyW = std::min<int32_t>(aFrontbuffer->mSize.width,
-                                      std::min<int32_t>(aMaxW, bmSide));
-    const int32_t copyH = std::min<int32_t>(aFrontbuffer->mSize.height,
-                                            std::min<int32_t>(aMaxH, bmSide));
-    // TinyGL glCopyTexImage2D from GLA_EXTERNAL_READBUFFER_BITMAP shears
-    // diagonally unless width is a multiple of 4 pixels.
-    copyW &= ~int32_t(3);
-    if (copyW <= 0 || copyH <= 0) {
-        return false;
-    }
-
-    s->DeferPending("vram present");
-
-    if (!s->blitProg || !s->blitVBO) {
-        static const char kVertSrc[] =
-            "attribute vec2 a_vertex;\n"
-            "varying vec2 v_texCoord;\n"
-            "void main() {\n"
-            "  v_texCoord = a_vertex * 0.5 + 0.5;\n"
-            "  gl_Position = vec4(a_vertex, 0.0, 1.0);\n"
-            "}\n";
-        static const char kFragSrc[] =
-            "uniform sampler2D u_texture;\n"
-            "varying vec2 v_texCoord;\n"
-            "void main() {\n"
-            "  gl_FragColor = texture2D(u_texture, v_texCoord);\n"
-            "}\n";
-        if (!s->blitProg) {
-            GLuint vs = sCreateShader(LOCAL_GL_VERTEX_SHADER);
-            GLuint fs = sCreateShader(LOCAL_GL_FRAGMENT_SHADER);
-            GLuint prog = sCreateProgram();
-            GLint vsOk = 0, fsOk = 0, linked = 0;
-            if (vs && fs && prog) {
-                const GLchar* vSrc = kVertSrc;
-                const GLchar* fSrc = kFragSrc;
-                sShaderSource(vs, 1, &vSrc, nullptr);
-                sCompileShader(vs);
-                sGetShaderiv(vs, LOCAL_GL_COMPILE_STATUS, &vsOk);
-                sShaderSource(fs, 1, &fSrc, nullptr);
-                sCompileShader(fs);
-                sGetShaderiv(fs, LOCAL_GL_COMPILE_STATUS, &fsOk);
-                if (vsOk && fsOk) {
-                    sAttachShader(prog, vs);
-                    sAttachShader(prog, fs);
-                    sBindAttribLocation(prog, 0, "a_vertex");
-                    sLinkProgram(prog);
-                    sGetProgramiv(prog, LOCAL_GL_LINK_STATUS, &linked);
-                }
-            }
-            if (vs) {
-                sDeleteShader(vs);
-            }
-            if (fs) {
-                sDeleteShader(fs);
-            }
-            if (!linked) {
-                if (prog) {
-                    sDeleteProgram(prog);
-                }
-                DrainErrors();
-                s->blitFailed = true;
-                MorphOSTraceFile(kLog, "webgl: vram-present blit program link failed "
-                                 "(vs=%d fs=%d), falling back to readback",
-                                 (int)vsOk, (int)fsOk);
-                return false;
-            }
-            const GLint loc = sGetUniformLocation(prog, "u_texture");
-            if (loc >= 0) {
-                sUseProgram(prog);
-                sUniform1i(loc, 0);
-                sUseProgram(s->program);
-            }
-            s->blitProg = prog;
-            DrainErrors();
-        }
-        if (!s->blitVBO) {
-            static const GLfloat kQuad[12] = {
-                -1.0f, -1.0f,  1.0f, -1.0f, -1.0f,  1.0f,
-                -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,  1.0f
-            };
-            GLuint vbo = 0;
-            sGenBuffers(1, &vbo);
-            if (!vbo) {
-                DrainErrors();
-                s->blitFailed = true;
-                MorphOSTraceFile(kLog, "webgl: vram-present VBO creation failed, "
-                                 "falling back to readback");
-                return false;
-            }
-            sBindBuffer(LOCAL_GL_ARRAY_BUFFER, vbo);
-            sBufferData(LOCAL_GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, LOCAL_GL_STATIC_DRAW);
-            sBindBuffer(LOCAL_GL_ARRAY_BUFFER, s->arrayBuffer);
-            if (sGetError() != LOCAL_GL_NO_ERROR) {
-                sDeleteBuffers(1, &vbo);
-                DrainErrors();
-                s->blitFailed = true;
-                MorphOSTraceFile(kLog, "webgl: vram-present VBO upload failed, "
-                                 "falling back to readback");
-                return false;
-            }
-            s->blitVBO = vbo;
-        }
-        DrainErrors();
-    }
-
-    const bool needsAcquire = !aFrontbuffer->IsProducerAcquired();
-    if (needsAcquire) {
-        aFrontbuffer->ProducerReadAcquire();
-    }
-
-    GLint prevViewport[4] = { s->viewport[0], s->viewport[1],
-                              s->viewport[2], s->viewport[3] };
-    sGetIntegerv(LOCAL_GL_VIEWPORT, prevViewport);
-    realGLboolean prevColorMask[4] = { 1, 1, 1, 1 };
-    sGetBooleanv(LOCAL_GL_COLOR_WRITEMASK, prevColorMask);
-    const realGLboolean prevBlend = sIsEnabled(LOCAL_GL_BLEND);
-    const realGLboolean prevDepth = sIsEnabled(LOCAL_GL_DEPTH_TEST);
-    const realGLboolean prevCull = sIsEnabled(LOCAL_GL_CULL_FACE);
-    sActiveTexture(LOCAL_GL_TEXTURE0);
-    GLint prevTex0 = GLint(s->tex2D[0]);
-    sGetIntegerv(LOCAL_GL_TEXTURE_BINDING_2D, &prevTex0);
-    DrainErrors();
-
-    sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
-    sViewport(0, 0, copyW, copyH);
-    sDisable(LOCAL_GL_SCISSOR_TEST);
-    sDisable(LOCAL_GL_BLEND);
-    sDisable(LOCAL_GL_DEPTH_TEST);
-    sDisable(LOCAL_GL_CULL_FACE);
-    sDisable(LOCAL_GL_STENCIL_TEST);
-    sColorMask(1, 1, 1, 1);
-    sUseProgram(s->blitProg);
-    sActiveTexture(LOCAL_GL_TEXTURE0);
-    sBindTexture(LOCAL_GL_TEXTURE_2D, aFrontbuffer->ProdTexture());
-    const GLint filter = (copyW != aFrontbuffer->mSize.width ||
-                          copyH != aFrontbuffer->mSize.height)
-                         ? LOCAL_GL_LINEAR : LOCAL_GL_NEAREST;
-    sTexParameteri(LOCAL_GL_TEXTURE_2D, LOCAL_GL_TEXTURE_MIN_FILTER, filter);
-    sTexParameteri(LOCAL_GL_TEXTURE_2D, LOCAL_GL_TEXTURE_MAG_FILTER, filter);
-    sTexParameteri(LOCAL_GL_TEXTURE_2D, LOCAL_GL_TEXTURE_WRAP_S, LOCAL_GL_CLAMP_TO_EDGE);
-    sTexParameteri(LOCAL_GL_TEXTURE_2D, LOCAL_GL_TEXTURE_WRAP_T, LOCAL_GL_CLAMP_TO_EDGE);
-
-    const uint16_t disabledAttribs = s->enabledMask & ~uint16_t(1u);
-    for (GLuint i = 1; i < kMaxAttribs; ++i) {
-        if (disabledAttribs & uint16_t(1u << i)) {
-            sDisableVertexAttribArray(i);
-        }
-    }
-    sBindBuffer(LOCAL_GL_ARRAY_BUFFER, s->blitVBO);
-    sEnableVertexAttribArray(0);
-    sVertexAttribPointer(0, 2, LOCAL_GL_FLOAT, 0, 0, nullptr);
-    sDrawArrays(LOCAL_GL_TRIANGLES, 0, 6);
-    const GLenum drawErr = sGetError();
-    Finish("vram present");
-    s->drawsSinceRead = 0;
-
-    if (!gMorphOSWebGLStalled) {
-        for (GLuint i = 1; i < kMaxAttribs; ++i) {
-            if (disabledAttribs & uint16_t(1u << i)) {
-                sEnableVertexAttribArray(i);
-            }
-        }
-        const Attrib& a0 = s->attribs[0];
-        if (a0.buffer) {
-            sBindBuffer(LOCAL_GL_ARRAY_BUFFER, a0.buffer);
-            sVertexAttribPointer(0, a0.size, a0.type, a0.normalized, a0.stride,
-                                 reinterpret_cast<const GLvoid*>(a0.offset));
-        }
-        if (!a0.enabled) {
-            sDisableVertexAttribArray(0);
-        }
-        sBindBuffer(LOCAL_GL_ARRAY_BUFFER, s->arrayBuffer);
-        sActiveTexture(LOCAL_GL_TEXTURE0);
-        sBindTexture(LOCAL_GL_TEXTURE_2D, GLuint(prevTex0));
-        if (s->activeUnit != 0) {
-            sActiveTexture(LOCAL_GL_TEXTURE0 + s->activeUnit);
-        }
-        sUseProgram(s->program);
-        sColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
-        if (prevBlend) {
-            sEnable(LOCAL_GL_BLEND);
-        }
-        if (prevDepth) {
-            sEnable(LOCAL_GL_DEPTH_TEST);
-        }
-        if (prevCull) {
-            sEnable(LOCAL_GL_CULL_FACE);
-        }
-        sBindFramebuffer(LOCAL_GL_FRAMEBUFFER, s->drawFB);
-        sViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
-        const bool wasClipped = s->driverScissorClipped;
-        s->driverScissorClipped = false;
-        if (s->scissorTest) {
-            sEnable(LOCAL_GL_SCISSOR_TEST);
-        } else {
-            sDisable(LOCAL_GL_SCISSOR_TEST);
-        }
-        if (s->scissorSet && (s->scissorTest || wasClipped)) {
-            SendFlippedScissor(*s, s->scissor);
-        } else if (wasClipped) {
-            const GLint side = MaxDrawingBufferSide();
-            sScissor(0, 0, side, side);
-            s->sentScissor[0] = 0;
-            s->sentScissor[1] = 0;
-            s->sentScissor[2] = side;
-            s->sentScissor[3] = side;
-        }
-        DrainErrors();
-    }
-
-    if (needsAcquire) {
-        aFrontbuffer->ProducerReadRelease();
-    }
-
-    if (drawErr != LOCAL_GL_NO_ERROR || gMorphOSWebGLStalled) {
-        DrainErrors();
-        s->blitFailed = true;
-        static bool sLoggedVramFail = false;
-        if (!sLoggedVramFail) {
-            sLoggedVramFail = true;
-            MorphOSTraceFile(kLog, "webgl: vram-present blit failed (err=%#x stalled=%d), "
-                             "falling back to readback",
-                             (unsigned)drawErr, gMorphOSWebGLStalled);
-        }
-        return false;
-    }
-
-    static bool sLoggedVramActive = false;
-    if (sTrace && !sLoggedVramActive) {
-        sLoggedVramActive = true;
-        MorphOSTraceFile(kLog, "webgl: vram-present active (%dx%d -> %dx%d via BitMap)",
-                         (int)aFrontbuffer->mSize.width,
-                         (int)aFrontbuffer->mSize.height,
-                         (int)copyW, (int)copyH);
-    }
-    *aOutBitMap = bm;
-    *aOutW = copyW;
-    *aOutH = copyH;
-    return true;
 }
 
 void

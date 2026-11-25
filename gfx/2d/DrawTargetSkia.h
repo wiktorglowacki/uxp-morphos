@@ -189,8 +189,6 @@ public:
   bool InitWithBackendRenderTarget(GrContext* aGrContext,
                                    const GrBackendRenderTargetDesc& aDesc);
 
-  GrContext* GetGrContext() const { return mGrContext.get(); }
-
   already_AddRefed<SourceSurface> OptimizeGPUSourceSurface(SourceSurface *aSurface) const;
 #endif
 
