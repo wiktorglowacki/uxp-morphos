@@ -49,10 +49,11 @@ def main():
     mapping = method(paths[4].read_text(), 'CairoFormatToGfxFormat(')
     assert re.search(r'case CAIRO_FORMAT_ARGB32:\s*return SurfaceFormat::A8R8G8B8_UINT32;', mapping)
     assert re.search(r'A8R8G8B8_UINT32\s*=\s*B8G8R8A8', paths[5].read_text())
-    upload = method(window, 'WindowSurfaceMorphOS::UploadRect(')
+    assert 'return UploadRects(&aRect, 1);' in method(window, 'WindowSurfaceMorphOS::UploadRect(')
+    upload = method(window, 'WindowSurfaceMorphOS::UploadRects(')
     native = upload[upload.index('const bool valid'):upload.index('UnLockBitMap(handle);')]
     calls = set(re.findall(r'\b([A-Za-z_]\w*)\s*\(', re.sub(r'//[^\n]*', '', native)))
-    assert calls <= {'if', 'for', 'size_t'}, calls
+    assert calls <= {'if', 'for', 'size_t', 'uint32_t'}, calls
     assert 'volatile uint32_t* dst' in native
     assert upload.index('WaitBlit();') < upload.index('LockBitMapTags(')
     assert upload.index('UnLockBitMap(handle);') < upload.index('mDrawTarget->ReleaseBits(source);', upload.index('UnLockBitMap(handle);'))

@@ -9,12 +9,12 @@ def body(s,signature):
 mode='\n'.join(body(window,x) for x in ['void\nnsWindow::SetTransparencyMode(', 'nsTransparencyMode\nnsWindow::GetTransparencyMode()', 'bool\nnsWindow::ReallocateSurface('])
 a=window.index('  if (mIsTransparent) {',window.index('void\nnsWindow::Paint('));b=window.index('  gfxUtils::ClipToRegion',a);clear=window[a:b]
 blit=body(window,'void\nnsWindow::BlitRegionLocked(')
-assert blit.index('CopyStraightAlphaRect') < blit.index('surface->UploadRect') < blit.index('BltBitMapRastPort(bitmap')
-assert 'surface = &mAlphaSurface;' in blit
-assert 'uploaded = surface->UploadRect(rect.ToUnknownRect());' in blit
+assert blit.index('CopyStraightAlphaRect') < blit.index('mAlphaSurface.UploadRect') < blit.index('BltBitMapRastPort(bitmap')
+assert 'uploaded = mAlphaSurface.UploadRect(rect.ToUnknownRect());' in blit
 # A failed upload skips the rectangle before the blit picks the bitmap.
-assert 'continue;' in blit[blit.index('if (!uploaded) {'):blit.index('(mIsTransparent ? mAlphaSurface : mSurface).BitMap();')]
-assert window.count('WA_HasAlpha, FALSE')==1
+alphaUpload = blit.index('uploaded = mAlphaSurface.UploadRect(rect.ToUnknownRect());')
+assert 'continue;' in blit[blit.index('if (!uploaded) {', alphaUpload):blit.index('(mIsTransparent ? mAlphaSurface : mSurface).BitMap();')]
+assert window.count('WA_HasAlpha, FALSE') == window.count('OpenWindowTags(') >= 1
 assert 'mAlphaSurface.Free();\n  mIsTransparent = false;' in body(window,'void\nnsWindow::Destroy()')
 assert 'if (isPopup && aInitData && aInitData->mSupportTranslucency)' in window
 state=r'''

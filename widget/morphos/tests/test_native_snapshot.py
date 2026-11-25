@@ -56,6 +56,8 @@ state = (
     state[:a]
     + r"""
 struct LayoutDeviceIntRect{int x,y,width,height;LayoutDeviceIntRect(int a,int b,int c,int d):x(a),y(b),width(c),height(d){}bool IsEmpty()const{return width<=0||height<=0;}LayoutDeviceIntRect ToUnknownRect()const{return *this;}static LayoutDeviceIntRect FromUnknownRect(const LayoutDeviceIntRect&r){return r;}};
+using IntRect=LayoutDeviceIntRect;
+template<class T,size_t N>struct AutoTArray{std::vector<T>v;void AppendElement(const T&x){v.push_back(x);}bool IsEmpty()const{return v.empty();}const T*Elements()const{return v.data();}size_t Length()const{return v.size();}};
 // Overlay plane detached throughout: its region operations must not run.
 struct LayoutDeviceIntRegion{std::vector<LayoutDeviceIntRect>v;LayoutDeviceIntRegion(){}LayoutDeviceIntRegion(LayoutDeviceIntRect r):v{r}{}void Sub(const LayoutDeviceIntRegion&,const LayoutDeviceIntRect&){assert(!"overlay key exclusion");}bool Contains(const LayoutDeviceIntRect&)const{assert(!"overlay key rect");return false;}struct Iter{const std::vector<LayoutDeviceIntRect>&v;size_t i=0;Iter(const std::vector<LayoutDeviceIntRect>&x):v(x){}bool Done(){return i==v.size();}void Next(){++i;}const LayoutDeviceIntRect&Get(){return v[i];}};Iter RectIter()const{return Iter(v);}};
 static void (*uploadHook)()=nullptr;
@@ -69,7 +71,8 @@ struct Surface{bool valid=true,fail=false,locked=false,uploadFail=false,copyFail
  bool IsValid()const{return valid;}int Width(){return w;}int Height(){return h;}bool IsLocked()const{return locked;}bool Lock(){if(!valid||locked)return false;locked=true;return true;}void Unlock(){locked=false;}::DrawTarget*DrawTarget(){return &dt;}struct BitMap*BitMap(){return &bm;}
  bool Allocate(void*,int x,int y,const void* =nullptr){++allocs;w=x;h=y;valid=!fail&&!failNextSurface;failNextSurface=false;ram.assign(x*y,0);native.assign(x*y,0);return valid;}void Free(){++frees;valid=false;locked=false;}
  void Swap(Surface&o){std::swap(valid,o.valid);std::swap(locked,o.locked);std::swap(w,o.w);std::swap(h,o.h);ram.swap(o.ram);native.swap(o.native);}
- bool UploadRect(LayoutDeviceIntRect r){++uploads;if(!valid||locked||uploadFail||r.x<0||r.y<0||r.x+r.width>w||r.y+r.height>h)return false;for(int y=r.y;y<r.y+r.height;++y)for(int x=r.x;x<r.x+r.width;++x)native[y*w+x]=ram[y*w+x];if(uploadHook)uploadHook();return true;}
+ bool UploadRect(LayoutDeviceIntRect r){return UploadRects(&r,1);}
+ bool UploadRects(const LayoutDeviceIntRect*rs,size_t n){++uploads;if(!valid||locked||uploadFail||!rs||n==0)return false;for(size_t i=0;i<n;++i){const auto&r=rs[i];if(r.x<0||r.y<0||r.x+r.width>w||r.y+r.height>h)return false;}for(size_t i=0;i<n;++i){const auto&r=rs[i];for(int y=r.y;y<r.y+r.height;++y)for(int x=r.x;x<r.x+r.width;++x)native[y*w+x]=ram[y*w+x];}if(uploadHook)uploadHook();return true;}
  bool CopyStraightAlphaRect(Surface&d,LayoutDeviceIntRect r){++copies;if(!valid||!d.valid||locked||d.locked||copyFail||w!=d.w||h!=d.h)return false;for(int y=r.y;y<r.y+r.height;++y)for(int x=r.x;x<r.x+r.width;++x)d.ram[y*w+x]=ram[y*w+x]^0x80000000u;return true;}
 };
 struct PaintWall{};struct AutoPaintWall{explicit AutoPaintWall(PaintWall&){}};static PaintWall sPresentWall,sUploadWall,sBlitWall;
