@@ -27,7 +27,10 @@ PRELUDE = r'''
 #include <iostream>
 #include <locale>
 #include <map>
+#include <memory>
+#include <new>
 #include <string>
+#include <type_traits>
 #include <vector>
 using nsresult = int;
 const int NS_OK=0, NS_ERROR_FAILURE=1, NS_ERROR_NULL_POINTER=2;
@@ -40,8 +43,37 @@ const int NS_ERROR_NOT_AVAILABLE=3, NS_ERROR_OUT_OF_MEMORY=4;
 #define NS_IMPL_ISUPPORTS_INHERITED0(...)
 #define NS_ASSERTION(...)
 #define NS_FAILED(rv) ((rv)!=NS_OK)
+#define NS_SUCCEEDED(rv) ((rv)==NS_OK)
 constexpr int kNotFound=-1;
 constexpr char kUnicodeMime[]="text/unicode", kTextMime[]="text/plain", kHTMLMime[]="text/html";
+constexpr char kPNGImageMime[]="image/png", kJPEGImageMime[]="image/jpeg", kJPGImageMime[]="image/jpg";
+constexpr char kNativeImageMime[]="application/x-moz-nativeimage";
+namespace mozilla {
+template<class T> using UniquePtr = std::unique_ptr<T>;
+template<class T> UniquePtr<T> MakeUniqueFallible(size_t n) {
+  return UniquePtr<T>(new (std::nothrow) typename std::remove_extent<T>::type[n]);
+}
+namespace gfx {
+struct IntSize { int32_t width=0, height=0; };
+enum class SurfaceFormat { B8G8R8A8, A8R8G8B8, B8G8R8X8, X8R8G8B8, R8G8B8A8, R8G8B8X8 };
+struct DataSourceSurface {
+  enum class MapType { READ };
+  struct MappedSurface { uint8_t* mData=nullptr; int32_t mStride=0; };
+  IntSize GetSize() const { return {0,0}; }
+  bool Map(MapType, MappedSurface*) { return false; }
+  void Unmap() {}
+  SurfaceFormat GetFormat() const { return SurfaceFormat::B8G8R8A8; }
+};
+struct SourceSurface { DataSourceSurface* GetDataSurface() { return nullptr; } };
+}
+}
+template<class T> struct RefPtr {
+  T* p=nullptr;
+  RefPtr()=default;
+  RefPtr(T* q):p(q){}
+  T* operator->() const { return p; }
+  operator bool() const { return p!=nullptr; }
+};
 struct nsCaseInsensitiveCStringComparator {};
 struct nsCString {
   std::string value;
@@ -70,6 +102,7 @@ static bool IsUTF8(const nsCString& s,bool) {
 struct NS_ConvertUTF8toUTF16 : nsAutoString {
   explicit NS_ConvertUTF8toUTF16(const nsCString& s) { value=codec.from_bytes(s.value); }
 };
+static nsAutoString EmptyString() { return {}; }
 struct nsISupports { virtual ~nsISupports()=default; };
 struct Query { nsISupports* p; };
 template<class T> struct nsCOMPtr {
@@ -80,9 +113,25 @@ template<class T> struct nsCOMPtr {
   nsCOMPtr& operator=(T* q) { p=q; return *this; }
   T* operator->() const { return p; }
   operator T*() const { return p; }
+  void forget(T** out) { *out=p; p=nullptr; }
 };
 template<class T> T** getter_AddRefs(nsCOMPtr<T>& p) { p=nullptr; return &p.p; }
 template<class T> Query do_QueryInterface(nsCOMPtr<T> p) { return {p.p}; }
+static Query do_CreateInstance(const char*) { return {nullptr}; }
+struct nsIInputStream : nsISupports {};
+struct nsISupportsInterfacePointer : nsISupports {
+  nsresult GetData(nsISupports** out) { *out=nullptr; return NS_ERROR_FAILURE; }
+};
+struct imgIContainer : nsISupports {
+  enum { FRAME_CURRENT=0, FLAG_NONE=0, FLAG_SYNC_DECODE=1 };
+  mozilla::gfx::SourceSurface* GetFrame(uint32_t, uint32_t) { return nullptr; }
+};
+struct imgIEncoder : nsISupports {
+  enum { INPUT_FORMAT_RGBA=1 };
+  nsresult InitFromData(const uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const nsAutoString&) {
+    return NS_ERROR_FAILURE;
+  }
+};
 struct nsISupportsCString : nsISupports {
   nsCString data;
   explicit nsISupportsCString(const char* s=""):data(s){}
@@ -147,11 +196,12 @@ static void CreatePrimitiveForData(const char* flavor,const void* p,uint32_t n,n
   } else *out=new nsISupportsString(std::u16string((const char16_t*)p,n/2));
 }
 }
-using ULONG=uint32_t; using LONG=int32_t; using IPTR=uintptr_t;
-struct Library {};
+using ULONG=uint32_t; using LONG=int32_t; using IPTR=uintptr_t; using APTR=void*;
+struct Library { uint16_t lib_Version=53; };
 struct TagItem { ULONG ti_Tag; IPTR ti_Data; };
-enum { CLP_Charset=1,CLP_Format,CLP_ReadError,CLP_SizeUnterminated,CLP_SecondaryData };
-enum { TAG_DONE=0,MIBENUM_UTF_8=106,CLIPTYPE_TEXT=1 };
+enum { CLP_Charset=1,CLP_Format,CLP_ReadError,CLP_SizeUnterminated,CLP_SecondaryData,
+       CLP_Width,CLP_Height,CLP_Size,CLP_Data };
+enum { TAG_DONE=0,MIBENUM_UTF_8=106,CLIPTYPE_TEXT=1,CLIPTYPE_IMAGE=2,CLIPPIXFMT_ARGB32=1 };
 #define CLIPTXTFMT_PLAIN 0
 #define CLIPTXTFMT_HTML 1
 static Library lib;
@@ -184,10 +234,14 @@ static LONG MockWrite(Library* p,const void* text,TagItem* t) {
   nativeHTML=tag(t,CLP_Format)==CLIPTXTFMT_HTML ? (const char*)tag(t,CLP_SecondaryData) : "";
   nativeText=true; return 0;
 }
+static LONG MockWriteImage(Library* p,TagItem*) { assert(p==&lib); return -1; }
+static APTR MockReadImage(Library* p,TagItem*) { assert(p==&lib); return nullptr; }
 static LONG MockType(Library* p,ULONG unit) { assert(p==&lib && unit==0); return nativeText ? 1 : 0; }
 #define ReadClipTextA(tags) MockRead(clipboardBase,tags)
 #define FreeClipText(text) MockFree(clipboardBase,text)
 #define WriteClipTextA(text,tags) MockWrite(clipboardBase,text,tags)
+#define WriteClipImageA(tags) MockWriteImage(clipboardBase,tags)
+#define ReadClipImageA(tags) MockReadImage(clipboardBase,tags)
 #define GetClipType(unit) MockType(clipboardBase,unit)
 '''
 
