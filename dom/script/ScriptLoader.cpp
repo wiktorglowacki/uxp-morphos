@@ -28,9 +28,9 @@
 #include "nsIScriptSecurityManager.h"
 #include "nsIPrincipal.h"
 #include "mozilla/BasePrincipal.h"
+#include "nsReadableUtils.h"
 #ifdef XP_MORPHOS
 #include "nsICryptoHash.h"
-#include "nsReadableUtils.h"
 #include <stdio.h>
 #endif
 #include "nsJSPrincipals.h"
@@ -372,6 +372,7 @@ ScriptLoader::ScriptLoader(nsIDocument *aDocument)
     mGiveUpEncoding(false),
     mEncodingScheduled(false),
     mEncodingRechecks(0),
+    mImportMapsAllowed(true),
     mReporter(new ConsoleReportCollector())
 {
     EnsureModuleHooksInitialized();
@@ -603,6 +604,9 @@ ScriptLoader::GetFetchedModule(nsIURI* aURL) const
 void ScriptLoader::ClearModuleMap() {
   MOZ_ASSERT(mFetchingModules.IsEmpty());
   mFetchedModules.Clear();
+  mImportMapImports.Clear();
+  mImportMapScopes.Clear();
+  mImportMapsAllowed = true;
 }
 
 nsresult
@@ -756,15 +760,8 @@ HandleResolveFailure(JSContext* aCx, ModuleScript* aScript,
 }
 
 static already_AddRefed<nsIURI>
-ResolveModuleSpecifier(ScriptLoader* aLoader, LoadedScript* aScript, const nsAString& aSpecifier)
+ResolveURLSpecifier(const nsACString& aSpecifier, nsIURI* aBaseURL)
 {
-  // The following module specifiers are allowed by the spec:
-  //  - a valid absolute URL
-  //  - a valid relative URL that starts with "/", "./" or "../"
-  //
-  // Bareword module specifiers are currently disallowed as these may be given
-  // special meanings in the future.
-
   nsCOMPtr<nsIURI> uri;
   nsresult rv = NS_NewURI(getter_AddRefs(uri), aSpecifier);
   if (NS_SUCCEEDED(rv)) {
@@ -775,26 +772,262 @@ ResolveModuleSpecifier(ScriptLoader* aLoader, LoadedScript* aScript, const nsASt
     return nullptr;
   }
 
-  if (!StringBeginsWith(aSpecifier, NS_LITERAL_STRING("/")) &&
-      !StringBeginsWith(aSpecifier, NS_LITERAL_STRING("./")) &&
-      !StringBeginsWith(aSpecifier, NS_LITERAL_STRING("../"))) {
+  if (!StringBeginsWith(aSpecifier, NS_LITERAL_CSTRING("/")) &&
+      !StringBeginsWith(aSpecifier, NS_LITERAL_CSTRING("./")) &&
+      !StringBeginsWith(aSpecifier, NS_LITERAL_CSTRING("../"))) {
     return nullptr;
   }
 
-  // Get the document's base URL if we don't have a referencing script here.
-  nsCOMPtr<nsIURI> baseURL;
-  if (aScript) {
-    baseURL = aScript->BaseURL();
-  } else {
-    baseURL = aLoader->GetDocument()->GetDocBaseURI();
+  if (!aBaseURL) {
+    return nullptr;
   }
 
-  rv = NS_NewURI(getter_AddRefs(uri), aSpecifier, nullptr, baseURL);
+  rv = NS_NewURI(getter_AddRefs(uri), aSpecifier, nullptr, aBaseURL);
   if (NS_SUCCEEDED(rv)) {
     return uri.forget();
   }
 
   return nullptr;
+}
+
+struct ImportMapEntryComparator {
+  bool Equals(const ScriptLoader::ImportMapEntry& aA,
+              const ScriptLoader::ImportMapEntry& aB) const
+  {
+    return aA.mSpecifier.Equals(aB.mSpecifier);
+  }
+  bool LessThan(const ScriptLoader::ImportMapEntry& aA,
+                const ScriptLoader::ImportMapEntry& aB) const
+  {
+    if (aA.mSpecifier.Length() != aB.mSpecifier.Length()) {
+      return aA.mSpecifier.Length() > aB.mSpecifier.Length();
+    }
+    return aA.mSpecifier > aB.mSpecifier;
+  }
+};
+
+struct ImportMapScopeComparator {
+  bool Equals(const UniquePtr<ScriptLoader::ImportMapScope>& aA,
+              const UniquePtr<ScriptLoader::ImportMapScope>& aB) const
+  {
+    return aA->mPrefix.Equals(aB->mPrefix);
+  }
+  bool LessThan(const UniquePtr<ScriptLoader::ImportMapScope>& aA,
+                const UniquePtr<ScriptLoader::ImportMapScope>& aB) const
+  {
+    if (aA->mPrefix.Length() != aB->mPrefix.Length()) {
+      return aA->mPrefix.Length() > aB->mPrefix.Length();
+    }
+    return aA->mPrefix > aB->mPrefix;
+  }
+};
+
+static bool
+IsPlainJSONObject(JSContext* aCx, JS::Handle<JS::Value> aVal)
+{
+  if (!aVal.isObject()) {
+    return false;
+  }
+  bool isArray = false;
+  if (!JS_IsArrayObject(aCx, aVal, &isArray)) {
+    return false;
+  }
+  return !isArray;
+}
+
+static bool
+ParseImportMapSpecifierMap(JSContext* aCx, JS::Handle<JSObject*> aObj,
+                           nsIURI* aBaseURL,
+                           nsTArray<ScriptLoader::ImportMapEntry>& aEntriesOut)
+{
+  JS::AutoIdVector ids(aCx);
+  if (!js::GetPropertyKeys(aCx, aObj, JSITER_OWNONLY, &ids)) {
+    return false;
+  }
+
+  JS::RootedId id(aCx);
+  JS::Rooted<JS::Value> val(aCx);
+  for (size_t i = 0; i < ids.length(); ++i) {
+    id = ids[i];
+
+    nsAutoJSString rawKey;
+    if (!rawKey.init(aCx, id)) {
+      return false;
+    }
+    if (rawKey.IsEmpty()) {
+      continue;
+    }
+
+    if (!JS_GetPropertyById(aCx, aObj, id, &val)) {
+      return false;
+    }
+
+    NS_ConvertUTF16toUTF8 utf8Key(rawKey);
+    nsCOMPtr<nsIURI> keyURI = ResolveURLSpecifier(utf8Key, aBaseURL);
+    nsCString normalizedKey;
+    if (!keyURI || NS_FAILED(keyURI->GetSpec(normalizedKey))) {
+      normalizedKey.Assign(utf8Key);
+    }
+
+    nsCOMPtr<nsIURI> targetURI;
+    if (val.isString()) {
+      nsAutoJSString rawVal;
+      if (!rawVal.init(aCx, val.toString())) {
+        return false;
+      }
+      NS_ConvertUTF16toUTF8 utf8Val(rawVal);
+      targetURI = ResolveURLSpecifier(utf8Val, aBaseURL);
+
+      // Trailing-slash specifier keys require a trailing-slash target URL.
+      if (targetURI &&
+          StringEndsWith(normalizedKey, NS_LITERAL_CSTRING("/"))) {
+        nsAutoCString targetSpec;
+        if (NS_FAILED(targetURI->GetSpec(targetSpec)) ||
+            !StringEndsWith(targetSpec, NS_LITERAL_CSTRING("/"))) {
+          targetURI = nullptr;
+        }
+      }
+    }
+
+    bool updated = false;
+    for (ScriptLoader::ImportMapEntry& existing : aEntriesOut) {
+      if (existing.mSpecifier.Equals(normalizedKey)) {
+        existing.mURI = targetURI;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      ScriptLoader::ImportMapEntry* entry = aEntriesOut.AppendElement();
+      entry->mSpecifier = normalizedKey;
+      entry->mURI = targetURI;
+    }
+  }
+
+  return true;
+}
+
+static void
+MergeImportMapEntries(nsTArray<ScriptLoader::ImportMapEntry>& aDest,
+                      const nsTArray<ScriptLoader::ImportMapEntry>& aSrc)
+{
+  for (const ScriptLoader::ImportMapEntry& srcEntry : aSrc) {
+    bool exists = false;
+    for (const ScriptLoader::ImportMapEntry& destEntry : aDest) {
+      if (destEntry.mSpecifier.Equals(srcEntry.mSpecifier)) {
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) {
+      aDest.AppendElement(srcEntry);
+    }
+  }
+  aDest.Sort(ImportMapEntryComparator());
+}
+
+static bool
+ResolveImportsMatch(const nsACString& aNormalizedSpecifier,
+                    const nsTArray<ScriptLoader::ImportMapEntry>& aEntries,
+                    nsIURI** aResult)
+{
+  for (const ScriptLoader::ImportMapEntry& entry : aEntries) {
+    if (entry.mSpecifier.Equals(aNormalizedSpecifier)) {
+      nsCOMPtr<nsIURI> uri = entry.mURI;
+      uri.forget(aResult);
+      return true;
+    }
+
+    if (StringEndsWith(entry.mSpecifier, NS_LITERAL_CSTRING("/")) &&
+        StringBeginsWith(aNormalizedSpecifier, entry.mSpecifier)) {
+      if (!entry.mURI) {
+        *aResult = nullptr;
+        return true;
+      }
+
+      nsCOMPtr<nsIURI> resolved;
+      if (NS_FAILED(NS_NewURI(getter_AddRefs(resolved),
+                              Substring(aNormalizedSpecifier,
+                                        entry.mSpecifier.Length()),
+                              nullptr, entry.mURI))) {
+        *aResult = nullptr;
+        return true;
+      }
+
+      // Prefix-mapped URL must not backtrack above the mapped prefix.
+      nsAutoCString targetSpec, resolvedSpec;
+      if (NS_FAILED(entry.mURI->GetSpec(targetSpec)) ||
+          NS_FAILED(resolved->GetSpec(resolvedSpec)) ||
+          !StringBeginsWith(resolvedSpec, targetSpec)) {
+        *aResult = nullptr;
+        return true;
+      }
+
+      resolved.forget(aResult);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool
+ScriptLoader::ResolveImportMap(nsIURI* aBaseURL, const nsACString& aSpecifier,
+                               nsIURI* aAsURL, nsIURI** aResult)
+{
+  mImportMapsAllowed = false;
+
+  if (mImportMapImports.IsEmpty() && mImportMapScopes.IsEmpty()) {
+    return false;
+  }
+
+  nsAutoCString normalizedSpecifier;
+  if (!aAsURL || NS_FAILED(aAsURL->GetSpec(normalizedSpecifier))) {
+    normalizedSpecifier.Assign(aSpecifier);
+  }
+
+  if (aBaseURL && !mImportMapScopes.IsEmpty()) {
+    nsAutoCString baseSpec;
+    if (NS_SUCCEEDED(aBaseURL->GetSpec(baseSpec))) {
+      for (const UniquePtr<ImportMapScope>& scope : mImportMapScopes) {
+        if (scope->mPrefix.Equals(baseSpec) ||
+            (StringEndsWith(scope->mPrefix, NS_LITERAL_CSTRING("/")) &&
+             StringBeginsWith(baseSpec, scope->mPrefix))) {
+          if (ResolveImportsMatch(normalizedSpecifier, scope->mImports,
+                                  aResult)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  return ResolveImportsMatch(normalizedSpecifier, mImportMapImports, aResult);
+}
+
+static already_AddRefed<nsIURI>
+ResolveModuleSpecifier(ScriptLoader* aLoader, LoadedScript* aScript, const nsAString& aSpecifier)
+{
+  // Get the document's base URL if we don't have a referencing script here.
+  nsCOMPtr<nsIURI> baseURL;
+  if (aScript) {
+    baseURL = aScript->BaseURL();
+  } else if (aLoader && aLoader->GetDocument()) {
+    baseURL = aLoader->GetDocument()->GetDocBaseURI();
+  }
+
+  NS_ConvertUTF16toUTF8 utf8Specifier(aSpecifier);
+  nsCOMPtr<nsIURI> asURL = ResolveURLSpecifier(utf8Specifier, baseURL);
+
+  if (aLoader) {
+    nsCOMPtr<nsIURI> mapped;
+    if (aLoader->ResolveImportMap(baseURL, utf8Specifier, asURL,
+                                  getter_AddRefs(mapped))) {
+      return mapped.forget();
+    }
+  }
+
+  return asURL.forget();
 }
 
 static nsresult
@@ -1586,6 +1819,172 @@ ScriptLoader::CreateLoadRequest(ScriptKind aKind,
   return ModuleLoadRequest::CreateTopLevel(aURI, fetchOptions, aIntegrity, referrer, this);
 }
 
+void
+ScriptLoader::ProcessImportMap(nsIScriptElement* aElement)
+{
+  MOZ_ASSERT(mDocument);
+
+  // Per HTML spec, external import maps are unsupported.
+  if (aElement->GetScriptExternal()) {
+    NS_DispatchToCurrentThread(
+      NewRunnableMethod(aElement, &nsIScriptElement::FireErrorEvent));
+    return;
+  }
+
+  if (mDocument->HasScriptsBlockedBySandbox() ||
+      !CSPAllowsInlineScript(aElement, mDocument)) {
+    return;
+  }
+
+  // Freeze import maps once module specifier resolution has started so
+  // ResolveImportedModule cannot disagree with ResolveRequestedModules.
+  if (!mImportMapsAllowed) {
+    return;
+  }
+
+  nsCOMPtr<nsIURI> baseURL = mDocument->GetDocBaseURI();
+  if (!baseURL) {
+    return;
+  }
+
+  nsCOMPtr<nsIScriptGlobalObject> globalObject = GetScriptGlobalObject();
+  if (!globalObject) {
+    return;
+  }
+
+  AutoJSAPI jsapi;
+  if (!jsapi.Init(globalObject)) {
+    return;
+  }
+  JSContext* cx = jsapi.cx();
+
+  nsAutoString scriptText;
+  aElement->GetScriptText(scriptText);
+
+  JS::Rooted<JS::Value> parsed(cx);
+  if (!JS_ParseJSON(cx, scriptText.get(), scriptText.Length(), &parsed) ||
+      !IsPlainJSONObject(cx, parsed)) {
+    jsapi.ClearException();
+    return;
+  }
+
+  JS::Rooted<JSObject*> topObj(cx, &parsed.toObject());
+  nsTArray<ImportMapEntry> parsedImports;
+  nsTArray<UniquePtr<ImportMapScope>> parsedScopes;
+
+  bool hasImports = false;
+  if (!JS_HasOwnProperty(cx, topObj, "imports", &hasImports)) {
+    jsapi.ClearException();
+    return;
+  }
+  if (hasImports) {
+    JS::Rooted<JS::Value> importsVal(cx);
+    if (!JS_GetProperty(cx, topObj, "imports", &importsVal) ||
+        !IsPlainJSONObject(cx, importsVal)) {
+      jsapi.ClearException();
+      return;
+    }
+    JS::Rooted<JSObject*> importsObj(cx, &importsVal.toObject());
+    if (!ParseImportMapSpecifierMap(cx, importsObj, baseURL, parsedImports)) {
+      jsapi.ClearException();
+      return;
+    }
+  }
+
+  bool hasScopes = false;
+  if (!JS_HasOwnProperty(cx, topObj, "scopes", &hasScopes)) {
+    jsapi.ClearException();
+    return;
+  }
+  if (hasScopes) {
+    JS::Rooted<JS::Value> scopesVal(cx);
+    if (!JS_GetProperty(cx, topObj, "scopes", &scopesVal) ||
+        !IsPlainJSONObject(cx, scopesVal)) {
+      jsapi.ClearException();
+      return;
+    }
+    JS::Rooted<JSObject*> scopesObj(cx, &scopesVal.toObject());
+    JS::AutoIdVector scopeIds(cx);
+    if (!js::GetPropertyKeys(cx, scopesObj, JSITER_OWNONLY, &scopeIds)) {
+      jsapi.ClearException();
+      return;
+    }
+
+    JS::RootedId id(cx);
+    JS::Rooted<JS::Value> scopeMapVal(cx);
+    for (size_t i = 0; i < scopeIds.length(); ++i) {
+      id = scopeIds[i];
+
+      if (!JS_GetPropertyById(cx, scopesObj, id, &scopeMapVal) ||
+          !IsPlainJSONObject(cx, scopeMapVal)) {
+        jsapi.ClearException();
+        return;
+      }
+
+      nsAutoJSString rawScopeKey;
+      if (!rawScopeKey.init(cx, id)) {
+        jsapi.ClearException();
+        return;
+      }
+
+      NS_ConvertUTF16toUTF8 utf8ScopeKey(rawScopeKey);
+      nsCOMPtr<nsIURI> scopeURI;
+      if (NS_FAILED(NS_NewURI(getter_AddRefs(scopeURI), utf8ScopeKey,
+                              nullptr, baseURL))) {
+        continue;
+      }
+
+      nsCString scopePrefix;
+      if (NS_FAILED(scopeURI->GetSpec(scopePrefix))) {
+        continue;
+      }
+
+      JS::Rooted<JSObject*> scopeMapObj(cx, &scopeMapVal.toObject());
+      nsTArray<ImportMapEntry> scopeEntries;
+      if (!ParseImportMapSpecifierMap(cx, scopeMapObj, baseURL, scopeEntries)) {
+        jsapi.ClearException();
+        return;
+      }
+
+      bool updated = false;
+      for (UniquePtr<ImportMapScope>& existing : parsedScopes) {
+        if (existing->mPrefix.Equals(scopePrefix)) {
+          existing->mImports = Move(scopeEntries);
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        UniquePtr<ImportMapScope> scope = MakeUnique<ImportMapScope>();
+        scope->mPrefix = scopePrefix;
+        scope->mImports = Move(scopeEntries);
+        parsedScopes.AppendElement(Move(scope));
+      }
+    }
+  }
+
+  if (!parsedImports.IsEmpty()) {
+    MergeImportMapEntries(mImportMapImports, parsedImports);
+  }
+  for (UniquePtr<ImportMapScope>& scope : parsedScopes) {
+    bool merged = false;
+    for (UniquePtr<ImportMapScope>& existing : mImportMapScopes) {
+      if (existing->mPrefix.Equals(scope->mPrefix)) {
+        MergeImportMapEntries(existing->mImports, scope->mImports);
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      scope->mImports.Sort(ImportMapEntryComparator());
+      mImportMapScopes.AppendElement(Move(scope));
+    }
+  }
+  if (!mImportMapScopes.IsEmpty()) {
+    mImportMapScopes.Sort(ImportMapScopeComparator());
+  }
+}
+
 bool
 ScriptLoader::ProcessScriptElement(nsIScriptElement *aElement)
 {
@@ -1603,6 +2002,16 @@ ScriptLoader::ProcessScriptElement(nsIScriptElement *aElement)
 
   nsAutoString type;
   bool hasType = aElement->GetScriptType(type);
+
+  if (hasType && mDocument->ModuleScriptsEnabled() &&
+      scriptContent->IsHTMLElement()) {
+    const nsAString& trimmedType =
+      nsContentUtils::TrimWhitespace<nsCRT::IsAsciiSpace>(type);
+    if (trimmedType.LowerCaseEqualsLiteral("importmap")) {
+      ProcessImportMap(aElement);
+      return false;
+    }
+  }
 
   ScriptKind scriptKind = aElement->GetScriptIsModule() ?
                           ScriptKind::Module :
@@ -3693,6 +4102,12 @@ ScriptLoader::PreloadURI(nsIURI *aURI,
     return;
   }
 #endif
+
+  if (scriptKind == ScriptKind::Module) {
+    // Defer module loads until ProcessScriptElement so preceding inline
+    // <script type="importmap"> blocks register before module resolution.
+    return;
+  }
 
   if (scriptKind == ScriptKind::Classic &&
       !aType.IsEmpty() && !nsContentUtils::IsJavascriptMIMEType(aType)) {

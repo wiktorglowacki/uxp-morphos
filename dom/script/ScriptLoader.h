@@ -22,6 +22,7 @@
 #include "mozilla/dom/SRICheck.h"
 #include "mozilla/MozPromise.h"
 #include "mozilla/net/ReferrerPolicy.h"
+#include "mozilla/UniquePtr.h"
 #include "mozilla/Vector.h"
 
 class nsIURI;
@@ -622,6 +623,19 @@ public:
 
   nsIDocument* GetDocument() const { return mDocument; }
 
+  struct ImportMapEntry {
+    nsCString mSpecifier;
+    nsCOMPtr<nsIURI> mURI;
+  };
+
+  struct ImportMapScope {
+    nsCString mPrefix;
+    nsTArray<ImportMapEntry> mImports;
+  };
+
+  bool ResolveImportMap(nsIURI* aBaseURL, const nsACString& aSpecifier,
+                        nsIURI* aAsURL, nsIURI** aResult);
+
 private:
   virtual ~ScriptLoader();
 
@@ -767,6 +781,8 @@ private:
                             JS::Handle<JS::Value> aReferencingPrivate,
                             JS::Handle<JSString*> aSpecifier);
 
+  void ProcessImportMap(nsIScriptElement* aElement);
+
   nsresult CreateModuleScript(ModuleLoadRequest* aRequest);
   nsresult ProcessFetchedModuleSource(ModuleLoadRequest* aRequest);
   void CheckModuleDependenciesLoaded(ModuleLoadRequest* aRequest);
@@ -834,10 +850,16 @@ private:
   // Bounded count of delayed re-checks while requests are still pending, so a
   // stuck request cannot keep a timer alive for the document's lifetime.
   uint8_t mEncodingRechecks;
+  // Multiple <script type="importmap"> blocks merge until the first module
+  // specifier resolves, then freeze so linking cannot observe a changed map.
+  bool mImportMapsAllowed;
 
   // Module map
   nsRefPtrHashtable<nsURIHashKey, mozilla::GenericPromise::Private> mFetchingModules;
   nsRefPtrHashtable<nsURIHashKey, ModuleScript> mFetchedModules;
+
+  nsTArray<ImportMapEntry> mImportMapImports;
+  nsTArray<mozilla::UniquePtr<ImportMapScope>> mImportMapScopes;
 
   nsCOMPtr<nsIConsoleReportCollector> mReporter;
 };
