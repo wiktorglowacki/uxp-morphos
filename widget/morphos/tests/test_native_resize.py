@@ -9,6 +9,7 @@ source = (Path(__file__).resolve().parents[1] / 'nsWindow.cpp').read_text()
 parts = []
 for signature in [r'static int32_t\nNativeSizeLimit\(.*?',
                   r'void\nnsWindow::UpdateNativeSizeConstraints\(\)',
+                  r'void\nnsWindow::NotifyWindowResized\(int32_t aWidth, int32_t aHeight\)',
                   r'void\nnsWindow::OnNativeResize\(\)',
                   r'bool\nnsWindow::ReallocateSurface\(WindowSurfaceMorphOS\* aPrepared\)']:
     match = re.search(signature + r'\n\{.*?\n\}', source, re.S)
@@ -61,13 +62,18 @@ struct Surface {
 };
 using WindowSurfaceMorphOS=Surface;
 struct Region { int clears=0;void SetEmpty() { ++clears; } };
+template<class T> struct RefPtr { explicit RefPtr(T*) {} };
+struct nsWindow;
 struct Listener {
   int calls=0,width=0,height=0;
-  void WindowResized(void*,int w,int h) { ++calls;width=w;height=h; }
+  bool destroyOnResize=false;
+  void WindowResized(nsWindow* w,int wd,int ht);
 };
 struct nsWindow {
   Window* mWindow=nullptr;LayerManager* mLayerManager=nullptr;void* mScreen=nullptr;
-  Listener* mWidgetListener=nullptr;Surface mSurface,mAlphaSurface;Region mDirtyRegion;
+  Listener* mWidgetListener=nullptr;Listener* mAttachedWidgetListener=nullptr;
+  Surface mSurface,mAlphaSurface;Region mDirtyRegion;
+  bool mIsDestroyed=false;
   bool mIsTransparent=false,mNativeSnapshotCurrent=false;uint64_t mNativeSnapshotGeneration=0;void InvalidateNativeSnapshot(){mNativeSnapshotCurrent=false;++mNativeSnapshotGeneration;}void SetTransparencyMode(int){mIsTransparent=false;}
   LayoutDeviceIntRect mBounds{12,44,900,700}, mNormalBounds{};SizeConstraints constraints;
   int mWindowType=eWindowType_toplevel, mSizeMode=nsSizeMode_Normal;
@@ -81,17 +87,23 @@ struct nsWindow {
   void Invalidate(LayoutDeviceIntRect r) {
     ++invalidations; assert(r.width==mBounds.width && r.height==mBounds.height);
   }
-  void UpdateNativeSizeConstraints();void OnNativeResize();
+  void UpdateNativeSizeConstraints();
+  void NotifyWindowResized(int32_t aWidth, int32_t aHeight);
+  void OnNativeResize();
   bool ReallocateSurface(WindowSurfaceMorphOS* aPrepared=nullptr);
 };
+void Listener::WindowResized(nsWindow* w,int wd,int ht) {
+  ++calls;width=wd;height=ht;
+  if (destroyOnResize) w->mIsDestroyed=true;
+}
 '''
 checks = r'''
 int main() {
   assert(NativeSizeLimit(0)==1 && NativeSizeLimit(28)==28);
   assert(NativeSizeLimit(INT32_MAX)==32767);
   assert(NativeSizeLimit(-10)==1);
-  nsWindow widget;Window native;LayerManager manager;Listener listener;int screen;
-  widget.mWindow=&native;widget.mWidgetListener=&listener;widget.mScreen=&screen;
+  nsWindow widget;Window native;LayerManager manager;Listener listener, attached;int screen;
+  widget.mWindow=&native;widget.mWidgetListener=&listener;widget.mAttachedWidgetListener=&attached;widget.mScreen=&screen;
   assert(widget.mSurface.Allocate(&screen,900,700) && allocations==1);
   widget.constraints.mMinSize={320,200};widget.constraints.mMaxSize={1024,768};
   widget.UpdateNativeSizeConstraints();
@@ -109,14 +121,16 @@ int main() {
   assert(destroys==1 && !widget.mLayerManager && allocations==2 && frees==1);
   assert(widget.mSurface.Width()==800 && widget.mSurface.Height()==600);
   assert(listener.calls==1 && listener.width==800 && listener.height==600);
+  assert(attached.calls==1 && attached.width==800 && attached.height==600);
   assert(widget.mDirtyRegion.clears==1 && widget.invalidations==1);
   widget.mLayerManager=&manager;widget.OnNativeResize();
   assert(destroys==1 && widget.mLayerManager==&manager);
-  assert(allocations==2 && listener.calls==1);
+  assert(allocations==2 && listener.calls==1 && attached.calls==1);
   native.Width=1004;native.Height=778;widget.OnNativeResize();
   assert(destroys==2 && widget.mSurface.Width()==1000 && widget.mSurface.Height()==750);
   assert(allocations==3 && frees==2 && overlayDetaches==2);
-  assert(listener.calls==2 && widget.invalidations==2);
+  assert(listener.calls==2 && attached.calls==2 && attached.width==1000 && attached.height==750);
+  assert(widget.invalidations==2);
   // Out of memory: the live buffer, layers and plane stay as they were.
   widget.mLayerManager=&manager;failAllocate=true;widget.mBounds.width=1200;
   assert(!widget.ReallocateSurface());failAllocate=false;
@@ -124,6 +138,11 @@ int main() {
   assert(destroys==2 && frees==2 && overlayDetaches==2);
   widget.mBounds.width=0;assert(!widget.ReallocateSurface());
   assert(destroys==3 && !widget.mLayerManager && frees==3 && !widget.mSurface.IsValid());
+  // Destroy during mWidgetListener->WindowResized must skip mAttachedWidgetListener and Invalidate.
+  listener.destroyOnResize=true;
+  native.Width=1104;native.Height=828;widget.OnNativeResize();
+  assert(listener.calls==3 && attached.calls==2 && widget.invalidations==2);
+  widget.mIsDestroyed=false;listener.destroyOnResize=false;
   widget.mWindow=nullptr;int calls=limitCalls;widget.OnNativeResize();
   assert(limitCalls==calls);
 }

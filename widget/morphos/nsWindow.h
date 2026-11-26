@@ -207,6 +207,7 @@ private:
   void RemoveAppIconResources();
   void RegisterAppWindow();
   void UnregisterAppWindow();
+  void NotifyWindowResized(int32_t aWidth, int32_t aHeight);
   void OnNativeResize();
   void UpdateNativeSizeConstraints();
   // Returns false when a buffer of the new size could not be allocated; the

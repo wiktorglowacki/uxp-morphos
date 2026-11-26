@@ -1441,11 +1441,11 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
     mDirtyRegion.SetEmpty();
   }
 
-  if (mWidgetListener && (sizeChanged || posChanged)) {
-    mWidgetListener->WindowResized(this, width, height);
+  if (sizeChanged || posChanged) {
+    NotifyWindowResized(width, height);
   }
 
-  if (aRepaint) {
+  if (!mIsDestroyed && aRepaint) {
     Invalidate(LayoutDeviceIntRect(0, 0, width, height));
   }
 
@@ -1894,8 +1894,8 @@ nsWindow::SwapFullscreenWindow(struct Window* aNewWin, bool aFullScreen,
       (oldBounds.x != mBounds.x || oldBounds.y != mBounds.y)) {
     mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
   }
-  if (!mIsDestroyed && mWidgetListener) {
-    mWidgetListener->WindowResized(this, mBounds.width, mBounds.height);
+  if (!mIsDestroyed) {
+    NotifyWindowResized(mBounds.width, mBounds.height);
   }
   if (!mIsDestroyed) {
     Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
@@ -2885,6 +2885,18 @@ nsWindow::DispatchWheel(struct IntuiMessage* aMessage)
 }
 
 void
+nsWindow::NotifyWindowResized(int32_t aWidth, int32_t aHeight)
+{
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+  if (mWidgetListener) {
+    mWidgetListener->WindowResized(this, aWidth, aHeight);
+  }
+  if (!mIsDestroyed && mAttachedWidgetListener) {
+    mAttachedWidgetListener->WindowResized(this, aWidth, aHeight);
+  }
+}
+
+void
 nsWindow::OnNativeResize()
 {
   if (!mWindow) {
@@ -2915,11 +2927,11 @@ nsWindow::OnNativeResize()
 
   // Open question 7: Intuition may resize the window once after creation;
   // this notification is also what makes Gecko reflow to the final size.
-  if (mWidgetListener) {
-    mWidgetListener->WindowResized(this, width, height);
-  }
+  NotifyWindowResized(width, height);
 
-  Invalidate(LayoutDeviceIntRect(0, 0, width, height));
+  if (!mIsDestroyed) {
+    Invalidate(LayoutDeviceIntRect(0, 0, width, height));
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -3834,13 +3846,25 @@ nsWindow::OnIDCMPMessage(struct IntuiMessage* aMessage)
       break;
 
     case IDCMP_CHANGEWINDOW: {
-      // Also sent for a depth change (WindowToFront on a shown popup): only a
-      // real move is reported.  Still check zoom/maximize state even when the
-      // top-left origin stayed fixed.
-      int32_t x = mWindow->LeftEdge + mWindow->BorderLeft;
-      int32_t y = mWindow->TopEdge + mWindow->BorderTop;
-      UpdateSizeModeFromNative();
-      if (x != mBounds.x || y != mBounds.y) {
+      // Also sent for a depth change (WindowToFront on a shown popup): only
+      // real size/position changes are reported.  Intuition can deliver a
+      // resize on IDCMP_CHANGEWINDOW before or without IDCMP_NEWSIZE, so run
+      // OnNativeResize() whenever client dimensions changed (it is idempotent
+      // if IDCMP_NEWSIZE follows immediately).
+      const int32_t oldX = mBounds.x;
+      const int32_t oldY = mBounds.y;
+      const int32_t x = mWindow->LeftEdge + mWindow->BorderLeft;
+      const int32_t y = mWindow->TopEdge + mWindow->BorderTop;
+      const int32_t width = std::max<int32_t>(
+        mWindow->Width - mWindow->BorderLeft - mWindow->BorderRight, 0);
+      const int32_t height = std::max<int32_t>(
+        mWindow->Height - mWindow->BorderTop - mWindow->BorderBottom, 0);
+      if (width != mBounds.width || height != mBounds.height) {
+        OnNativeResize();
+      } else {
+        UpdateSizeModeFromNative();
+      }
+      if (!mIsDestroyed && (x != oldX || y != oldY)) {
         mBounds.x = x;
         mBounds.y = y;
         if (mWindowType == eWindowType_toplevel &&
