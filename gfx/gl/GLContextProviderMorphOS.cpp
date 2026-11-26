@@ -2280,14 +2280,62 @@ Attached(TinyGLShim* s, GLenum aAttachment, GLenum aTarget, GLuint aName)
     }
 }
 
+static bool
+IsCubeFaceTarget(GLenum aTarget)
+{
+    return aTarget >= LOCAL_GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+           aTarget <= LOCAL_GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+}
+
 static void GLAPIENTRY
 FramebufferTexture2DMorphOS(GLenum aTarget, GLenum aAttachment, GLenum aTexTarget,
                             GLuint aTexture, GLint aLevel)
 {
     CallLine("glFramebufferTexture2D(%#x, %#x, %u)", (unsigned)aAttachment,
              (unsigned)aTexTarget, (unsigned)aTexture);
+    // TinyGL does not support cube-map faces as FBO attachments; forwarding
+    // them leaves broken FBO state that can hang the GPU on subsequent draws.
+    if (aTexture != 0 && IsCubeFaceTarget(aTexTarget)) {
+        static bool sLogged;
+        if (!sLogged) {
+            sLogged = true;
+            MorphOSTraceFile(kLog, "webgl: cube-map FBO attachments are unsupported by TinyGL "
+                             "(returning FRAMEBUFFER_UNSUPPORTED)");
+        }
+        if (TinyGLShim* s = sShim) {
+            s->clearNonZero = false;
+            if (s->drawFB) {
+                TinyGLShim::FBAttachments& fb = s->fbAttach[s->drawFB];
+                if (aAttachment == LOCAL_GL_COLOR_ATTACHMENT0) {
+                    fb.color = { aTexTarget, aTexture };
+                }
+                if (aAttachment == LOCAL_GL_DEPTH_ATTACHMENT ||
+                    aAttachment == LOCAL_GL_DEPTH_STENCIL_ATTACHMENT) {
+                    fb.depth = { aTexTarget, aTexture };
+                }
+            }
+        }
+        return;
+    }
     sFramebufferTexture2D(aTarget, aAttachment, aTexTarget, aTexture, aLevel);
     Attached(sShim, aAttachment, aTexTarget, aTexture);
+}
+
+static GLenum GLAPIENTRY
+CheckFramebufferStatusMorphOS(GLenum aTarget)
+{
+    if (TinyGLShim* s = sShim) {
+        const auto fb = s->drawFB ? s->fbAttach.find(s->drawFB) : s->fbAttach.end();
+        if (fb != s->fbAttach.end()) {
+            const auto isCube = [](const TinyGLShim::Attachment& aAt) {
+                return aAt.name != 0 && IsCubeFaceTarget(aAt.target);
+            };
+            if (isCube(fb->second.color) || isCube(fb->second.depth)) {
+                return LOCAL_GL_FRAMEBUFFER_UNSUPPORTED;
+            }
+        }
+    }
+    return sCheckFramebufferStatus(aTarget);
 }
 
 // No stencil attachment reaches TinyGL. Without packed depth-stencil Gecko
@@ -2330,6 +2378,9 @@ static void
 Respecified(TinyGLShim& s, GLenum aTarget, GLuint aName)
 {
     s.clearNonZero = false;  // new storage: the cleared pixels may be gone
+    if (IsCubeFaceTarget(aTarget)) {
+        return;
+    }
     const auto fb = s.drawFB ? s.fbAttach.find(s.drawFB) : s.fbAttach.end();
     bool again = false;
     if (fb != s.fbAttach.end()) {
@@ -2686,7 +2737,7 @@ TexImage2DMorphOS(GLenum aTarget, GLint aLevel, GLint aInternalFormat, GLsizei a
     // glTexImage2D; Respecified binds, attaches and refreshes it afterwards.
     TinyGLShim* s = sShim;
     bool unbind = false;
-    if (s && aLevel == 0 && s->drawFB) {
+    if (s && aLevel == 0 && s->drawFB && !IsCubeFaceTarget(aTarget)) {
         const GLuint name = DefinedTexture(*s, aTarget);
         const auto fb = s->fbAttach.find(s->drawFB);
         unbind = name && fb != s->fbAttach.end() &&
@@ -3420,18 +3471,23 @@ RunDraw(TinyGLShim& s, TracedCall& aTraced, uint64_t aVertices, uint64_t aUpper,
 }
 
 // The vertices (indices) per chunk of a draw split by
-// morphos.webgl.max-vertices-per-draw, whole primitives; aCount when the draw
-// is not split (pref off, small enough, or a strip, loop or fan, which cannot
-// be cut without repeating vertices).
+// morphos.webgl.max-vertices-per-draw or TinyGL's 16-bit DRAW_VBUF_2 count
+// limit (!sWideIndices), whole primitives; aCount when the draw is not split
+// (limit off, small enough, or a strip, loop or fan, which cannot be cut
+// without repeating vertices).
 static GLsizei
 ChunkSize(GLenum aMode, GLsizei aCount)
 {
     const GLsizei per = aMode == LOCAL_GL_TRIANGLES ? 3 : aMode == LOCAL_GL_LINES ? 2
                       : aMode == LOCAL_GL_POINTS ? 1 : 0;
-    if (!sMaxVerticesPerDraw || !per || aCount <= 0 || uint32_t(aCount) <= sMaxVerticesPerDraw) {
+    uint32_t limit = sMaxVerticesPerDraw;
+    if (!sWideIndices) {
+        limit = limit ? std::min<uint32_t>(limit, 65535u) : 65535u;
+    }
+    if (!limit || !per || aCount <= 0 || uint32_t(aCount) <= limit) {
         return aCount;
     }
-    return std::max<GLsizei>(per, GLsizei(sMaxVerticesPerDraw) / per * per);
+    return std::max<GLsizei>(per, GLsizei(limit) / per * per);
 }
 
 static void GLAPIENTRY
@@ -4913,6 +4969,8 @@ LookupTinyGL(const char* aName)
         WRAP("glBindFramebufferEXT", BindFramebufferMorphOS),
         WRAP("glFramebufferTexture2D", FramebufferTexture2DMorphOS),
         WRAP("glFramebufferTexture2DEXT", FramebufferTexture2DMorphOS),
+        WRAP("glCheckFramebufferStatus", CheckFramebufferStatusMorphOS),
+        WRAP("glCheckFramebufferStatusEXT", CheckFramebufferStatusMorphOS),
         WRAP("glFramebufferRenderbuffer", FramebufferRenderbufferMorphOS),
         WRAP("glFramebufferRenderbufferEXT", FramebufferRenderbufferMorphOS),
         WRAP("glBindRenderbuffer", BindRenderbufferMorphOS),
