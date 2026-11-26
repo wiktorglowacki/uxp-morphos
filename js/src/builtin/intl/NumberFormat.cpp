@@ -114,6 +114,7 @@ NumberFormat(JSContext* cx, const CallArgs& args, bool construct)
 
     numberFormat->setReservedSlot(NumberFormatObject::INTERNALS_SLOT, NullValue());
     numberFormat->setReservedSlot(NumberFormatObject::UNUMBER_FORMAT_SLOT, PrivateValue(nullptr));
+    numberFormat->setReservedSlot(NumberFormatObject::UNUMBER_FORMATTER_SLOT, PrivateValue(nullptr));
 
     RootedValue thisValue(cx, construct ? ObjectValue(*numberFormat) : args.thisv());
     RootedValue locales(cx, args.get(0));
@@ -151,6 +152,10 @@ js::NumberFormatObject::finalize(FreeOp* fop, JSObject* obj)
     const Value& slot = obj->as<NumberFormatObject>().getReservedSlot(NumberFormatObject::UNUMBER_FORMAT_SLOT);
     if (UNumberFormat* nf = static_cast<UNumberFormat*>(slot.toPrivate()))
         unum_close(nf);
+
+    const Value& fmtSlot = obj->as<NumberFormatObject>().getReservedSlot(NumberFormatObject::UNUMBER_FORMATTER_SLOT);
+    if (UNumberFormatter* nf = static_cast<UNumberFormatter*>(fmtSlot.toPrivate()))
+        unumf_close(nf);
 }
 
 JSObject*
@@ -233,24 +238,15 @@ js::intl_numberingSystem(JSContext* cx, unsigned argc, Value* vp)
     return true;
 }
 
-/**
- * Returns a new UNumberFormat with the locale and number formatting options
- * of the given NumberFormat.
- */
-static UNumberFormat*
-NewUNumberFormat(JSContext* cx, Handle<NumberFormatObject*> numberFormat)
+static UniqueChars
+GetNumberFormatLocale(JSContext* cx, HandleObject internals)
 {
     RootedValue value(cx);
-
-    RootedObject internals(cx, intl::GetInternalsObject(cx, numberFormat));
-    if (!internals)
-       return nullptr;
 
     if (!GetProperty(cx, internals, internals, cx->names().locale, &value))
         return nullptr;
 
-    // ICU expects numberingSystem as a Unicode locale extensions on locale.
-
+    // ICU expects numberingSystem as a Unicode locale extension on locale.
     intl::LanguageTag tag(cx);
     {
         JSLinearString* locale = value.toString()->ensureLinear(cx);
@@ -282,7 +278,19 @@ NewUNumberFormat(JSContext* cx, Handle<NumberFormatObject*> numberFormat)
     if (!intl::ApplyUnicodeExtensionToTag(cx, tag, keywords))
         return nullptr;
 
-    UniqueChars locale = tag.toStringZ(cx);
+    return tag.toStringZ(cx);
+}
+
+/**
+ * Returns a new UNumberFormat with the locale and number formatting options
+ * of the given NumberFormat.
+ */
+static UNumberFormat*
+NewUNumberFormat(JSContext* cx, HandleObject internals)
+{
+    RootedValue value(cx);
+
+    UniqueChars locale = GetNumberFormatLocale(cx, internals);
     if (!locale)
         return nullptr;
 
@@ -402,6 +410,138 @@ NewUNumberFormat(JSContext* cx, Handle<NumberFormatObject*> numberFormat)
     return toClose.forget();
 }
 
+static bool
+AppendSkeletonASCII(Vector<char16_t, 128>& buf, const char* s)
+{
+    for (; *s; ++s) {
+        if (!buf.append(static_cast<char16_t>(static_cast<unsigned char>(*s))))
+            return false;
+    }
+    return true;
+}
+
+static bool
+AppendSkeletonRepeat(Vector<char16_t, 128>& buf, char16_t ch, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!buf.append(ch))
+            return false;
+    }
+    return true;
+}
+
+static UNumberFormatter*
+NewUNumberFormatter(JSContext* cx, HandleObject internals)
+{
+    UniqueChars locale = GetNumberFormatLocale(cx, internals);
+    if (!locale)
+        return nullptr;
+
+    RootedValue value(cx);
+
+    if (!GetProperty(cx, internals, internals, cx->names().unit, &value))
+        return nullptr;
+    JSAutoByteString unit(cx, value.toString());
+    if (!unit)
+        return nullptr;
+
+    if (!GetProperty(cx, internals, internals, cx->names().unitDisplay, &value))
+        return nullptr;
+    JSAutoByteString unitDisplay(cx, value.toString());
+    if (!unitDisplay)
+        return nullptr;
+
+    uint32_t uMinimumIntegerDigits = 1;
+    uint32_t uMinimumFractionDigits = 0;
+    uint32_t uMaximumFractionDigits = 3;
+    int32_t uMinimumSignificantDigits = -1;
+    int32_t uMaximumSignificantDigits = -1;
+
+    RootedId id(cx, NameToId(cx->names().minimumSignificantDigits));
+    bool hasP;
+    if (!HasProperty(cx, internals, id, &hasP))
+        return nullptr;
+    if (hasP) {
+        if (!GetProperty(cx, internals, internals, cx->names().minimumSignificantDigits, &value))
+            return nullptr;
+        uMinimumSignificantDigits = value.toInt32();
+        if (!GetProperty(cx, internals, internals, cx->names().maximumSignificantDigits, &value))
+            return nullptr;
+        uMaximumSignificantDigits = value.toInt32();
+    } else {
+        if (!GetProperty(cx, internals, internals, cx->names().minimumFractionDigits, &value))
+            return nullptr;
+        uMinimumFractionDigits = AssertedCast<uint32_t>(value.toInt32());
+        if (!GetProperty(cx, internals, internals, cx->names().maximumFractionDigits, &value))
+            return nullptr;
+        uMaximumFractionDigits = AssertedCast<uint32_t>(value.toInt32());
+    }
+
+    if (!GetProperty(cx, internals, internals, cx->names().minimumIntegerDigits, &value))
+        return nullptr;
+    uMinimumIntegerDigits = AssertedCast<uint32_t>(value.toInt32());
+
+    if (!GetProperty(cx, internals, internals, cx->names().useGrouping, &value))
+        return nullptr;
+    bool uUseGrouping = value.toBoolean();
+
+    Vector<char16_t, 128> skeleton(cx);
+    if (!AppendSkeletonASCII(skeleton, "unit/") ||
+        !AppendSkeletonASCII(skeleton, unit.ptr()))
+        return nullptr;
+
+    const char* widthStem;
+    if (StringsAreEqual(unitDisplay, "narrow")) {
+        widthStem = " unit-width-narrow";
+    } else if (StringsAreEqual(unitDisplay, "long")) {
+        widthStem = " unit-width-full-name";
+    } else {
+        MOZ_ASSERT(StringsAreEqual(unitDisplay, "short"));
+        widthStem = " unit-width-short";
+    }
+    if (!AppendSkeletonASCII(skeleton, widthStem))
+        return nullptr;
+
+    if (!skeleton.append(u' '))
+        return nullptr;
+    if (uMinimumSignificantDigits != -1) {
+        if (!AppendSkeletonRepeat(skeleton, u'@', AssertedCast<uint32_t>(uMinimumSignificantDigits)) ||
+            !AppendSkeletonRepeat(skeleton, u'#',
+                                  AssertedCast<uint32_t>(uMaximumSignificantDigits - uMinimumSignificantDigits)))
+            return nullptr;
+    } else if (uMinimumFractionDigits == 0 && uMaximumFractionDigits == 0) {
+        if (!AppendSkeletonASCII(skeleton, "precision-integer"))
+            return nullptr;
+    } else {
+        if (!skeleton.append(u'.') ||
+            !AppendSkeletonRepeat(skeleton, u'0', uMinimumFractionDigits) ||
+            !AppendSkeletonRepeat(skeleton, u'#', uMaximumFractionDigits - uMinimumFractionDigits))
+            return nullptr;
+    }
+
+    if (!skeleton.append(u' ') ||
+        !AppendSkeletonRepeat(skeleton, u'0', uMinimumIntegerDigits))
+        return nullptr;
+
+    if (!uUseGrouping && !AppendSkeletonASCII(skeleton, " group-off"))
+        return nullptr;
+
+    if (!AppendSkeletonASCII(skeleton, " rounding-mode-half-up"))
+        return nullptr;
+
+    UErrorCode status = U_ZERO_ERROR;
+    UNumberFormatter* nf =
+        unumf_openForSkeletonAndLocale(Char16ToUChar(skeleton.begin()),
+                                       AssertedCast<int32_t>(skeleton.length()),
+                                       IcuLocale(locale.get()), &status);
+    ScopedICUObject<UNumberFormatter, unumf_close> toClose(nf);
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return nullptr;
+    }
+    return toClose.forget();
+}
+
 static JSString*
 PartitionNumberPattern(JSContext* cx, UNumberFormat* nf, HandleValue x,
                        UFieldPositionIterator* fpositer)
@@ -458,7 +598,7 @@ js::FormatNumeric(JSContext* cx, UNumberFormat* nf, HandleValue x, MutableHandle
 using FieldType = ImmutablePropertyNamePtr JSAtomState::*;
 
 static FieldType
-GetFieldTypeForNumberField(UNumberFormatFields fieldName, HandleValue x)
+GetFieldTypeForNumberField(UNumberFormatFields fieldName, HandleValue x, bool isUnitStyle = false)
 {
     // See intl/icu/source/i18n/unicode/unum.h for a detailed field list.  This
     // list is deliberately exhaustive: cases might have to be added/removed if
@@ -502,7 +642,8 @@ GetFieldTypeForNumberField(UNumberFormatFields fieldName, HandleValue x)
       }
 
       case UNUM_PERCENT_FIELD:
-        return &JSAtomState::percentSign;
+        // ICU uses the percent pattern for short/narrow unit:"percent"; ECMA-402 maps it to "unit".
+        return isUnitStyle ? &JSAtomState::unit : &JSAtomState::percentSign;
 
       case UNUM_CURRENCY_FIELD:
         return &JSAtomState::currency;
@@ -522,15 +663,16 @@ GetFieldTypeForNumberField(UNumberFormatFields fieldName, HandleValue x)
         break;
 
       case UNUM_MEASURE_UNIT_FIELD:
-        MOZ_ASSERT_UNREACHABLE("unexpected measure unit field found, even though "
-                               "we don't use any user-defined patterns that "
-                               "would require a measure unit field");
-        break;
+        return &JSAtomState::unit;
 
       case UNUM_COMPACT_FIELD:
         MOZ_ASSERT_UNREACHABLE("unexpected compact field found, even though "
                                "we don't use any user-defined patterns that "
                                "would require a compact number notation");
+        break;
+
+      case UNUM_APPROXIMATELY_SIGN_FIELD:
+        MOZ_ASSERT_UNREACHABLE("unexpected approximately sign field");
         break;
 
       case UNUM_FIELD_COUNT:
@@ -544,67 +686,37 @@ GetFieldTypeForNumberField(UNumberFormatFields fieldName, HandleValue x)
     return nullptr;
 }
 
-static bool
-FormatNumericToParts(JSContext* cx, UNumberFormat* nf, HandleValue x, MutableHandleValue result)
+struct NumberFormatField
 {
-    UErrorCode status = U_ZERO_ERROR;
+    uint32_t begin;
+    uint32_t end;
+    FieldType type;
 
-    UFieldPositionIterator* fpositer = ufieldpositer_open(&status);
-    if (U_FAILURE(status)) {
-        intl::ReportInternalError(cx);
-        return false;
-    }
+    NumberFormatField() = default;
 
-    MOZ_ASSERT(fpositer);
-    ScopedICUObject<UFieldPositionIterator, ufieldpositer_close> toClose(fpositer);
+    NumberFormatField(uint32_t begin, uint32_t end, FieldType type)
+      : begin(begin), end(end), type(type)
+    {}
+};
 
-    RootedString overallResult(cx, PartitionNumberPattern(cx, nf, x, fpositer));
-    if (!overallResult)
-        return false;
+using NumberFormatFieldsVector = Vector<NumberFormatField, 16>;
 
+static bool
+BuildPartsFromFields(JSContext* cx, HandleString overallResult,
+                     NumberFormatFieldsVector& fields, MutableHandleValue result)
+{
     RootedArrayObject partsArray(cx, NewDenseEmptyArray(cx));
     if (!partsArray)
         return false;
 
-    // First, vacuum up fields in the overall formatted string.
-
-    struct Field
-    {
-        uint32_t begin;
-        uint32_t end;
-        FieldType type;
-
-        // Needed for vector-resizing scratch space.
-        Field() = default;
-
-        Field(uint32_t begin, uint32_t end, FieldType type)
-          : begin(begin), end(end), type(type)
-        {}
-    };
-
-    using FieldsVector = Vector<Field, 16>;
-    FieldsVector fields(cx);
-
-    int32_t fieldInt, beginIndexInt, endIndexInt;
-    while ((fieldInt = ufieldpositer_next(fpositer, &beginIndexInt, &endIndexInt)) >= 0) {
-        MOZ_ASSERT(beginIndexInt >= 0);
-        MOZ_ASSERT(endIndexInt >= 0);
-        MOZ_ASSERT(beginIndexInt < endIndexInt,
-                   "erm, aren't fields always non-empty?");
-
-        FieldType type = GetFieldTypeForNumberField(UNumberFormatFields(fieldInt), x);
-        if (!fields.emplaceBack(uint32_t(beginIndexInt), uint32_t(endIndexInt), type))
-            return false;
-    }
-
-    // Second, merge sort the fields vector.  Expand the vector to have scratch
+    // Merge sort the fields vector. Expand the vector to have scratch
     // space for performing the sort.
     size_t fieldsLen = fields.length();
     if (!fields.resizeUninitialized(fieldsLen * 2))
         return false;
 
     MOZ_ALWAYS_TRUE(MergeSort(fields.begin(), fieldsLen, fields.begin() + fieldsLen,
-                              [](const Field& left, const Field& right,
+                              [](const NumberFormatField& left, const NumberFormatField& right,
                                  bool* lessOrEqual)
                               {
                                   // Sort first by begin index, then to place
@@ -676,7 +788,7 @@ FormatNumericToParts(JSContext* cx, UNumberFormat* nf, HandleValue x, MutableHan
     class PartGenerator
     {
         // The fields in order from start to end, then least to most nested.
-        const FieldsVector& fields;
+        const NumberFormatFieldsVector& fields;
 
         // Index of the current field, in |fields|, being considered to
         // determine part boundaries.  |lastEnd <= fields[index].begin| is an
@@ -725,7 +837,7 @@ FormatNumericToParts(JSContext* cx, UNumberFormat* nf, HandleValue x, MutableHan
             }
 
             // Otherwise we still have a field to process.
-            const Field* current = &fields[index];
+            const NumberFormatField* current = &fields[index];
             MOZ_ASSERT(lastEnd <= current->begin);
             MOZ_ASSERT(current->begin < current->end);
 
@@ -751,7 +863,7 @@ FormatNumericToParts(JSContext* cx, UNumberFormat* nf, HandleValue x, MutableHan
 
             // Otherwise, the part spans a prefix of the current field.  Find
             // the most-nested field containing that prefix.
-            const Field* next;
+            const NumberFormatField* next;
             do {
                 current = &fields[index];
 
@@ -794,7 +906,7 @@ FormatNumericToParts(JSContext* cx, UNumberFormat* nf, HandleValue x, MutableHan
         }
 
       public:
-        PartGenerator(JSContext* cx, const FieldsVector& vec, uint32_t limit)
+        PartGenerator(JSContext* cx, const NumberFormatFieldsVector& vec, uint32_t limit)
           : fields(vec), index(0), lastEnd(0), limit(limit), enclosingFields(cx)
         {}
 
@@ -868,6 +980,144 @@ FormatNumericToParts(JSContext* cx, UNumberFormat* nf, HandleValue x, MutableHan
     return true;
 }
 
+static bool
+FormatNumericToParts(JSContext* cx, UNumberFormat* nf, HandleValue x, MutableHandleValue result)
+{
+    UErrorCode status = U_ZERO_ERROR;
+
+    UFieldPositionIterator* fpositer = ufieldpositer_open(&status);
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return false;
+    }
+
+    MOZ_ASSERT(fpositer);
+    ScopedICUObject<UFieldPositionIterator, ufieldpositer_close> toClose(fpositer);
+
+    RootedString overallResult(cx, PartitionNumberPattern(cx, nf, x, fpositer));
+    if (!overallResult)
+        return false;
+
+    NumberFormatFieldsVector fields(cx);
+
+    int32_t fieldInt, beginIndexInt, endIndexInt;
+    while ((fieldInt = ufieldpositer_next(fpositer, &beginIndexInt, &endIndexInt)) >= 0) {
+        MOZ_ASSERT(beginIndexInt >= 0);
+        MOZ_ASSERT(endIndexInt >= 0);
+        MOZ_ASSERT(beginIndexInt < endIndexInt,
+                   "erm, aren't fields always non-empty?");
+
+        FieldType type = GetFieldTypeForNumberField(UNumberFormatFields(fieldInt), x);
+        if (!fields.emplaceBack(uint32_t(beginIndexInt), uint32_t(endIndexInt), type))
+            return false;
+    }
+
+    return BuildPartsFromFields(cx, overallResult, fields, result);
+}
+
+static bool
+FormatNumericWithFormatter(JSContext* cx, UNumberFormatter* nf, HandleValue x,
+                           bool formatToParts, MutableHandleValue result)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    UFormattedNumber* formatted = unumf_openResult(&status);
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return false;
+    }
+    ScopedICUObject<UFormattedNumber, unumf_closeResult> toClose(formatted);
+
+    if (x.isNumber()) {
+        unumf_formatDouble(nf, x.toNumber(), formatted, &status);
+    } else if (x.isBigInt()) {
+        RootedBigInt bi(cx, x.toBigInt());
+        int64_t num;
+        if (BigInt::isInt64(bi, &num)) {
+            unumf_formatInt(nf, num, formatted, &status);
+        } else {
+            JSLinearString* str = BigInt::toString(cx, bi, 10);
+            if (!str)
+                return false;
+            MOZ_ASSERT(str->hasLatin1Chars());
+
+            JS::AutoCheckCannotGC noGC(cx);
+            const char* latinchars = reinterpret_cast<const char*>(str->latin1Chars(noGC));
+            unumf_formatDecimal(nf, latinchars, AssertedCast<int32_t>(str->length()),
+                                formatted, &status);
+        }
+    } else {
+        MOZ_ASSERT_UNREACHABLE("expected number or BigInt");
+        return false;
+    }
+
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return false;
+    }
+
+    const UFormattedValue* fmtval = unumf_resultAsValue(formatted, &status);
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return false;
+    }
+
+    int32_t length = 0;
+    const UChar* chars = ufmtval_getString(fmtval, &length, &status);
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return false;
+    }
+
+    RootedString overallResult(cx, NewStringCopyN<CanGC>(cx, UCharToChar16(chars),
+                                                         AssertedCast<size_t>(length)));
+    if (!overallResult)
+        return false;
+
+    if (!formatToParts) {
+        result.setString(overallResult);
+        return true;
+    }
+
+    UConstrainedFieldPosition* ucfpos = ucfpos_open(&status);
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return false;
+    }
+    ScopedICUObject<UConstrainedFieldPosition, ucfpos_close> closeFpos(ucfpos);
+
+    ucfpos_constrainCategory(ucfpos, UFIELD_CATEGORY_NUMBER, &status);
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return false;
+    }
+
+    NumberFormatFieldsVector fields(cx);
+    while (ufmtval_nextPosition(fmtval, ucfpos, &status)) {
+        int32_t fieldInt = ucfpos_getField(ucfpos, &status);
+        int32_t beginIndexInt = 0;
+        int32_t endIndexInt = 0;
+        ucfpos_getIndexes(ucfpos, &beginIndexInt, &endIndexInt, &status);
+        if (U_FAILURE(status)) {
+            intl::ReportInternalError(cx);
+            return false;
+        }
+
+        if (beginIndexInt >= endIndexInt)
+            continue;
+
+        FieldType type = GetFieldTypeForNumberField(UNumberFormatFields(fieldInt), x,
+                                                    /* isUnitStyle = */ true);
+        if (!fields.emplaceBack(uint32_t(beginIndexInt), uint32_t(endIndexInt), type))
+            return false;
+    }
+    if (U_FAILURE(status)) {
+        intl::ReportInternalError(cx);
+        return false;
+    }
+
+    return BuildPartsFromFields(cx, overallResult, fields, result);
+}
+
 bool
 js::intl_FormatNumber(JSContext* cx, unsigned argc, Value* vp)
 {
@@ -879,20 +1129,42 @@ js::intl_FormatNumber(JSContext* cx, unsigned argc, Value* vp)
 
     Rooted<NumberFormatObject*> numberFormat(cx, &args[0].toObject().as<NumberFormatObject>());
 
-    // Obtain a cached UNumberFormat object.
-    void* priv =
-        numberFormat->getReservedSlot(NumberFormatObject::UNUMBER_FORMAT_SLOT).toPrivate();
-    UNumberFormat* nf = static_cast<UNumberFormat*>(priv);
-    if (!nf) {
-        nf = NewUNumberFormat(cx, numberFormat);
-        if (!nf)
-            return false;
-        numberFormat->setReservedSlot(NumberFormatObject::UNUMBER_FORMAT_SLOT, PrivateValue(nf));
+    if (void* priv = numberFormat->getReservedSlot(NumberFormatObject::UNUMBER_FORMATTER_SLOT).toPrivate()) {
+        return FormatNumericWithFormatter(cx, static_cast<UNumberFormatter*>(priv),
+                                          args.get(1), args[2].toBoolean(), args.rval());
+    }
+    if (void* priv = numberFormat->getReservedSlot(NumberFormatObject::UNUMBER_FORMAT_SLOT).toPrivate()) {
+        UNumberFormat* nf = static_cast<UNumberFormat*>(priv);
+        if (args[2].toBoolean())
+            return FormatNumericToParts(cx, nf, args.get(1), args.rval());
+        return FormatNumeric(cx, nf, args.get(1), args.rval());
     }
 
-    // Use the UNumberFormat to actually format the number.
-    if (args[2].toBoolean()) {
-        return FormatNumericToParts(cx, nf, args.get(1), args.rval());
+    RootedObject internals(cx, intl::GetInternalsObject(cx, numberFormat));
+    if (!internals)
+        return false;
+
+    RootedValue styleVal(cx);
+    if (!GetProperty(cx, internals, internals, cx->names().style, &styleVal))
+        return false;
+    JSAutoByteString style(cx, styleVal.toString());
+    if (!style)
+        return false;
+
+    if (StringsAreEqual(style, "unit")) {
+        UNumberFormatter* nf = NewUNumberFormatter(cx, internals);
+        if (!nf)
+            return false;
+        numberFormat->setReservedSlot(NumberFormatObject::UNUMBER_FORMATTER_SLOT, PrivateValue(nf));
+        return FormatNumericWithFormatter(cx, nf, args.get(1), args[2].toBoolean(), args.rval());
     }
+
+    UNumberFormat* nf = NewUNumberFormat(cx, internals);
+    if (!nf)
+        return false;
+    numberFormat->setReservedSlot(NumberFormatObject::UNUMBER_FORMAT_SLOT, PrivateValue(nf));
+
+    if (args[2].toBoolean())
+        return FormatNumericToParts(cx, nf, args.get(1), args.rval());
     return FormatNumeric(cx, nf, args.get(1), args.rval());
 }

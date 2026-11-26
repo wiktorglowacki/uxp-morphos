@@ -450,6 +450,7 @@
     macro(uneval, uneval, "uneval") \
     macro(unicode, unicode, "unicode") \
     macro(unit, unit, "unit") \
+    macro(unitDisplay, unitDisplay, "unitDisplay") \
     macro(uninitialized, uninitialized, "uninitialized") \
     macro(unsized, unsized, "unsized") \
     macro(unwatch, unwatch, "unwatch") \

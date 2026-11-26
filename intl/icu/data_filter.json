@@ -54,10 +54,31 @@
             "filterType": "exclude"
         },
         "unit_tree": {
-            "filterType": "exclude"
+            "excludelist": [
+                "en_US_POSIX"
+            ]
         }
     },
     "resourceFilters": [
+        {
+            "categories": [
+                "unit_tree"
+            ],
+            "rules": [
+                "-/*/acceleration",
+                "-/*/coordinate",
+                "-/*/electric",
+                "-/*/energy",
+                "-/*/force",
+                "-/*/frequency",
+                "-/*/graphics",
+                "-/*/light",
+                "-/*/magnetic",
+                "-/*/power",
+                "-/*/pressure",
+                "-/*/torque"
+            ]
+        },
         {
             "categories": [
                 "zone_tree"
@@ -71,6 +92,7 @@
                 "coll_tree",
                 "curr_tree",
                 "locales_tree",
+                "unit_tree",
                 "zone_tree"
             ],
             "rules": [

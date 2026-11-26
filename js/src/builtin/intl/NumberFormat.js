@@ -51,6 +51,9 @@ function resolveNumberFormatInternals(lazyNumberFormatData) {
     if (s === "currency") {
         internalProps.currency = lazyNumberFormatData.currency;
         internalProps.currencyDisplay = lazyNumberFormatData.currencyDisplay;
+    } else if (s === "unit") {
+        internalProps.unit = lazyNumberFormatData.unit;
+        internalProps.unitDisplay = lazyNumberFormatData.unitDisplay;
     }
 
     // Step 22.
@@ -245,6 +248,76 @@ function IsWellFormedCurrencyCode(currency) {
     return currency.length === 3 && IsASCIIAlphaString(currency);
 }
 
+var sanctionedSimpleUnits = {
+    acre: true,
+    bit: true,
+    byte: true,
+    celsius: true,
+    centimeter: true,
+    day: true,
+    degree: true,
+    fahrenheit: true,
+    "fluid-ounce": true,
+    foot: true,
+    gallon: true,
+    gigabit: true,
+    gigabyte: true,
+    gram: true,
+    hectare: true,
+    hour: true,
+    inch: true,
+    kilobit: true,
+    kilobyte: true,
+    kilogram: true,
+    kilometer: true,
+    liter: true,
+    megabit: true,
+    megabyte: true,
+    meter: true,
+    microsecond: true,
+    mile: true,
+    "mile-scandinavian": true,
+    milliliter: true,
+    millimeter: true,
+    millisecond: true,
+    minute: true,
+    month: true,
+    nanosecond: true,
+    ounce: true,
+    percent: true,
+    petabyte: true,
+    pound: true,
+    second: true,
+    stone: true,
+    terabit: true,
+    terabyte: true,
+    week: true,
+    yard: true,
+    year: true,
+};
+
+function IsSanctionedSingleUnitIdentifier(unitIdentifier) {
+    assert(typeof unitIdentifier === "string", "unitIdentifier is a string value");
+    return hasOwn(unitIdentifier, sanctionedSimpleUnits);
+}
+
+function IsWellFormedUnitIdentifier(unitIdentifier) {
+    assert(typeof unitIdentifier === "string", "unitIdentifier is a string value");
+    if (IsSanctionedSingleUnitIdentifier(unitIdentifier))
+        return true;
+
+    var pos = callFunction(std_String_indexOf, unitIdentifier, "-per-");
+    if (pos < 0)
+        return false;
+
+    var numerator = Substring(unitIdentifier, 0, pos);
+    var denominatorStart = pos + 5;
+    var denominator = Substring(unitIdentifier, denominatorStart,
+                                unitIdentifier.length - denominatorStart);
+    return IsSanctionedSingleUnitIdentifier(numerator) &&
+           IsSanctionedSingleUnitIdentifier(denominator);
+}
+
 /**
  * Initializes an object as a NumberFormat.
  *
@@ -330,7 +403,7 @@ function InitializeNumberFormat(numberFormat, thisValue, locales, options) {
 
     // Compute formatting options.
     // Step 12.
-    var s = GetOption(options, "style", "string", ["decimal", "percent", "currency"], "decimal");
+    var s = GetOption(options, "style", "string", ["decimal", "percent", "currency", "unit"], "decimal");
     lazyNumberFormatData.style = s;
 
     // Steps 14-17.
@@ -352,6 +425,20 @@ function InitializeNumberFormat(numberFormat, thisValue, locales, options) {
     var cd = GetOption(options, "currencyDisplay", "string", ["code", "symbol", "name"], "symbol");
     if (s === "currency")
         lazyNumberFormatData.currencyDisplay = cd;
+
+    var u = GetOption(options, "unit", "string", undefined, undefined);
+    if (u === undefined) {
+        if (s === "unit")
+            ThrowTypeError(JSMSG_UNDEFINED_UNIT);
+    } else if (!IsWellFormedUnitIdentifier(u)) {
+        ThrowRangeError(JSMSG_INVALID_UNIT_IDENTIFIER, u);
+    }
+
+    var ud = GetOption(options, "unitDisplay", "string", ["short", "narrow", "long"], "short");
+    if (s === "unit") {
+        lazyNumberFormatData.unit = u;
+        lazyNumberFormatData.unitDisplay = ud;
+    }
 
     // Steps 22-25.
     var mnfdDefault, mxfdDefault;
@@ -591,6 +678,16 @@ function Intl_NumberFormat_resolvedOptions() {
     if (hasOwn("currency", internals)) {
         _DefineDataProperty(result, "currency", internals.currency);
         _DefineDataProperty(result, "currencyDisplay", internals.currencyDisplay);
+    }
+
+    assert(hasOwn("unit", internals) === (internals.style === "unit"),
+           "unit is present iff style is 'unit'");
+    assert(hasOwn("unitDisplay", internals) === (internals.style === "unit"),
+           "unitDisplay is present iff style is 'unit'");
+
+    if (hasOwn("unit", internals)) {
+        _DefineDataProperty(result, "unit", internals.unit);
+        _DefineDataProperty(result, "unitDisplay", internals.unitDisplay);
     }
 
     // Min/Max fraction digits are either both present or not present at all.
