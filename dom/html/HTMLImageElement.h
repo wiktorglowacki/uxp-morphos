@@ -197,6 +197,21 @@ public:
     GetEnumAttr(nsGkAtoms::referrerpolicy, EmptyCString().get(), aReferrer);
   }
 
+  enum class Loading : uint8_t {
+    Eager = 0,
+    Lazy = 1
+  };
+  void GetLoading(nsAString& aLoading) const
+  {
+    GetEnumAttr(nsGkAtoms::loading, "eager", aLoading);
+  }
+  void SetLoading(const nsAString& aLoading, ErrorResult& aError)
+  {
+    SetHTMLAttr(nsGkAtoms::loading, aLoading, aError);
+  }
+
+  void OnLazyLoadIntersect();
+
   net::ReferrerPolicy
   GetImageReferrerPolicy() override
   {
@@ -292,7 +307,16 @@ protected:
 
   // Resolve and load the current mResponsiveSelector (responsive mode) or src
   // attr image.
-  nsresult LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad);
+  nsresult LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad,
+                             bool aBypassLazyLoad = false);
+
+  bool IsLazyLoading() const;
+  bool ShouldDeferLoad() const;
+  void DeferImageLoad(bool aNotify);
+  void ObserveLazyLoad();
+  void UnobserveLazyLoad();
+  void CancelLazyLoad(bool aNotify);
+  void LoadDeferredImage();
 
   // True if this string represents a type we would support on <source type>
   static bool SupportedPictureSourceType(const nsAString& aType);
@@ -388,6 +412,8 @@ private:
                             bool aNotify);
 
   bool mInDocResponsiveContent;
+  bool mDeferredLazyLoad;
+  bool mObservingLazyLoad;
   RefPtr<ImageLoadTask> mPendingImageLoadTask;
   nsCOMPtr<nsIPrincipal> mSrcTriggeringPrincipal;
   nsCOMPtr<nsIPrincipal> mSrcsetTriggeringPrincipal;

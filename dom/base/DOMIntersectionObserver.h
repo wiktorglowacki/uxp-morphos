@@ -113,17 +113,33 @@ class DOMIntersectionObserver final : public nsISupports,
   }
 
 public:
+  typedef void (*NativeIntersectionCallback)(
+    const nsTArray<RefPtr<Element>>& aIntersectingTargets);
+
   DOMIntersectionObserver(already_AddRefed<nsPIDOMWindowInner>&& aOwner,
                           mozilla::dom::IntersectionCallback& aCb)
   : mOwner(aOwner)
   , mDocument(mOwner->GetExtantDoc())
   , mCallback(&aCb)
+  , mNativeCallback(nullptr)
+  , mConnected(false)
+  {
+  }
+  DOMIntersectionObserver(nsIDocument* aDocument,
+                          NativeIntersectionCallback aNativeCb)
+  : mDocument(aDocument)
+  , mNativeCallback(aNativeCb)
   , mConnected(false)
   {
   }
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS
   NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS(DOMIntersectionObserver)
   NS_DECLARE_STATIC_IID_ACCESSOR(NS_DOM_INTERSECTION_OBSERVER_IID)
+
+  static already_AddRefed<DOMIntersectionObserver>
+  CreateNative(nsIDocument* aDocument,
+               NativeIntersectionCallback aCallback,
+               float aRootMarginPx);
 
   static already_AddRefed<DOMIntersectionObserver>
   Constructor(const mozilla::dom::GlobalObject& aGlobal,
@@ -178,6 +194,7 @@ protected:
   nsCOMPtr<nsPIDOMWindowInner>                    mOwner;
   RefPtr<nsIDocument>                             mDocument;
   RefPtr<mozilla::dom::IntersectionCallback>      mCallback;
+  NativeIntersectionCallback                      mNativeCallback;
   RefPtr<nsINode>                                 mRoot;
   nsCSSRect                                       mRootMargin;
   nsTArray<double>                                mThresholds;
@@ -186,6 +203,7 @@ protected:
   nsTArray<Element*>                              mObservationTargets;
   
   nsTArray<RefPtr<DOMIntersectionObserverEntry>>  mQueuedEntries;
+  nsTArray<RefPtr<Element>>                       mNativeIntersectingTargets;
   bool                                            mConnected;
 };
 

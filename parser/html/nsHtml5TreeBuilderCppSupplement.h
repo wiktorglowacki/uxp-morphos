@@ -140,18 +140,30 @@ nsHtml5TreeBuilder::createElement(int32_t aNamespace,
     switch (aNamespace) {
       case kNameSpaceID_XHTML:
         if (nsHtml5Atoms::img == aName) {
-          nsHtml5String url =
-            aAttributes->getValue(nsHtml5AttributeName::ATTR_SRC);
-          nsHtml5String srcset =
-            aAttributes->getValue(nsHtml5AttributeName::ATTR_SRCSET);
-          nsHtml5String crossOrigin =
-            aAttributes->getValue(nsHtml5AttributeName::ATTR_CROSSORIGIN);
-          nsHtml5String referrerPolicy =
-            aAttributes->getValue(nsHtml5AttributeName::ATTR_REFERRERPOLICY);
-          nsHtml5String sizes =
-            aAttributes->getValue(nsHtml5AttributeName::ATTR_SIZES);
-          mSpeculativeLoadQueue.AppendElement()->InitImage(
-           url, crossOrigin, referrerPolicy, srcset, sizes);
+          bool isLazy = false;
+          int32_t attrLen = aAttributes->getLength();
+          for (int32_t i = 0; i < attrLen; ++i) {
+            if (aAttributes->getURINoBoundsCheck(i) == kNameSpaceID_None &&
+                aAttributes->getLocalNameNoBoundsCheck(i) == nsGkAtoms::loading) {
+              nsHtml5String loading = aAttributes->getValueNoBoundsCheck(i);
+              isLazy = loading && loading.LowerCaseEqualsASCII("lazy");
+              break;
+            }
+          }
+          if (!isLazy) {
+            nsHtml5String url =
+              aAttributes->getValue(nsHtml5AttributeName::ATTR_SRC);
+            nsHtml5String srcset =
+              aAttributes->getValue(nsHtml5AttributeName::ATTR_SRCSET);
+            nsHtml5String crossOrigin =
+              aAttributes->getValue(nsHtml5AttributeName::ATTR_CROSSORIGIN);
+            nsHtml5String referrerPolicy =
+              aAttributes->getValue(nsHtml5AttributeName::ATTR_REFERRERPOLICY);
+            nsHtml5String sizes =
+              aAttributes->getValue(nsHtml5AttributeName::ATTR_SIZES);
+            mSpeculativeLoadQueue.AppendElement()->InitImage(
+             url, crossOrigin, referrerPolicy, srcset, sizes);
+          }
         } else if (nsHtml5Atoms::source == aName) {
           nsHtml5String srcset =
             aAttributes->getValue(nsHtml5AttributeName::ATTR_SRCSET);

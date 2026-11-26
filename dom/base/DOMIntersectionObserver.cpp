@@ -48,6 +48,7 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(DOMIntersectionObserver)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mCallback)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mRoot)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mQueuedEntries)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mNativeIntersectingTargets)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(DOMIntersectionObserver)
@@ -56,7 +57,21 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(DOMIntersectionObserver)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mCallback)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mRoot)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mQueuedEntries)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mNativeIntersectingTargets)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
+
+already_AddRefed<DOMIntersectionObserver>
+DOMIntersectionObserver::CreateNative(nsIDocument* aDocument,
+                                      NativeIntersectionCallback aCallback,
+                                      float aRootMarginPx)
+{
+  MOZ_ASSERT(aDocument && aCallback);
+  RefPtr<DOMIntersectionObserver> observer =
+    new DOMIntersectionObserver(aDocument, aCallback);
+  observer->mRootMargin.SetAllSidesTo(nsCSSValue(aRootMarginPx, eCSSUnit_Pixel));
+  observer->mThresholds.AppendElement(0.0);
+  return observer.forget();
+}
 
 already_AddRefed<DOMIntersectionObserver>
 DOMIntersectionObserver::Constructor(const mozilla::dom::GlobalObject& aGlobal,
@@ -173,6 +188,10 @@ DOMIntersectionObserver::Unobserve(Element& aTarget)
     // You're not on the list, buddy!
     return;
   }
+
+  if (!mNativeIntersectingTargets.IsEmpty()) {
+    mNativeIntersectingTargets.RemoveElement(&aTarget);
+  }
   
   if (mObservationTargets.Length() == 1) {
     Disconnect();
@@ -186,6 +205,9 @@ DOMIntersectionObserver::Unobserve(Element& aTarget)
 void
 DOMIntersectionObserver::UnlinkTarget(Element& aTarget)
 {
+  if (!mNativeIntersectingTargets.IsEmpty()) {
+    mNativeIntersectingTargets.RemoveElement(&aTarget);
+  }
   mObservationTargets.RemoveElement(&aTarget);
   if (mObservationTargets.Length() == 0) {
     Disconnect();
@@ -219,6 +241,7 @@ DOMIntersectionObserver::Disconnect()
     target->UnregisterIntersectionObserver(this);
   }
   mObservationTargets.Clear();
+  mNativeIntersectingTargets.Clear();
   if (mDocument) {
     mDocument->RemoveIntersectionObserver(this);
   }
@@ -485,6 +508,17 @@ DOMIntersectionObserver::Update(nsIDocument* aDocument, DOMHighResTimeStamp time
       threshold = 0;
     }
 
+    if (mNativeCallback) {
+      // Fail open if target has layout but no root scroll frame exists.
+      bool isIntersecting = intersectionRect.isSome() ||
+                            (!rootFrame && originalTargetFrame);
+      if (target->UpdateIntersectionObservation(this, isIntersecting ? 0 : -1) &&
+          isIntersecting) {
+        mNativeIntersectingTargets.AppendElement(target);
+      }
+      continue;
+    }
+
     if (target->UpdateIntersectionObservation(this, threshold)) {
       QueueIntersectionObserverEntry(
         target, time,
@@ -530,6 +564,16 @@ DOMIntersectionObserver::QueueIntersectionObserverEntry(Element* aTarget,
 void
 DOMIntersectionObserver::Notify()
 {
+  if (mNativeCallback) {
+    if (mNativeIntersectingTargets.IsEmpty()) {
+      return;
+    }
+    nsTArray<RefPtr<Element>> targets;
+    targets.SwapElements(mNativeIntersectingTargets);
+    mNativeCallback(targets);
+    return;
+  }
+
   if (!mQueuedEntries.Length()) {
     return;
   }

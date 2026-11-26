@@ -165,6 +165,7 @@
 #include "mozilla/dom/HTMLMediaElement.h"
 #include "mozilla/dom/HTMLIFrameElement.h"
 #include "mozilla/dom/HTMLImageElement.h"
+#include "DOMIntersectionObserver.h"
 #include "mozilla/dom/MediaSource.h"
 
 #include "mozAutoDocUpdate.h"
@@ -1724,6 +1725,7 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INTERNAL(nsDocument)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mScriptLoader)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mMasterDocument)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mImportManager)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mLazyLoadObserver)
 
   for (auto iter = tmp->mRadioGroups.Iter(); !iter.Done(); iter.Next()) {
     nsRadioGroupStruct* radioGroup = iter.UserData();
@@ -1873,6 +1875,11 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(nsDocument)
   tmp->mParentDocument = nullptr;
 
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mPreloadingImages)
+
+  if (tmp->mLazyLoadObserver) {
+    tmp->mLazyLoadObserver->Disconnect();
+  }
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mLazyLoadObserver)
 
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mIntersectionObservers)
 
@@ -8269,6 +8276,11 @@ nsDocument::Destroy()
   SetScriptGlobalObject(nullptr);
   RemovedFromDocShell();
 
+  if (mLazyLoadObserver) {
+    mLazyLoadObserver->Disconnect();
+    mLazyLoadObserver = nullptr;
+  }
+
   bool oldVal = mInUnlinkOrDeletion;
   mInUnlinkOrDeletion = true;
   uint32_t i, count = mChildren.ChildCount();
@@ -12253,6 +12265,53 @@ nsDocument::NotifyIntersectionObservers()
     if (observer) {
       observer->Notify();
     }
+  }
+}
+
+static void
+LazyLoadImageCallback(const nsTArray<RefPtr<Element>>& aTargets)
+{
+  for (const RefPtr<Element>& elem : aTargets) {
+    if (elem && elem->IsHTMLElement(nsGkAtoms::img)) {
+      static_cast<HTMLImageElement*>(elem.get())->OnLazyLoadIntersect();
+    }
+  }
+}
+
+bool
+nsDocument::ObserveLazyLoadImage(HTMLImageElement* aImage)
+{
+  MOZ_ASSERT(aImage);
+  if (mIsGoingAway || mInUnlinkOrDeletion) {
+    return false;
+  }
+
+  if (!mLazyLoadObserver) {
+    mLazyLoadObserver =
+      DOMIntersectionObserver::CreateNative(this, LazyLoadImageCallback, 600.0f);
+  }
+  mLazyLoadObserver->Observe(*aImage);
+
+  // Schedule a root refresh tick so already-visible lazy images trigger
+  // promptly even when the page is otherwise idle.
+  if (nsIPresShell* shell = GetShell()) {
+    if (nsPresContext* pc = shell->GetPresContext()) {
+      if (nsPresContext* rootPC = pc->GetRootPresContext()) {
+        if (nsRefreshDriver* rd = rootPC->RefreshDriver()) {
+          rd->ScheduleViewManagerFlush();
+        }
+      }
+    }
+  }
+  return true;
+}
+
+void
+nsDocument::UnobserveLazyLoadImage(HTMLImageElement* aImage)
+{
+  MOZ_ASSERT(aImage);
+  if (mLazyLoadObserver) {
+    mLazyLoadObserver->Unobserve(*aImage);
   }
 }
 

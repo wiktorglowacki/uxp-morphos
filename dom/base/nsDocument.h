@@ -103,6 +103,7 @@ class ImageTracker;
 struct LifecycleCallbacks;
 class CallbackFunction;
 class DOMIntersectionObserver;
+class HTMLImageElement;
 class Performance;
 
 struct FullscreenRequest : public LinkedListElement<FullscreenRequest>
@@ -627,6 +628,9 @@ public:
   virtual void UpdateIntersectionObservations() override;
   virtual void ScheduleIntersectionObserverNotification() override;
   virtual void NotifyIntersectionObservers() override;
+
+  bool ObserveLazyLoadImage(mozilla::dom::HTMLImageElement* aImage);
+  void UnobserveLazyLoadImage(mozilla::dom::HTMLImageElement* aImage);
 
   virtual void NotifyLayerManagerRecreated() override;
 
@@ -1206,6 +1210,9 @@ protected:
   // Hashtable of intersection observers
   nsTHashtable<nsPtrHashKey<mozilla::dom::DOMIntersectionObserver>>
     mIntersectionObservers;
+
+  // On-demand native observer for <img loading="lazy">.
+  RefPtr<mozilla::dom::DOMIntersectionObserver> mLazyLoadObserver;
 
   // Tracker for animations that are waiting to start.
   // nullptr until GetOrCreatePendingAnimationTracker is called.

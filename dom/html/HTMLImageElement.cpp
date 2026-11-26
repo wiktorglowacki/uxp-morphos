@@ -10,6 +10,7 @@
 #include "nsPresContext.h"
 #include "nsMappedAttributes.h"
 #include "nsSize.h"
+#include "nsDocument.h"
 #include "nsIDocument.h"
 #include "nsIDOMMutationEvent.h"
 #include "nsIScriptContext.h"
@@ -106,10 +107,18 @@ private:
   bool mAlwaysLoad;
 };
 
+static const nsAttrValue::EnumTable kLoadingTable[] = {
+  { "eager", static_cast<int16_t>(HTMLImageElement::Loading::Eager) },
+  { "lazy",  static_cast<int16_t>(HTMLImageElement::Loading::Lazy) },
+  { nullptr, 0 }
+};
+
 HTMLImageElement::HTMLImageElement(already_AddRefed<mozilla::dom::NodeInfo>& aNodeInfo)
   : nsGenericHTMLElement(aNodeInfo)
   , mForm(nullptr)
   , mInDocResponsiveContent(false)
+  , mDeferredLazyLoad(false)
+  , mObservingLazyLoad(false)
   , mCurrentDensity(1.0)
 {
   // We start out broken
@@ -196,6 +205,10 @@ HTMLImageElement::Draggable() const
 bool
 HTMLImageElement::Complete()
 {
+  if (mDeferredLazyLoad) {
+    return false;
+  }
+
   if (!mCurrentRequest) {
     return true;
   }
@@ -304,6 +317,9 @@ HTMLImageElement::ParseAttribute(int32_t aNamespaceID,
     if (aAttribute == nsGkAtoms::crossorigin) {
       ParseCORSValue(aValue, aResult);
       return true;
+    }
+    if (aAttribute == nsGkAtoms::loading) {
+      return aResult.ParseEnumValue(aValue, kLoadingTable, false);
     }
     if (ParseImageAttribute(aAttribute, aValue, aResult)) {
       return true;
@@ -426,6 +442,7 @@ HTMLImageElement::AfterSetAttr(int32_t aNameSpaceID, nsIAtom* aName,
       QueueImageLoadTask(true);
     } else {
       // Bug 1076583 - We still behave synchronously in the non-responsive case
+      CancelLazyLoad(aNotify);
       CancelImageRequests(aNotify);
     }
   } else if (aName == nsGkAtoms::srcset &&
@@ -435,6 +452,11 @@ HTMLImageElement::AfterSetAttr(int32_t aNameSpaceID, nsIAtom* aName,
   } else if (aName == nsGkAtoms::sizes &&
              aNameSpaceID == kNameSpaceID_None) {
     PictureSourceSizesChanged(this, attrVal.String(), aNotify);
+  } else if (aName == nsGkAtoms::loading &&
+             aNameSpaceID == kNameSpaceID_None) {
+    if (mDeferredLazyLoad && !IsLazyLoading() && aNotify) {
+      LoadDeferredImage();
+    }
   }
 
   return nsGenericHTMLElement::AfterSetAttr(aNameSpaceID, aName,
@@ -486,27 +508,37 @@ HTMLImageElement::AfterMaybeChangeAttr(int32_t aNamespaceID, nsIAtom* aName,
       }
       QueueImageLoadTask(true);
     } else if (aNotify && OwnerDoc()->IsCurrentActiveDocument()) {
-      // If aNotify is false, we are coming from the parser or some such place;
-      // we'll get bound after all the attributes have been set, so we'll do the
-      // sync image load from BindToTree. Skip the LoadImage call in that case.
+      if (!aValue.String().IsEmpty() && ShouldDeferLoad()) {
+        if (LoadingEnabled()) {
+          mLastSelectedSource = nullptr;
+          DeferImageLoad(aNotify);
+        }
+      } else {
+        if (mDeferredLazyLoad) {
+          CancelLazyLoad(aNotify);
+        }
+        // If aNotify is false, we are coming from the parser or some such place;
+        // we'll get bound after all the attributes have been set, so we'll do the
+        // sync image load from BindToTree. Skip the LoadImage call in that case.
 
-      // Note that this sync behavior is partially removed from the spec, bug 1076583
+        // Note that this sync behavior is partially removed from the spec, bug 1076583
 
-      // A hack to get animations to reset. See bug 594771.
-      mNewRequestsWillNeedAnimationReset = true;
+        // A hack to get animations to reset. See bug 594771.
+        mNewRequestsWillNeedAnimationReset = true;
 
-      // Force image loading here, so that we'll try to load the image from
-      // network if it's set to be not cacheable.
-      // Potentially, false could be passed here rather than aNotify since
-      // UpdateState will be called by SetAttrAndNotify, but there are two
-      // obstacles to this: 1) LoadImage will end up calling
-      // UpdateState(aNotify), and we do not want it to call UpdateState(false)
-      // when aNotify is true, and 2) When this function is called by
-      // OnAttrSetButNotChanged, SetAttrAndNotify will not subsequently call
-      // UpdateState.
-      LoadImage(aValue.String(), true, aNotify, eImageLoadType_Normal, mSrcTriggeringPrincipal);
+        // Force image loading here, so that we'll try to load the image from
+        // network if it's set to be not cacheable.
+        // Potentially, false could be passed here rather than aNotify since
+        // UpdateState will be called by SetAttrAndNotify, but there are two
+        // obstacles to this: 1) LoadImage will end up calling
+        // UpdateState(aNotify), and we do not want it to call UpdateState(false)
+        // when aNotify is true, and 2) When this function is called by
+        // OnAttrSetButNotChanged, SetAttrAndNotify will not subsequently call
+        // UpdateState.
+        LoadImage(aValue.String(), true, aNotify, eImageLoadType_Normal, mSrcTriggeringPrincipal);
 
-      mNewRequestsWillNeedAnimationReset = false;
+        mNewRequestsWillNeedAnimationReset = false;
+      }
     }
   } else if (aNamespaceID == kNameSpaceID_None &&
              aName == nsGkAtoms::crossorigin &&
@@ -540,7 +572,7 @@ HTMLImageElement::AfterMaybeChangeAttr(int32_t aNamespaceID, nsIAtom* aName,
       // per spec, full selection runs when this changes, even though
       // it doesn't directly affect the source selection
       QueueImageLoadTask(true);
-    } else if (OwnerDoc()->IsCurrentActiveDocument()) {
+    } else if (OwnerDoc()->IsCurrentActiveDocument() && !mDeferredLazyLoad) {
       // Bug 1076583 - We still use the older synchronous algorithm in
       // non-responsive mode. Force a new load of the image with the
       // new cross origin policy
@@ -625,10 +657,20 @@ HTMLImageElement::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
       mInDocResponsiveContent = true;
     }
 
+    bool forceLoad = false;
+    if (mDeferredLazyLoad) {
+      if (ShouldDeferLoad()) {
+        ObserveLazyLoad();
+      } else {
+        CancelLazyLoad(false);
+        forceLoad = true;
+      }
+    }
+
     // Run selection algorithm when an img element is inserted into a document
     // in order to react to changes in the environment. See note of
     // https://html.spec.whatwg.org/multipage/embedded-content.html#img-environment-changes
-    QueueImageLoadTask(false);
+    QueueImageLoadTask(forceLoad);
   } else if (!InResponsiveMode() &&
              HasAttr(kNameSpaceID_None, nsGkAtoms::src)) {
     // We skip loading when our attributes were set from parser land,
@@ -651,8 +693,17 @@ HTMLImageElement::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
     // loading.
     if (LoadingEnabled() &&
         OwnerDoc()->IsCurrentActiveDocument()) {
-      nsContentUtils::AddScriptRunner(
-          NewRunnableMethod<bool>(this, &HTMLImageElement::MaybeLoadImage, false));
+      const nsAttrValue* srcAttr = GetParsedAttr(nsGkAtoms::src);
+      bool hasNonEmptySrc = srcAttr && !srcAttr->IsEmptyString();
+      if (hasNonEmptySrc && (mDeferredLazyLoad || !mCurrentRequest) && ShouldDeferLoad()) {
+        DeferImageLoad(/* aNotify */ false);
+      } else {
+        if (mDeferredLazyLoad) {
+          CancelLazyLoad(false);
+        }
+        nsContentUtils::AddScriptRunner(
+            NewRunnableMethod<bool>(this, &HTMLImageElement::MaybeLoadImage, false));
+      }
     }
   }
 
@@ -662,6 +713,8 @@ HTMLImageElement::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
 void
 HTMLImageElement::UnbindFromTree(bool aDeep, bool aNullParent)
 {
+  UnobserveLazyLoad();
+
   if (mForm) {
     if (aNullParent || !FindAncestorForm(mForm)) {
       ClearForm(true);
@@ -729,8 +782,14 @@ HTMLImageElement::MaybeLoadImage(bool aAlwaysForceLoad)
 EventStates
 HTMLImageElement::IntrinsicState() const
 {
-  return nsGenericHTMLElement::IntrinsicState() |
-    nsImageLoadingContent::ImageState();
+  EventStates state = nsGenericHTMLElement::IntrinsicState() |
+                      nsImageLoadingContent::ImageState();
+  if (mDeferredLazyLoad && !mCurrentRequest) {
+    // Keep a placeholder image frame (honoring width/height) while deferred.
+    state &= ~NS_EVENT_STATE_BROKEN;
+    state |= NS_EVENT_STATE_LOADING;
+  }
+  return state;
 }
 
 void
@@ -858,7 +917,12 @@ HTMLImageElement::CopyInnerTo(Element* aDest)
     return rv;
   }
 
-  if (!destIsStatic) {
+  if (destIsStatic) {
+    if (mDeferredLazyLoad) {
+      nsContentUtils::AddScriptRunner(
+        NewRunnableMethod<bool>(dest, &HTMLImageElement::MaybeLoadImage, true));
+    }
+  } else {
     // In SetAttr (called from nsGenericHTMLElement::CopyInnerTo), dest skipped
     // doing the image load because we passed in false for aNotify.  But we
     // really do want it to do the load, so set it up to happen once the cloning
@@ -986,7 +1050,8 @@ HTMLImageElement::SelectedSourceMatchesLast(nsIURI* aSelectedSource, double aSel
 }
 
 nsresult
-HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad)
+HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad,
+                                    bool aBypassLazyLoad)
 {
   nsresult rv = NS_ERROR_FAILURE;
 
@@ -1010,11 +1075,21 @@ HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad)
       return NS_OK;
     }
     if (url) {
+      if (!aBypassLazyLoad && ShouldDeferLoad()) {
+        DeferImageLoad(aNotify);
+        return NS_OK;
+      }
+      if (mDeferredLazyLoad) {
+        CancelLazyLoad(aNotify);
+      }
       rv = LoadImage(url, aForce, aNotify, eImageLoadType_Imageset, triggeringPrincipal);
+    } else {
+      CancelLazyLoad(aNotify);
     }
   } else {
     nsAutoString src;
     if (!GetAttr(kNameSpaceID_None, nsGkAtoms::src, src)) {
+      CancelLazyLoad(aNotify);
       CancelImageRequests(aNotify);
       rv = NS_OK;
     } else {
@@ -1024,6 +1099,14 @@ HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad)
         if (!aAlwaysLoad && SelectedSourceMatchesLast(selectedSource, currentDensity)) {
           return NS_OK;
         }
+      }
+
+      if (!src.IsEmpty() && !aBypassLazyLoad && ShouldDeferLoad()) {
+        DeferImageLoad(aNotify);
+        return NS_OK;
+      }
+      if (mDeferredLazyLoad) {
+        CancelLazyLoad(aNotify);
       }
 
       // If we have a srcset attribute or are in a <picture> element,
@@ -1042,6 +1125,126 @@ HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad)
     CancelImageRequests(aNotify);
   }
   return rv;
+}
+
+bool
+HTMLImageElement::IsLazyLoading() const
+{
+  const nsAttrValue* attr = GetParsedAttr(nsGkAtoms::loading);
+  return attr && attr->Type() == nsAttrValue::eEnum &&
+         attr->GetEnumValue() == static_cast<int16_t>(Loading::Lazy);
+}
+
+bool
+HTMLImageElement::ShouldDeferLoad() const
+{
+  if (!IsLazyLoading()) {
+    return false;
+  }
+
+  nsIDocument* ownerDoc = OwnerDoc();
+  if (!ownerDoc ||
+      ownerDoc->IsStaticDocument() ||
+      ownerDoc->IsBeingUsedAsImage() ||
+      nsContentUtils::IsChromeDoc(ownerDoc) ||
+      !ownerDoc->IsScriptEnabled()) {
+    return false;
+  }
+
+  return true;
+}
+
+void
+HTMLImageElement::DeferImageLoad(bool aNotify)
+{
+  // Abort any in-flight pending request superseded by this deferred load.
+  ClearPendingRequest(NS_BINDING_ABORTED, Some(mozilla::OnNonvisible::DISCARD_IMAGES));
+
+  bool wasDeferred = mDeferredLazyLoad;
+  mDeferredLazyLoad = true;
+  if (!wasDeferred && !mCurrentRequest) {
+    ClearBrokenState();
+    UpdateState(aNotify);
+  }
+
+  ObserveLazyLoad();
+}
+
+void
+HTMLImageElement::ObserveLazyLoad()
+{
+  if (mObservingLazyLoad) {
+    return;
+  }
+
+  nsIDocument* doc = GetComposedDoc();
+  if (!doc) {
+    return;
+  }
+
+  mObservingLazyLoad = static_cast<nsDocument*>(doc)->ObserveLazyLoadImage(this);
+}
+
+void
+HTMLImageElement::UnobserveLazyLoad()
+{
+  if (!mObservingLazyLoad) {
+    return;
+  }
+  mObservingLazyLoad = false;
+
+  if (nsIDocument* doc = GetComposedDoc()) {
+    static_cast<nsDocument*>(doc)->UnobserveLazyLoadImage(this);
+  }
+}
+
+void
+HTMLImageElement::CancelLazyLoad(bool aNotify)
+{
+  UnobserveLazyLoad();
+  if (mDeferredLazyLoad) {
+    mDeferredLazyLoad = false;
+    if (!mCurrentRequest) {
+      UpdateState(aNotify);
+    }
+  }
+}
+
+void
+HTMLImageElement::OnLazyLoadIntersect()
+{
+  if (!mDeferredLazyLoad || !IsInComposedDoc()) {
+    UnobserveLazyLoad();
+    return;
+  }
+  LoadDeferredImage();
+}
+
+void
+HTMLImageElement::LoadDeferredImage()
+{
+  UnobserveLazyLoad();
+  if (!mDeferredLazyLoad) {
+    return;
+  }
+  mDeferredLazyLoad = false;
+  // Supersede any queued responsive load task so toggling loading="eager"
+  // does not trigger a duplicate load.
+  mPendingImageLoadTask = nullptr;
+
+  if (!LoadingEnabled() || !OwnerDoc()->IsCurrentActiveDocument()) {
+    if (!mCurrentRequest) {
+      UpdateState(true);
+    }
+    return;
+  }
+
+  LoadSelectedImage(/* aForce */ true, /* aNotify */ true,
+                    /* aAlwaysLoad */ true, /* aBypassLazyLoad */ true);
+
+  if (!LoadingEnabled()) {
+    CancelImageRequests(true);
+  }
 }
 
 void
@@ -1364,6 +1567,7 @@ HTMLImageElement::SelectSourceForTagWithAttrs(nsIDocument *aDocument,
 void
 HTMLImageElement::DestroyContent()
 {
+  CancelLazyLoad(/* aNotify */ false);
   mResponsiveSelector = nullptr;
 
   nsGenericHTMLElement::DestroyContent();

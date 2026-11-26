@@ -32,6 +32,8 @@ interface HTMLImageElement : HTMLElement {
            [CEReactions, SetterThrows, Pref="network.http.enablePerElementReferrer"]
            attribute DOMString referrerPolicy;
            [CEReactions, SetterThrows]
+           attribute DOMString loading;
+           [CEReactions, SetterThrows]
            attribute boolean isMap;
            [CEReactions, SetterThrows]
            attribute unsigned long width;
