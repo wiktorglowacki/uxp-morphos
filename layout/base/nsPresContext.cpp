@@ -663,6 +663,12 @@ nsPresContext::PreferenceChanged(const char* aPrefName)
     }
     return;
   }
+  if (prefName.EqualsLiteral("browser.display.prefers_color_scheme")) {
+    if (mShell && mDocument) {
+      PostMediaFeatureValuesChangedEvent();
+    }
+    return;
+  }
   if (prefName.EqualsLiteral(GFX_MISSING_FONTS_NOTIFY_PREF)) {
     if (Preferences::GetBool(GFX_MISSING_FONTS_NOTIFY_PREF)) {
       if (!mMissingFonts) {
