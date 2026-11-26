@@ -61,6 +61,7 @@ namespace css {
 } // namespace css
 namespace dom {
   struct AnimationFilter;
+  struct CheckVisibilityOptions;
   struct ScrollIntoViewOptions;
   struct ScrollToOptions;
   class DOMIntersectionObserver;
@@ -908,6 +909,7 @@ public:
 
   already_AddRefed<DOMRectList> GetClientRects();
   already_AddRefed<DOMRect> GetBoundingClientRect();
+  bool CheckVisibility(const CheckVisibilityOptions& aOptions);
 
   // Shadow DOM v1
   already_AddRefed<ShadowRoot> AttachShadow(const ShadowRootInit& aInit,

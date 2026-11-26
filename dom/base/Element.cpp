@@ -1034,6 +1034,36 @@ Element::GetClientRects()
   return rectList.forget();
 }
 
+bool
+Element::CheckVisibility(const CheckVisibilityOptions& aOptions)
+{
+  nsIFrame* frame = GetPrimaryFrame(Flush_Layout);
+  if (!frame) {
+    return false;
+  }
+
+  frame = nsLayoutUtils::GetStyleFrame(frame);
+  if (!frame) {
+    return false;
+  }
+
+  if ((aOptions.mCheckVisibilityCSS || aOptions.mVisibilityProperty) &&
+      !frame->StyleVisibility()->IsVisible()) {
+    return false;
+  }
+
+  if (aOptions.mCheckOpacity || aOptions.mOpacityProperty) {
+    for (Element* el = this; el; el = el->GetFlattenedTreeParentElementForStyle()) {
+      nsIFrame* f = nsLayoutUtils::GetStyleFrame(el);
+      if (f && f->StyleEffects()->mOpacity == 0.0f) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 //----------------------------------------------------------------------
 
 void
