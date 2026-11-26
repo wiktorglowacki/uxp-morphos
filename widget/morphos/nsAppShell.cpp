@@ -32,6 +32,7 @@
 #include "WakeLockListenerMorphOS.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -82,6 +83,56 @@ nsAppShell::nsAppShell()
   mARexxPortName[0] = '\0';
 }
 
+void
+nsAppShell::ClosePublicPorts()
+{
+  struct Message* message;
+  if (mRemotePort) {
+    struct MsgPort* port = mRemotePort;
+    mRemotePort = nullptr;
+    mSignalMask &= ~(1UL << port->mp_SigBit);
+    Forbid();
+    RemPort(port);
+    Permit();
+    while ((message = GetMsg(port))) {
+      ReplyMsg(message);
+    }
+    DeleteMsgPort(port);
+  }
+  if (mARexxPort) {
+    struct MsgPort* port = mARexxPort;
+    mARexxPort = nullptr;
+    mSignalMask &= ~(1UL << port->mp_SigBit);
+    Forbid();
+    RemPort(port);
+    Permit();
+    while ((message = GetMsg(port))) {
+      if (message->mn_Length >= sizeof(struct RexxMsg)) {
+        struct RexxMsg* rmsg = reinterpret_cast<struct RexxMsg*>(message);
+        rmsg->rm_Result1 = RC_FATAL;
+        rmsg->rm_Result2 = 0;
+      }
+      ReplyMsg(message);
+    }
+    DeleteMsgPort(port);
+  }
+}
+
+void
+nsAppShell::ClosePublicPortsAtExit()
+{
+  if (sInstance) {
+    sInstance->ClosePublicPorts();
+  }
+}
+
+NS_IMETHODIMP
+nsAppShell::Exit(void)
+{
+  ClosePublicPorts();
+  return nsBaseAppShell::Exit();
+}
+
 nsAppShell::~nsAppShell()
 {
   WakeLockListenerMorphOS::Shutdown();
@@ -92,32 +143,8 @@ nsAppShell::~nsAppShell()
 
   // Answer anything still queued so that no message node outlives the ports;
   // replying an IntuiMessage hands it back to Intuition.
+  ClosePublicPorts();
   struct Message* message;
-  if (mRemotePort) {
-    Forbid();
-    RemPort(mRemotePort);
-    Permit();
-    while ((message = GetMsg(mRemotePort))) {
-      ReplyMsg(message);
-    }
-    DeleteMsgPort(mRemotePort);
-    mRemotePort = nullptr;
-  }
-  if (mARexxPort) {
-    Forbid();
-    RemPort(mARexxPort);
-    Permit();
-    while ((message = GetMsg(mARexxPort))) {
-      if (message->mn_Length >= sizeof(struct RexxMsg)) {
-        struct RexxMsg* rmsg = reinterpret_cast<struct RexxMsg*>(message);
-        rmsg->rm_Result1 = RC_FATAL;
-        rmsg->rm_Result2 = 0;
-      }
-      ReplyMsg(message);
-    }
-    DeleteMsgPort(mARexxPort);
-    mARexxPort = nullptr;
-  }
   if (mWakePort) {
     while ((message = GetMsg(mWakePort))) {
       ReplyMsg(message);
@@ -261,6 +288,10 @@ nsAppShell::Init()
     mSignalMask |= (1UL << mARexxPort->mp_SigBit);
   }
   sInstance = this;
+  // Release builds fast-exit without running ~nsAppShell(); ensure public
+  // Exec ports are unlinked on exit() even if Exit() was bypassed.
+  static const bool sAtExit = atexit(ClosePublicPortsAtExit) == 0;
+  (void)sAtExit;
 
   MorphOSStage(48, 0);
   nsresult rv = nsBaseAppShell::Init();

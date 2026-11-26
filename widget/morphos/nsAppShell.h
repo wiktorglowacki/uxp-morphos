@@ -30,6 +30,7 @@ public:
   nsresult Init();
 
   // nsBaseAppShell overrides:
+  NS_IMETHOD Exit(void) override;
   virtual void ScheduleNativeEventCallback() override;
   virtual bool ProcessNextNativeEvent(bool mayWait) override;
 
@@ -47,6 +48,8 @@ public:
 private:
   virtual ~nsAppShell();
 
+  void ClosePublicPorts();
+  static void ClosePublicPortsAtExit();
   bool DrainWakePort();
   bool DrainIDCMPPort();
   bool DrainScreenNotifyPort();
