@@ -103,3 +103,266 @@ function SetIteratorNext() {
     // Steps 7, 10.d, 12.
     return retVal;
 }
+
+function RequireSetObject(S, methodName) {
+    if (!IsObject(S))
+        ThrowTypeError(JSMSG_INCOMPATIBLE_PROTO, "Set", methodName, typeof S);
+    try {
+        callFunction(std_Set_size, S);
+    } catch (e) {
+        ThrowTypeError(JSMSG_INCOMPATIBLE_PROTO, "Set", methodName, typeof S);
+    }
+}
+
+function GetSetRecord(obj) {
+    if (!IsObject(obj))
+        ThrowTypeError(JSMSG_NOT_NONNULL_OBJECT, obj === null ? "null" : typeof obj);
+
+    var rawSize = obj.size;
+    var numSize = ToNumber(rawSize);
+    if (Number_isNaN(numSize))
+        ThrowTypeError(JSMSG_UNEXPECTED_TYPE, "size", "NaN");
+
+    var intSize = ToInteger(numSize);
+    if (intSize < 0)
+        ThrowRangeError(JSMSG_SET_SIZE_NEGATIVE);
+
+    var has = obj.has;
+    if (!IsCallable(has))
+        ThrowTypeError(JSMSG_NOT_FUNCTION, typeof has);
+
+    var keys = obj.keys;
+    if (!IsCallable(keys))
+        ThrowTypeError(JSMSG_NOT_FUNCTION, typeof keys);
+
+    return { set: obj, size: intSize, has: has, keys: keys };
+}
+
+function GetKeysIterator(otherRec) {
+    var iterator = callContentFunction(otherRec.keys, otherRec.set);
+    if (!IsObject(iterator))
+        ThrowTypeError(JSMSG_NOT_NONNULL_OBJECT, iterator === null ? "null" : typeof iterator);
+
+    var nextMethod = iterator.next;
+    return { iterator: iterator, nextMethod: nextMethod };
+}
+
+function SetIteratorStep(iterRec) {
+    var result = callContentFunction(iterRec.nextMethod, iterRec.iterator);
+    if (!IsObject(result))
+        ThrowTypeError(JSMSG_ITER_METHOD_RETURNED_PRIMITIVE, "next");
+    return result;
+}
+
+function SetIteratorClose(iterator) {
+    var returnMethod = GetMethod(iterator, "return");
+    if (returnMethod === undefined)
+        return;
+
+    var innerResult = callContentFunction(returnMethod, iterator);
+    if (!IsObject(innerResult))
+        ThrowTypeError(JSMSG_ITER_METHOD_RETURNED_PRIMITIVE, "return");
+}
+
+function CopySet(O) {
+    var result = std_Set_create();
+    var iter = callFunction(std_Set_iterator, O);
+    while (true) {
+        var step = callFunction(SetIteratorNext, iter);
+        if (step.done)
+            break;
+        callFunction(std_Set_add, result, step.value);
+    }
+    return result;
+}
+
+// ES2025 Set.prototype.union ( other )
+function SetUnion(other) {
+    var O = this;
+    RequireSetObject(O, "union");
+
+    var otherRec = GetSetRecord(other);
+    var keysIter = GetKeysIterator(otherRec);
+    var result = CopySet(O);
+
+    while (true) {
+        var step = SetIteratorStep(keysIter);
+        if (step.done)
+            break;
+        callFunction(std_Set_add, result, step.value);
+    }
+
+    return result;
+}
+
+// ES2025 Set.prototype.intersection ( other )
+function SetIntersection(other) {
+    var O = this;
+    RequireSetObject(O, "intersection");
+
+    var otherRec = GetSetRecord(other);
+    var result = std_Set_create();
+    var thisSize = callFunction(std_Set_size, O);
+
+    if (thisSize <= otherRec.size) {
+        var iter = callFunction(std_Set_iterator, O);
+        while (true) {
+            var step = callFunction(SetIteratorNext, iter);
+            if (step.done)
+                break;
+            var e = step.value;
+            if (callContentFunction(otherRec.has, otherRec.set, e))
+                callFunction(std_Set_add, result, e);
+        }
+    } else {
+        var keysIter = GetKeysIterator(otherRec);
+        while (true) {
+            var step = SetIteratorStep(keysIter);
+            if (step.done)
+                break;
+            var e = step.value;
+            if (callFunction(std_Set_has, O, e))
+                callFunction(std_Set_add, result, e);
+        }
+    }
+
+    return result;
+}
+
+// ES2025 Set.prototype.difference ( other )
+function SetDifference(other) {
+    var O = this;
+    RequireSetObject(O, "difference");
+
+    var otherRec = GetSetRecord(other);
+    var result = CopySet(O);
+    var thisSize = callFunction(std_Set_size, O);
+
+    if (thisSize <= otherRec.size) {
+        var iter = callFunction(std_Set_iterator, result);
+        while (true) {
+            var step = callFunction(SetIteratorNext, iter);
+            if (step.done)
+                break;
+            var e = step.value;
+            if (callContentFunction(otherRec.has, otherRec.set, e))
+                callFunction(std_Set_delete, result, e);
+        }
+    } else {
+        var keysIter = GetKeysIterator(otherRec);
+        while (true) {
+            var step = SetIteratorStep(keysIter);
+            if (step.done)
+                break;
+            callFunction(std_Set_delete, result, step.value);
+        }
+    }
+
+    return result;
+}
+
+// ES2025 Set.prototype.symmetricDifference ( other )
+function SetSymmetricDifference(other) {
+    var O = this;
+    RequireSetObject(O, "symmetricDifference");
+
+    var otherRec = GetSetRecord(other);
+    var keysIter = GetKeysIterator(otherRec);
+    var result = CopySet(O);
+
+    while (true) {
+        var step = SetIteratorStep(keysIter);
+        if (step.done)
+            break;
+        var nextValue = step.value;
+        var inResult = callFunction(std_Set_has, result, nextValue);
+        if (callFunction(std_Set_has, O, nextValue)) {
+            if (inResult)
+                callFunction(std_Set_delete, result, nextValue);
+        } else {
+            if (!inResult)
+                callFunction(std_Set_add, result, nextValue);
+        }
+    }
+
+    return result;
+}
+
+// ES2025 Set.prototype.isSubsetOf ( other )
+function SetIsSubsetOf(other) {
+    var O = this;
+    RequireSetObject(O, "isSubsetOf");
+
+    var otherRec = GetSetRecord(other);
+    var thisSize = callFunction(std_Set_size, O);
+    if (thisSize > otherRec.size)
+        return false;
+
+    var iter = callFunction(std_Set_iterator, O);
+    while (true) {
+        var step = callFunction(SetIteratorNext, iter);
+        if (step.done)
+            break;
+        if (!callContentFunction(otherRec.has, otherRec.set, step.value))
+            return false;
+    }
+
+    return true;
+}
+
+// ES2025 Set.prototype.isSupersetOf ( other )
+function SetIsSupersetOf(other) {
+    var O = this;
+    RequireSetObject(O, "isSupersetOf");
+
+    var otherRec = GetSetRecord(other);
+    var thisSize = callFunction(std_Set_size, O);
+    if (thisSize < otherRec.size)
+        return false;
+
+    var keysIter = GetKeysIterator(otherRec);
+    while (true) {
+        var step = SetIteratorStep(keysIter);
+        if (step.done)
+            break;
+        if (!callFunction(std_Set_has, O, step.value)) {
+            SetIteratorClose(keysIter.iterator);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// ES2025 Set.prototype.isDisjointFrom ( other )
+function SetIsDisjointFrom(other) {
+    var O = this;
+    RequireSetObject(O, "isDisjointFrom");
+
+    var otherRec = GetSetRecord(other);
+    var thisSize = callFunction(std_Set_size, O);
+
+    if (thisSize <= otherRec.size) {
+        var iter = callFunction(std_Set_iterator, O);
+        while (true) {
+            var step = callFunction(SetIteratorNext, iter);
+            if (step.done)
+                break;
+            if (callContentFunction(otherRec.has, otherRec.set, step.value))
+                return false;
+        }
+    } else {
+        var keysIter = GetKeysIterator(otherRec);
+        while (true) {
+            var step = SetIteratorStep(keysIter);
+            if (step.done)
+                break;
+            if (callFunction(std_Set_has, O, step.value)) {
+                SetIteratorClose(keysIter.iterator);
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
