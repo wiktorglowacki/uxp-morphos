@@ -182,6 +182,12 @@ void Biquad::setLowShelfParams(double frequency, double dbGain)
     // Clip frequencies to between 0 and 1, inclusive.
     frequency = std::max(0.0, std::min(frequency, 1.0));
 
+    if (dbGain == 0.0) {
+        setNormalizedCoefficients(1, 0, 0,
+                                  1, 0, 0);
+        return;
+    }
+
     double A = pow(10.0, dbGain / 40);
 
     if (frequency == 1) {
@@ -216,6 +222,12 @@ void Biquad::setHighShelfParams(double frequency, double dbGain)
 {
     // Clip frequencies to between 0 and 1, inclusive.
     frequency = std::max(0.0, std::min(frequency, 1.0));
+
+    if (dbGain == 0.0) {
+        setNormalizedCoefficients(1, 0, 0,
+                                  1, 0, 0);
+        return;
+    }
 
     double A = pow(10.0, dbGain / 40);
 
@@ -254,6 +266,12 @@ void Biquad::setPeakingParams(double frequency, double Q, double dbGain)
 
     // Don't let Q go negative, which causes an unstable filter.
     Q = std::max(0.0, Q);
+
+    if (dbGain == 0.0) {
+        setNormalizedCoefficients(1, 0, 0,
+                                  1, 0, 0);
+        return;
+    }
 
     double A = pow(10.0, dbGain / 40);
 

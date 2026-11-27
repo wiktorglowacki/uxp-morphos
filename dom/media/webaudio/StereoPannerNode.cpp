@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include <algorithm>
 #include "StereoPannerNode.h"
 #include "mozilla/dom/StereoPannerNodeBinding.h"
 #include "AudioNodeEngine.h"
@@ -67,41 +68,27 @@ public:
     // Clamp and normalize the panning in [0; 1]
     aPanning = std::min(std::max(aPanning, -1.f), 1.f);
 
+    if (aPanning == mLastPanning && aMonoToStereo == mLastMonoToStereo) {
+      aLeftGain = mLastGainL;
+      aRightGain = mLastGainR;
+      return;
+    }
+
+    float normalizedPanning = aPanning;
     if (aMonoToStereo) {
-      aPanning += 1;
-      aPanning /= 2;
-    } else if (aPanning <= 0) {
-      aPanning += 1;
+      normalizedPanning += 1;
+      normalizedPanning /= 2;
+    } else if (normalizedPanning <= 0) {
+      normalizedPanning += 1;
     }
 
-    aLeftGain  = cos(0.5 * M_PI * aPanning);
-    aRightGain = sin(0.5 * M_PI * aPanning);
-  }
+    aLeftGain  = cos(0.5 * M_PI * normalizedPanning);
+    aRightGain = sin(0.5 * M_PI * normalizedPanning);
 
-  void SetToSilentStereoBlock(AudioBlock* aChunk)
-  {
-    for (uint32_t channel = 0; channel < 2; channel++) {
-      float* samples = aChunk->ChannelFloatsForWrite(channel);
-      for (uint32_t i = 0; i < WEBAUDIO_BLOCK_SIZE; i++) {
-        samples[i] = 0.f;
-      }
-    }
-  }
-
-  void UpmixToStereoIfNeeded(const AudioBlock& aInput, AudioBlock* aOutput)
-  {
-    if (aInput.ChannelCount() == 2) {
-      const float* inputL = static_cast<const float*>(aInput.mChannelData[0]);
-      const float* inputR = static_cast<const float*>(aInput.mChannelData[1]);
-      float* outputL = aOutput->ChannelFloatsForWrite(0);
-      float* outputR = aOutput->ChannelFloatsForWrite(1);
-
-      AudioBlockCopyChannelWithScale(inputL, aInput.mVolume, outputL);
-      AudioBlockCopyChannelWithScale(inputR, aInput.mVolume, outputR);
-    } else {
-      MOZ_ASSERT(aInput.ChannelCount() == 1);
-      GainMonoToStereo(aInput, aOutput, aInput.mVolume, aInput.mVolume);
-    }
+    mLastPanning = aPanning;
+    mLastMonoToStereo = aMonoToStereo;
+    mLastGainL = aLeftGain;
+    mLastGainR = aRightGain;
   }
 
   virtual void ProcessBlock(AudioNodeStream* aStream,
@@ -112,54 +99,78 @@ public:
   {
     // The output of this node is always stereo, no matter what the inputs are.
     MOZ_ASSERT(aInput.ChannelCount() <= 2);
-    aOutput->AllocateChannels(2);
-    bool monoToStereo = aInput.ChannelCount() == 1;
 
     if (aInput.IsNull()) {
       // If input is silent, so is the output
-      SetToSilentStereoBlock(aOutput);
-    } else if (mPan.HasSimpleValue()) {
-      float panning = mPan.GetValue();
-      // If the panning is 0.0, we can simply copy the input to the
-      // output with gain applied, up-mixing to stereo if needed.
-      if (panning == 0.0f) {
-        UpmixToStereoIfNeeded(aInput, aOutput);
-      } else {
-        // Optimize the case where the panning is constant for this processing
-        // block: we can just apply a constant gain on the left and right
-        // channel
-        float gainL, gainR;
-
-        GetGainValuesForPanning(panning, monoToStereo, gainL, gainR);
-        ApplyStereoPanning(aInput, aOutput, gainL, gainR, panning <= 0);
-        // The stereo dry side also needs the input volume.
-        aOutput->mVolume = aInput.mVolume;
-      }
-    } else {
-      float computedGain[2*WEBAUDIO_BLOCK_SIZE + 4];
-      bool onLeft[WEBAUDIO_BLOCK_SIZE];
-
-      float values[WEBAUDIO_BLOCK_SIZE];
-      StreamTime tick = mDestination->GraphTimeToStreamTime(aFrom);
-      mPan.GetValuesAtTime(tick, values, WEBAUDIO_BLOCK_SIZE);
-
-      float* alignedComputedGain = ALIGNED16(computedGain);
-      ASSERT_ALIGNED16(alignedComputedGain);
-      float left, right;
-      for (size_t counter = 0; counter < WEBAUDIO_BLOCK_SIZE; ++counter) {
-        if (counter == 0 || values[counter] != values[counter - 1]) {
-          GetGainValuesForPanning(values[counter], monoToStereo, left, right);
-        }
-
-        alignedComputedGain[counter] = left;
-        alignedComputedGain[WEBAUDIO_BLOCK_SIZE + counter] = right;
-        onLeft[counter] = values[counter] <= 0;
-      }
-
-      // Apply the gain to the output buffer
-      ApplyStereoPanning(aInput, aOutput, alignedComputedGain, &alignedComputedGain[WEBAUDIO_BLOCK_SIZE], onLeft);
-      aOutput->mVolume = aInput.mVolume;
+      aOutput->SetNull(WEBAUDIO_BLOCK_SIZE);
+      return;
     }
+
+    bool monoToStereo = aInput.ChannelCount() == 1;
+    float panning = 0.0f;
+    bool constantPan = false;
+    float values[WEBAUDIO_BLOCK_SIZE];
+
+    if (mPan.HasSimpleValue()) {
+      panning = mPan.GetValue();
+      constantPan = true;
+    } else {
+      StreamTime tick = mDestination->GraphTimeToStreamTime(aFrom);
+      if (mPan.GetConstantValue(tick, &panning)) {
+        mPan.SetComputedValue(panning);
+        constantPan = true;
+      } else {
+        mPan.GetValuesAtTime(tick, values, WEBAUDIO_BLOCK_SIZE);
+        panning = values[0];
+        constantPan = std::all_of(values + 1,
+                                  values + WEBAUDIO_BLOCK_SIZE,
+                                  [panning](float aPan) { return aPan == panning; });
+      }
+    }
+
+    if (constantPan) {
+      // Mono pan==0 only skips the -3 dB equal-power law when unautomated.
+      if (panning == 0.0f &&
+          (aInput.ChannelCount() == 2 || mPan.HasSimpleValue())) {
+        if (aInput.ChannelCount() == 2) {
+          *aOutput = aInput;
+        } else {
+          MOZ_ASSERT(aInput.ChannelCount() == 1);
+          aOutput->AllocateChannels(2);
+          GainMonoToStereo(aInput, aOutput, aInput.mVolume, aInput.mVolume);
+        }
+        return;
+      }
+
+      aOutput->AllocateChannels(2);
+      float gainL, gainR;
+      GetGainValuesForPanning(panning, monoToStereo, gainL, gainR);
+      ApplyStereoPanning(aInput, aOutput, gainL, gainR, panning <= 0);
+      // The stereo dry side also needs the input volume.
+      aOutput->mVolume = aInput.mVolume;
+      return;
+    }
+
+    aOutput->AllocateChannels(2);
+    float computedGain[2*WEBAUDIO_BLOCK_SIZE + 4];
+    bool onLeft[WEBAUDIO_BLOCK_SIZE];
+
+    float* alignedComputedGain = ALIGNED16(computedGain);
+    ASSERT_ALIGNED16(alignedComputedGain);
+    float left, right;
+    for (size_t counter = 0; counter < WEBAUDIO_BLOCK_SIZE; ++counter) {
+      if (counter == 0 || values[counter] != values[counter - 1]) {
+        GetGainValuesForPanning(values[counter], monoToStereo, left, right);
+      }
+
+      alignedComputedGain[counter] = left;
+      alignedComputedGain[WEBAUDIO_BLOCK_SIZE + counter] = right;
+      onLeft[counter] = values[counter] <= 0;
+    }
+
+    // Apply the gain to the output buffer
+    ApplyStereoPanning(aInput, aOutput, alignedComputedGain, &alignedComputedGain[WEBAUDIO_BLOCK_SIZE], onLeft);
+    aOutput->mVolume = aInput.mVolume;
   }
 
   virtual size_t SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const override
@@ -169,6 +180,10 @@ public:
 
   AudioNodeStream* mDestination;
   AudioParamTimeline mPan;
+  float mLastPanning = 2.0f;
+  float mLastGainL = 0.0f;
+  float mLastGainR = 0.0f;
+  bool mLastMonoToStereo = false;
 };
 
 StereoPannerNode::StereoPannerNode(AudioContext* aContext)

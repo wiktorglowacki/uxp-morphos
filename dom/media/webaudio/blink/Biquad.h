@@ -66,9 +66,35 @@ public:
     // (The zeroes will be the inverse of the poles)
     void setAllpassPole(const Complex& pole);
 
+    bool isIdentity() const
+    {
+        return m_b0 == 1.0 && m_b1 == 0.0 && m_b2 == 0.0 &&
+               m_a1 == 0.0 && m_a2 == 0.0;
+    }
+
+    // Keep filter delay line current during identity bypass so switching to
+    // non-identity coefficients mid-stream is click-free.
+    void recordIdentityBlock(const float* aSource, float aVolume, size_t aFrames)
+    {
+        if (aFrames >= 2) {
+            m_x2 = m_y2 = double(aSource[aFrames - 2]) * aVolume;
+            m_x1 = m_y1 = double(aSource[aFrames - 1]) * aVolume;
+        } else if (aFrames == 1) {
+            m_x2 = m_x1;
+            m_y2 = m_y1;
+            m_x1 = m_y1 = double(aSource[0]) * aVolume;
+        }
+    }
+
+    bool hasNonZeroState() const { return m_y1 || m_y2 || m_x1 || m_x2; }
+
     // Return true iff the next output block will contain sound even with
     // silent input.
-    bool hasTail() const { return m_y1 || m_y2 || m_x1 || m_x2; }
+    bool hasTail() const
+    {
+        return (m_b1 != 0.0 || m_b2 != 0.0 || m_a1 != 0.0 || m_a2 != 0.0) &&
+               hasNonZeroState();
+    }
 
     // Resets filter state
     void reset();

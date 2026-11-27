@@ -79,13 +79,25 @@ public:
       // in the buffer with the gain vector.
       // Compute the gain values for the duration of the input AudioChunk
       StreamTime tick = mDestination->GraphTimeToStreamTime(aFrom);
+      float gain;
+      if (mGain.GetConstantValue(tick, &gain)) {
+        mGain.SetComputedValue(gain);
+        if (gain == 0.0f) {
+          aOutput->SetNull(WEBAUDIO_BLOCK_SIZE);
+        } else {
+          *aOutput = aInput;
+          aOutput->mVolume *= gain;
+        }
+        return;
+      }
+
       float computedGain[WEBAUDIO_BLOCK_SIZE + 4];
       float* alignedComputedGain = ALIGNED16(computedGain);
       ASSERT_ALIGNED16(alignedComputedGain);
       mGain.GetValuesAtTime(tick, alignedComputedGain, WEBAUDIO_BLOCK_SIZE);
 
       // A block of one gain value takes the simple-value path.
-      float gain = alignedComputedGain[0];
+      gain = alignedComputedGain[0];
       if (std::all_of(alignedComputedGain + 1,
                       alignedComputedGain + WEBAUDIO_BLOCK_SIZE,
                       [gain](float aGain) { return aGain == gain; })) {

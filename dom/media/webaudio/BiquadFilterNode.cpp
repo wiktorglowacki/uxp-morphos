@@ -123,15 +123,19 @@ public:
     switch (aIndex) {
     case FREQUENCY:
       mFrequency.InsertEvent<int64_t>(aEvent);
+      mBiquadParametersValid = false;
       break;
     case DETUNE:
       mDetune.InsertEvent<int64_t>(aEvent);
+      mBiquadParametersValid = false;
       break;
     case Q:
       mQ.InsertEvent<int64_t>(aEvent);
+      mBiquadParametersValid = false;
       break;
     case GAIN:
       mGain.InsertEvent<int64_t>(aEvent);
+      mBiquadParametersValid = false;
       break;
     default:
       NS_ERROR("Bad BiquadFilterNodeEngine TimelineParameter");
@@ -148,10 +152,18 @@ public:
     float* alignedInputBuffer = ALIGNED16(inputBuffer);
     ASSERT_ALIGNED16(alignedInputBuffer);
 
+    const bool simpleParams = mFrequency.HasSimpleValue() &&
+                              mQ.HasSimpleValue() &&
+                              mGain.HasSimpleValue() &&
+                              mDetune.HasSimpleValue();
+
     if (aInput.IsNull()) {
+      // Only skip tail decay when coefficients are guaranteed unchanged.
+      const bool paramsUnchanged = mBiquadParametersValid && simpleParams;
       bool hasTail = false;
       for (uint32_t i = 0; i < mBiquads.Length(); ++i) {
-        if (mBiquads[i].hasTail()) {
+        if (paramsUnchanged ? mBiquads[i].hasTail()
+                            : mBiquads[i].hasNonZeroState()) {
           hasTail = true;
           break;
         }
@@ -191,18 +203,42 @@ public:
     }
 
     uint32_t numberOfChannels = mBiquads.Length();
-    aOutput->AllocateChannels(numberOfChannels);
+    StreamTime pos = simpleParams ? 0 : mDestination->GraphTimeToStreamTime(aFrom);
 
-    StreamTime pos = mDestination->GraphTimeToStreamTime(aFrom);
-
-    double freq = mFrequency.GetValueAtTime(pos);
-    double q = mQ.GetValueAtTime(pos);
-    double gain = mGain.GetValueAtTime(pos);
-    double detune = mDetune.GetValueAtTime(pos);
+    double freq = mFrequency.HasSimpleValue() ? mFrequency.GetValue() : mFrequency.GetValueAtTime(pos);
+    double q = mQ.HasSimpleValue() ? mQ.GetValue() : mQ.GetValueAtTime(pos);
+    double gain = mGain.HasSimpleValue() ? mGain.GetValue() : mGain.GetValueAtTime(pos);
+    double detune = mDetune.HasSimpleValue() ? mDetune.GetValue() : mDetune.GetValueAtTime(pos);
 
     const double parameters[4] = {freq, q, gain, detune};
     const bool updateParameters = !mBiquadParametersValid ||
       memcmp(mLastBiquadParameters, parameters, sizeof(parameters)) != 0;
+
+    if (updateParameters) {
+      for (uint32_t i = 0; i < numberOfChannels; ++i) {
+        SetParamsOnBiquad(mBiquads[i], aStream->SampleRate(), mType, freq, q, gain, detune);
+      }
+      mBiquadParametersValid =
+        mType >= BiquadFilterType::Lowpass && mType <= BiquadFilterType::Allpass &&
+        mozilla::IsFinite(freq) && mozilla::IsFinite(q) &&
+        mozilla::IsFinite(gain) && mozilla::IsFinite(detune);
+      if (mBiquadParametersValid) {
+        memcpy(mLastBiquadParameters, parameters, sizeof(parameters));
+      }
+    }
+
+    if (!aInput.IsNull() && numberOfChannels > 0 && mBiquads[0].isIdentity()) {
+      for (uint32_t i = 0; i < numberOfChannels; ++i) {
+        mBiquads[i].recordIdentityBlock(
+          static_cast<const float*>(aInput.mChannelData[i]),
+          aInput.mVolume,
+          aInput.GetDuration());
+      }
+      *aOutput = aInput;
+      return;
+    }
+
+    aOutput->AllocateChannels(numberOfChannels);
 
     for (uint32_t i = 0; i < numberOfChannels; ++i) {
       const float* input;
@@ -215,23 +251,10 @@ public:
           input = alignedInputBuffer;
         }
       }
-      if (updateParameters) {
-        SetParamsOnBiquad(mBiquads[i], aStream->SampleRate(), mType, freq, q, gain, detune);
-      }
 
       mBiquads[i].process(input,
                           aOutput->ChannelFloatsForWrite(i),
                           aInput.GetDuration());
-    }
-
-    if (updateParameters) {
-      mBiquadParametersValid =
-        mType >= BiquadFilterType::Lowpass && mType <= BiquadFilterType::Allpass &&
-        mozilla::IsFinite(freq) && mozilla::IsFinite(q) &&
-        mozilla::IsFinite(gain) && mozilla::IsFinite(detune);
-      if (mBiquadParametersValid) {
-        memcpy(mLastBiquadParameters, parameters, sizeof(parameters));
-      }
     }
   }
 

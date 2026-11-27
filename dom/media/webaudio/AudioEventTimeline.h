@@ -323,6 +323,10 @@ public:
     return true;
   }
 
+  // Keep mComputedValue in sync when callers short-circuit GetValuesAtTime
+  // via GetConstantValue so a later SetTarget starts from the true value.
+  void SetComputedValue(float aValue) { mComputedValue = aValue; }
+
   float Value() const
   {
     // TODO: Return the current value based on the timeline of the AudioContext
