@@ -415,9 +415,16 @@ with tempfile.TemporaryDirectory(prefix='morphos-clipboard-host-') as tmp:
     if fixed.returncode:
         raise SystemExit(fixed.stderr)
     baseline = '665c5fc95ea0a4e2bf67dfb4c6533e51ddd91a70'
-    old_source = subprocess.check_output(['git', 'show', baseline + ':widget/morphos/nsClipboard.cpp'], cwd=platform, text=True)
-    old_header = subprocess.check_output(['git', 'show', baseline + ':widget/morphos/nsClipboard.h'], cwd=platform, text=True)
-    old = run(old_source, old_header, directory, old=True)
-    if old.returncode == 0 or 'nativePlain==codec.to_bytes(text)' not in old.stderr:
-        raise SystemExit('Old in-process source did not fail the native write control: ' + old.stdout + old.stderr)
-    print('MORPHOS-CLIPBOARD-OLD: expected native-write negative')
+    has_baseline = subprocess.run(
+        ['git', 'cat-file', '-e', baseline + ':widget/morphos/nsClipboard.cpp'],
+        cwd=platform, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ).returncode == 0
+    if has_baseline:
+        old_source = subprocess.check_output(['git', 'show', baseline + ':widget/morphos/nsClipboard.cpp'], cwd=platform, text=True)
+        old_header = subprocess.check_output(['git', 'show', baseline + ':widget/morphos/nsClipboard.h'], cwd=platform, text=True)
+        old = run(old_source, old_header, directory, old=True)
+        if old.returncode == 0 or 'nativePlain==codec.to_bytes(text)' not in old.stderr:
+            raise SystemExit('Old in-process source did not fail the native write control: ' + old.stdout + old.stderr)
+        print('MORPHOS-CLIPBOARD-OLD: expected native-write negative')
+    else:
+        print('MORPHOS-CLIPBOARD-OLD: skipped (baseline commit not in clone)')
