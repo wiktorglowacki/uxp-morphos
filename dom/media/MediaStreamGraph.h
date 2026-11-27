@@ -650,6 +650,10 @@ protected:
    * suspended when this is > 0.
    */
   int32_t mSuspendedCount;
+  // Graph-thread-only dormant suspended stream tracking.
+  GraphTime mDormantSince = 0;
+  int32_t mSuspendedIndex = -1;
+  bool mIsDormant = false;
 
   /**
    * When true, this means the stream will be finished once all

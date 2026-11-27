@@ -82,11 +82,65 @@ MediaStreamGraphImpl::~MediaStreamGraphImpl()
   LIFECYCLE_LOG("MediaStreamGraphImpl::~MediaStreamGraphImpl\n");
 }
 
+bool
+MediaStreamGraphImpl::CanBeDormant(MediaStream* aStream)
+{
+  return !aStream->AsSourceStream() &&
+         !aStream->MainThreadNeedsUpdates() &&
+         !aStream->mFinished &&
+         aStream->mListeners.IsEmpty() &&
+         aStream->mTracks.GetEnd() == 0;
+}
+
+void
+MediaStreamGraphImpl::AddToSuspendedArray(nsTArray<MediaStream*>& aArray,
+                                          MediaStream* aStream,
+                                          bool aDormant)
+{
+  MOZ_ASSERT(aStream->mSuspendedIndex == -1);
+  MOZ_ASSERT(!aStream->mIsDormant);
+  aStream->mSuspendedIndex = static_cast<int32_t>(aArray.Length());
+  aStream->mIsDormant = aDormant;
+  aArray.AppendElement(aStream);
+}
+
+void
+MediaStreamGraphImpl::RemoveFromSuspendedArray(nsTArray<MediaStream*>& aArray,
+                                               MediaStream* aStream)
+{
+  int32_t idx = aStream->mSuspendedIndex;
+  MOZ_ASSERT(idx >= 0 && static_cast<uint32_t>(idx) < aArray.Length());
+  MOZ_ASSERT(aArray[idx] == aStream);
+  uint32_t last = aArray.Length() - 1;
+  if (static_cast<uint32_t>(idx) != last) {
+    MediaStream* moved = aArray[last];
+    aArray[idx] = moved;
+    moved->mSuspendedIndex = idx;
+  }
+  aArray.RemoveElementAt(last);
+  aStream->mSuspendedIndex = -1;
+  aStream->mIsDormant = false;
+}
+
+void
+MediaStreamGraphImpl::EnsureNotDormant(MediaStream* aStream)
+{
+  if (!aStream->mIsDormant) {
+    return;
+  }
+  MOZ_ASSERT(aStream->IsSuspended());
+  RemoveFromSuspendedArray(mDormantStreams, aStream);
+  aStream->mTracksStartTime += (mProcessedTime - aStream->mDormantSince);
+  aStream->mStartBlocking = mStateComputedTime;
+  AddToSuspendedArray(mSuspendedStreams, aStream, false);
+}
+
 void
 MediaStreamGraphImpl::FinishStream(MediaStream* aStream)
 {
   if (aStream->mFinished)
     return;
+  EnsureNotDormant(aStream);
   STREAM_LOG(LogLevel::Debug, ("MediaStream %p will finish", aStream));
 #ifdef DEBUG
   for (StreamTracks::TrackIter track(aStream->mTracks);
@@ -119,7 +173,14 @@ MediaStreamGraphImpl::AddStreamGraphThread(MediaStream* aStream)
   }
 
   if (aStream->IsSuspended()) {
-    mSuspendedStreams.AppendElement(aStream);
+    if (CanBeDormant(aStream)) {
+      aStream->mDormantSince = mProcessedTime;
+      aStream->mNotifiedBlocked = true;
+      aStream->mStartBlocking = mStateComputedTime;
+      AddToSuspendedArray(mDormantStreams, aStream, true);
+    } else {
+      AddToSuspendedArray(mSuspendedStreams, aStream, false);
+    }
     STREAM_LOG(LogLevel::Debug, ("Adding media stream %p to the graph, in the suspended stream array", aStream));
   } else {
     mStreams.AppendElement(aStream);
@@ -149,8 +210,10 @@ MediaStreamGraphImpl::RemoveStreamGraphThread(MediaStream* aStream)
   SetStreamOrderDirty();
 
   if (aStream->IsSuspended()) {
-    mSuspendedStreams.RemoveElement(aStream);
+    RemoveFromSuspendedArray(
+      aStream->mIsDormant ? mDormantStreams : mSuspendedStreams, aStream);
   } else {
+    MOZ_ASSERT(aStream->mSuspendedIndex == -1 && !aStream->mIsDormant);
     mStreams.RemoveElement(aStream);
   }
 
@@ -316,55 +379,58 @@ MediaStreamGraphImpl::IterationEnd() const
 void
 MediaStreamGraphImpl::UpdateCurrentTimeForStreams(GraphTime aPrevCurrentTime)
 {
-  for (MediaStream* stream : AllStreams()) {
-    bool isAnyBlocked = stream->mStartBlocking < mStateComputedTime;
-    bool isAnyUnblocked = stream->mStartBlocking > aPrevCurrentTime;
+  nsTArray<MediaStream*>* streamArrays[2] = { &mStreams, &mSuspendedStreams };
+  for (nsTArray<MediaStream*>* streams : streamArrays) {
+    for (MediaStream* stream : *streams) {
+      bool isAnyBlocked = stream->mStartBlocking < mStateComputedTime;
+      bool isAnyUnblocked = stream->mStartBlocking > aPrevCurrentTime;
 
-    // Calculate blocked time and fire Blocked/Unblocked events
-    GraphTime blockedTime = mStateComputedTime - stream->mStartBlocking;
-    NS_ASSERTION(blockedTime >= 0, "Error in blocking time");
-    stream->AdvanceTimeVaryingValuesToCurrentTime(mStateComputedTime,
-                                                  blockedTime);
-    STREAM_LOG(LogLevel::Verbose,
-               ("MediaStream %p bufferStartTime=%f blockedTime=%f", stream,
-                MediaTimeToSeconds(stream->mTracksStartTime),
-                MediaTimeToSeconds(blockedTime)));
-    stream->mStartBlocking = mStateComputedTime;
+      // Calculate blocked time and fire Blocked/Unblocked events
+      GraphTime blockedTime = mStateComputedTime - stream->mStartBlocking;
+      NS_ASSERTION(blockedTime >= 0, "Error in blocking time");
+      stream->AdvanceTimeVaryingValuesToCurrentTime(mStateComputedTime,
+                                                    blockedTime);
+      STREAM_LOG(LogLevel::Verbose,
+                 ("MediaStream %p bufferStartTime=%f blockedTime=%f", stream,
+                  MediaTimeToSeconds(stream->mTracksStartTime),
+                  MediaTimeToSeconds(blockedTime)));
+      stream->mStartBlocking = mStateComputedTime;
 
-    if (isAnyUnblocked && stream->mNotifiedBlocked) {
-      for (uint32_t j = 0; j < stream->mListeners.Length(); ++j) {
-        MediaStreamListener* l = stream->mListeners[j];
-        l->NotifyBlockingChanged(this, MediaStreamListener::UNBLOCKED);
+      if (isAnyUnblocked && stream->mNotifiedBlocked) {
+        for (uint32_t j = 0; j < stream->mListeners.Length(); ++j) {
+          MediaStreamListener* l = stream->mListeners[j];
+          l->NotifyBlockingChanged(this, MediaStreamListener::UNBLOCKED);
+        }
+        stream->mNotifiedBlocked = false;
       }
-      stream->mNotifiedBlocked = false;
-    }
-    if (isAnyBlocked && !stream->mNotifiedBlocked) {
-      for (uint32_t j = 0; j < stream->mListeners.Length(); ++j) {
-        MediaStreamListener* l = stream->mListeners[j];
-        l->NotifyBlockingChanged(this, MediaStreamListener::BLOCKED);
+      if (isAnyBlocked && !stream->mNotifiedBlocked) {
+        for (uint32_t j = 0; j < stream->mListeners.Length(); ++j) {
+          MediaStreamListener* l = stream->mListeners[j];
+          l->NotifyBlockingChanged(this, MediaStreamListener::BLOCKED);
+        }
+        stream->mNotifiedBlocked = true;
       }
-      stream->mNotifiedBlocked = true;
-    }
 
-    if (isAnyUnblocked) {
-      NS_ASSERTION(!stream->mNotifiedFinished,
-        "Shouldn't have already notified of finish *and* have output!");
-      for (uint32_t j = 0; j < stream->mListeners.Length(); ++j) {
-        MediaStreamListener* l = stream->mListeners[j];
-        l->NotifyOutput(this, mProcessedTime);
+      if (isAnyUnblocked) {
+        NS_ASSERTION(!stream->mNotifiedFinished,
+          "Shouldn't have already notified of finish *and* have output!");
+        for (uint32_t j = 0; j < stream->mListeners.Length(); ++j) {
+          MediaStreamListener* l = stream->mListeners[j];
+          l->NotifyOutput(this, mProcessedTime);
+        }
       }
-    }
 
-    // The stream is fully finished when all of its track data has been played
-    // out.
-    if (stream->mFinished && !stream->mNotifiedFinished &&
-        mProcessedTime >=
-          stream->StreamTimeToGraphTime(stream->GetStreamTracks().GetAllTracksEnd())) {
-      stream->mNotifiedFinished = true;
-      SetStreamOrderDirty();
-      for (uint32_t j = 0; j < stream->mListeners.Length(); ++j) {
-        MediaStreamListener* l = stream->mListeners[j];
-        l->NotifyEvent(this, MediaStreamGraphEvent::EVENT_FINISHED);
+      // The stream is fully finished when all of its track data has been played
+      // out.
+      if (stream->mFinished && !stream->mNotifiedFinished &&
+          mProcessedTime >=
+            stream->StreamTimeToGraphTime(stream->GetStreamTracks().GetAllTracksEnd())) {
+        stream->mNotifiedFinished = true;
+        SetStreamOrderDirty();
+        for (uint32_t j = 0; j < stream->mListeners.Length(); ++j) {
+          MediaStreamListener* l = stream->mListeners[j];
+          l->NotifyEvent(this, MediaStreamGraphEvent::EVENT_FINISHED);
+        }
       }
     }
   }
@@ -412,7 +478,7 @@ MediaStreamGraphImpl::ProcessChunkMetadataForInterval(MediaStream* aStream,
 void
 MediaStreamGraphImpl::ProcessChunkMetadata(GraphTime aPrevCurrentTime)
 {
-  for (MediaStream* stream : AllStreams()) {
+  for (MediaStream* stream : mStreams) {
     StreamTime iterationStart = stream->GraphTimeToStreamTime(aPrevCurrentTime);
     StreamTime iterationEnd = stream->GraphTimeToStreamTime(mProcessedTime);
     for (StreamTracks::TrackIter tracks(stream->mTracks);
@@ -628,8 +694,17 @@ MediaStreamGraphImpl::UpdateStreamOrder()
   // Rearrange dfsStack order as required to DFS upstream and pop streams
   // in processing order to place in mStreams.
   while (auto ps = static_cast<ProcessedMediaStream*>(dfsStack.getFirst())) {
-    const auto& inputs = ps->mInputs;
     MOZ_ASSERT(ps->AsProcessedStream());
+    const nsTArray<MediaInputPort*>* inputArrays[2];
+    uint32_t inputArrayCount;
+    if (AudioNodeStream* ns = ps->AsAudioNodeStream()) {
+      inputArrays[0] = &ns->ActiveInputs();
+      inputArrays[1] = &ns->AuxOrderInputs();
+      inputArrayCount = 2;
+    } else {
+      inputArrays[0] = &ps->mInputs;
+      inputArrayCount = 1;
+    }
     if (ps->mCycleMarker == NOT_VISITED) {
       // Record the position on the visited stack, so that any searches
       // finding this stream again know how much of the stack is in the cycle.
@@ -637,17 +712,20 @@ MediaStreamGraphImpl::UpdateStreamOrder()
       --nextStackMarker;
       // Not-visited input streams should be processed first.
       // SourceMediaStreams have already been ordered.
-      for (uint32_t i = inputs.Length(); i--; ) {
-        if (inputs[i]->mSource->IsSuspended()) {
-          continue;
-        }
-        auto input = inputs[i]->mSource->AsProcessedStream();
-        if (input && input->mCycleMarker == NOT_VISITED) {
-          // It can be that this stream has an input which is from a suspended
-          // AudioContext.
-          if (input->isInList()) {
-            input->remove();
-            dfsStack.insertFront(input);
+      for (uint32_t a = 0; a < inputArrayCount; ++a) {
+        const auto& inputs = *inputArrays[a];
+        for (uint32_t i = inputs.Length(); i--; ) {
+          if (inputs[i]->mSource->IsSuspended()) {
+            continue;
+          }
+          auto input = inputs[i]->mSource->AsProcessedStream();
+          if (input && input->mCycleMarker == NOT_VISITED) {
+            // It can be that this stream has an input which is from a suspended
+            // AudioContext.
+            if (input->isInList()) {
+              input->remove();
+              dfsStack.insertFront(input);
+            }
           }
         }
       }
@@ -663,13 +741,16 @@ MediaStreamGraphImpl::UpdateStreamOrder()
     // variation from Tarjan's SCC algorithm, this does not include |ps|
     // unless it is part of the cycle.
     uint32_t cycleStackMarker = 0;
-    for (uint32_t i = inputs.Length(); i--; ) {
-      if (inputs[i]->mSource->IsSuspended()) {
-        continue;
-      }
-      auto input = inputs[i]->mSource->AsProcessedStream();
-      if (input) {
-        cycleStackMarker = std::max(cycleStackMarker, input->mCycleMarker);
+    for (uint32_t a = 0; a < inputArrayCount; ++a) {
+      const auto& inputs = *inputArrays[a];
+      for (uint32_t i = inputs.Length(); i--; ) {
+        if (inputs[i]->mSource->IsSuspended()) {
+          continue;
+        }
+        auto input = inputs[i]->mSource->AsProcessedStream();
+        if (input) {
+          cycleStackMarker = std::max(cycleStackMarker, input->mCycleMarker);
+        }
       }
     }
 
@@ -1142,17 +1223,20 @@ MediaStreamGraphImpl::PrepareUpdatesToMainThreadState(bool aFinalUpdate)
 
     mStreamUpdates.SetCapacity(mStreamUpdates.Length() + mStreams.Length() +
         mSuspendedStreams.Length());
-    for (MediaStream* stream : AllStreams()) {
-      if (!stream->MainThreadNeedsUpdates()) {
-        continue;
+    nsTArray<MediaStream*>* streamArrays[2] = { &mStreams, &mSuspendedStreams };
+    for (nsTArray<MediaStream*>* streams : streamArrays) {
+      for (MediaStream* stream : *streams) {
+        if (!stream->MainThreadNeedsUpdates()) {
+          continue;
+        }
+        StreamUpdate* update = mStreamUpdates.AppendElement();
+        update->mStream = stream;
+        // No blocking to worry about here, since we've passed
+        // UpdateCurrentTimeForStreams.
+        update->mNextMainThreadCurrentTime =
+          stream->GraphTimeToStreamTime(mProcessedTime);
+        update->mNextMainThreadFinished = stream->mNotifiedFinished;
       }
-      StreamUpdate* update = mStreamUpdates.AppendElement();
-      update->mStream = stream;
-      // No blocking to worry about here, since we've passed
-      // UpdateCurrentTimeForStreams.
-      update->mNextMainThreadCurrentTime =
-        stream->GraphTimeToStreamTime(mProcessedTime);
-      update->mNextMainThreadFinished = stream->mNotifiedFinished;
     }
     if (!mPendingUpdateRunnables.IsEmpty()) {
       mUpdateRunnables.AppendElements(Move(mPendingUpdateRunnables));
@@ -1452,7 +1536,7 @@ MediaStreamGraphImpl::OneIteration(GraphTime aStateEnd)
     ++s.it;
     s.order += pfOrdered;
     s.streams += mStreams.Length();
-    s.susp += mSuspendedStreams.Length();
+    s.susp += mSuspendedStreams.Length() + mDormantStreams.Length();
     for (MediaStream* stream : mStreams) {
       AudioNodeStream* n = stream->AsAudioNodeStream();
       if (!n) {
@@ -2096,6 +2180,9 @@ MediaStream::FindTrack(TrackID aID)
 StreamTracks::Track*
 MediaStream::EnsureTrack(TrackID aTrackId)
 {
+  if (mIsDormant) {
+    GraphImpl()->EnsureNotDormant(this);
+  }
   StreamTracks::Track* track = mTracks.FindTrack(aTrackId);
   if (!track) {
     nsAutoPtr<MediaSegment> segment(new AudioSegment());
@@ -2384,6 +2471,7 @@ MediaStream::Resume()
 void
 MediaStream::AddListenerImpl(already_AddRefed<MediaStreamListener> aListener)
 {
+  GraphImpl()->EnsureNotDormant(this);
   MediaStreamListener* listener = *mListeners.AppendElement() = aListener;
   listener->NotifyBlockingChanged(GraphImpl(),
     mNotifiedBlocked ? MediaStreamListener::BLOCKED : MediaStreamListener::UNBLOCKED);
@@ -3823,7 +3911,14 @@ MediaStreamGraphImpl::IncrementSuspendCount(MediaStream* aStream)
   if (!aStream->IsSuspended()) {
     MOZ_ASSERT(mStreams.Contains(aStream));
     mStreams.RemoveElement(aStream);
-    mSuspendedStreams.AppendElement(aStream);
+    if (CanBeDormant(aStream)) {
+      aStream->mDormantSince = mProcessedTime;
+      aStream->mNotifiedBlocked = true;
+      aStream->mStartBlocking = mStateComputedTime;
+      AddToSuspendedArray(mDormantStreams, aStream, true);
+    } else {
+      AddToSuspendedArray(mSuspendedStreams, aStream, false);
+    }
     SetStreamOrderDirty();
   }
   aStream->IncrementSuspendCount();
@@ -3835,8 +3930,14 @@ MediaStreamGraphImpl::DecrementSuspendCount(MediaStream* aStream)
   bool wasSuspended = aStream->IsSuspended();
   aStream->DecrementSuspendCount();
   if (wasSuspended && !aStream->IsSuspended()) {
-    MOZ_ASSERT(mSuspendedStreams.Contains(aStream));
-    mSuspendedStreams.RemoveElement(aStream);
+    if (aStream->mIsDormant) {
+      RemoveFromSuspendedArray(mDormantStreams, aStream);
+      aStream->mTracksStartTime += (mProcessedTime - aStream->mDormantSince);
+      aStream->mStartBlocking = mStateComputedTime;
+    } else {
+      MOZ_ASSERT(mSuspendedStreams.Contains(aStream));
+      RemoveFromSuspendedArray(mSuspendedStreams, aStream);
+    }
     mStreams.AppendElement(aStream);
     ProcessedMediaStream* ps = aStream->AsProcessedStream();
     if (ps) {
@@ -3860,15 +3961,20 @@ MediaStreamGraphImpl::SuspendOrResumeStreams(AudioContextOperation aAudioContext
     }
   }
   STREAM_LOG(LogLevel::Debug, ("Moving streams between suspended and running"
-      "state: mStreams: %d, mSuspendedStreams: %d\n", mStreams.Length(),
-      mSuspendedStreams.Length()));
+      "state: mStreams: %d, mSuspendedStreams: %d, mDormantStreams: %d\n",
+      mStreams.Length(), mSuspendedStreams.Length(), mDormantStreams.Length()));
 #ifdef DEBUG
-  // The intersection of the two arrays should be null.
+  // The intersection of the running and suspended/dormant arrays should be null.
   for (uint32_t i = 0; i < mStreams.Length(); i++) {
     for (uint32_t j = 0; j < mSuspendedStreams.Length(); j++) {
       MOZ_ASSERT(
         mStreams[i] != mSuspendedStreams[j],
         "The suspended stream set and running stream set are not disjoint.");
+    }
+    for (uint32_t j = 0; j < mDormantStreams.Length(); j++) {
+      MOZ_ASSERT(
+        mStreams[i] != mDormantStreams[j],
+        "The dormant stream set and running stream set are not disjoint.");
     }
   }
 #endif

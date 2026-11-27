@@ -54,6 +54,8 @@ AudioNodeStream::AudioNodeStream(AudioNodeEngine* aEngine,
 AudioNodeStream::~AudioNodeStream()
 {
   MOZ_ASSERT(mActiveInputCount == 0);
+  MOZ_ASSERT(mActiveInputs.IsEmpty());
+  MOZ_ASSERT(mAuxOrderInputs.IsEmpty());
   MOZ_COUNT_DTOR(AudioNodeStream);
 }
 
@@ -99,6 +101,8 @@ AudioNodeStream::SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) const
 
   amount += ProcessedMediaStream::SizeOfExcludingThis(aMallocSizeOf);
   amount += mLastChunks.ShallowSizeOfExcludingThis(aMallocSizeOf);
+  amount += mActiveInputs.ShallowSizeOfExcludingThis(aMallocSizeOf);
+  amount += mAuxOrderInputs.ShallowSizeOfExcludingThis(aMallocSizeOf);
   for (size_t i = 0; i < mLastChunks.Length(); i++) {
     // NB: This is currently unshared only as there are instances of
     //     double reporting in DMD otherwise.
@@ -408,22 +412,21 @@ void
 AudioNodeStream::ObtainInputBlock(AudioBlock& aTmpChunk,
                                   uint32_t aPortIndex)
 {
-  uint32_t inputCount = mInputs.Length();
+  uint32_t inputCount = mActiveInputs.Length();
   uint32_t outputChannelCount = 1;
   AutoTArray<const AudioBlock*,250> inputChunks;
   for (uint32_t i = 0; i < inputCount; ++i) {
-    if (aPortIndex != mInputs[i]->InputNumber()) {
+    MediaInputPort* port = mActiveInputs[i];
+    if (aPortIndex != port->InputNumber()) {
       // This input is connected to a different port
       continue;
     }
-    MediaStream* s = mInputs[i]->GetSource();
+    MediaStream* s = port->GetSource();
     AudioNodeStream* a = static_cast<AudioNodeStream*>(s);
     MOZ_ASSERT(a == s->AsAudioNodeStream());
-    if (a->IsAudioParamStream()) {
-      continue;
-    }
+    MOZ_ASSERT(!a->IsAudioParamStream());
 
-    const AudioBlock* chunk = &a->mLastChunks[mInputs[i]->OutputNumber()];
+    const AudioBlock* chunk = &a->mLastChunks[port->OutputNumber()];
     MOZ_ASSERT(chunk);
     if (chunk->IsNull() || chunk->mChannelData.IsEmpty()) {
       continue;
@@ -685,9 +688,12 @@ AudioNodeStream::AddInput(MediaInputPort* aPort)
 {
   ProcessedMediaStream::AddInput(aPort);
   AudioNodeStream* ns = aPort->GetSource()->AsAudioNodeStream();
+  if (ns && (ns->IsAudioParamStream() || (ns->mFlags & EXTERNAL_OUTPUT))) {
+    mAuxOrderInputs.AppendElement(aPort);
+  }
   // Streams that are not AudioNodeStreams are considered active.
   if (!ns || (ns->mIsActive && !ns->IsAudioParamStream())) {
-    IncrementActiveInputCount();
+    AddActiveInput(aPort);
   }
 }
 void
@@ -695,9 +701,13 @@ AudioNodeStream::RemoveInput(MediaInputPort* aPort)
 {
   ProcessedMediaStream::RemoveInput(aPort);
   AudioNodeStream* ns = aPort->GetSource()->AsAudioNodeStream();
+  if (ns && (ns->IsAudioParamStream() || (ns->mFlags & EXTERNAL_OUTPUT))) {
+    DebugOnly<bool> removed = mAuxOrderInputs.RemoveElement(aPort);
+    MOZ_ASSERT(removed);
+  }
   // Streams that are not AudioNodeStreams are considered active.
   if (!ns || (ns->mIsActive && !ns->IsAudioParamStream())) {
-    DecrementActiveInputCount();
+    RemoveActiveInput(aPort);
   }
 }
 
@@ -721,7 +731,7 @@ AudioNodeStream::SetActive()
   for (const auto& consumer : mConsumers) {
     AudioNodeStream* ns = consumer->GetDestination()->AsAudioNodeStream();
     if (ns) {
-      ns->IncrementActiveInputCount();
+      ns->AddActiveInput(consumer);
     }
   }
 }
@@ -773,23 +783,29 @@ AudioNodeStream::CheckForInactive()
   for (const auto& consumer : mConsumers) {
     AudioNodeStream* ns = consumer->GetDestination()->AsAudioNodeStream();
     if (ns) {
-      ns->DecrementActiveInputCount();
+      ns->RemoveActiveInput(consumer);
     }
   }
 }
 
 void
-AudioNodeStream::IncrementActiveInputCount()
+AudioNodeStream::AddActiveInput(MediaInputPort* aPort)
 {
+  MOZ_ASSERT(!mActiveInputs.Contains(aPort));
+  mActiveInputs.AppendElement(aPort);
   ++mActiveInputCount;
+  MOZ_ASSERT(mActiveInputs.Length() == mActiveInputCount);
   SetActive();
 }
 
 void
-AudioNodeStream::DecrementActiveInputCount()
+AudioNodeStream::RemoveActiveInput(MediaInputPort* aPort)
 {
   MOZ_ASSERT(mActiveInputCount > 0);
+  DebugOnly<bool> removed = mActiveInputs.RemoveElement(aPort);
+  MOZ_ASSERT(removed);
   --mActiveInputCount;
+  MOZ_ASSERT(mActiveInputs.Length() == mActiveInputCount);
   CheckForInactive();
 }
 

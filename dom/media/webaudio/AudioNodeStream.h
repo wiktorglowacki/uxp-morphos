@@ -146,6 +146,14 @@ public:
   {
     return mLastChunks;
   }
+  const nsTArray<MediaInputPort*>& ActiveInputs() const
+  {
+    return mActiveInputs;
+  }
+  const nsTArray<MediaInputPort*>& AuxOrderInputs() const
+  {
+    return mAuxOrderInputs;
+  }
   bool MainThreadNeedsUpdates() const override
   {
     return ((mFlags & NEED_MAIN_THREAD_FINISHED) && mFinished) ||
@@ -203,8 +211,8 @@ protected:
 
   uint32_t ComputedNumberOfChannels(uint32_t aInputChannelCount);
   void ObtainInputBlock(AudioBlock& aTmpChunk, uint32_t aPortIndex);
-  void IncrementActiveInputCount();
-  void DecrementActiveInputCount();
+  void AddActiveInput(MediaInputPort* aPort);
+  void RemoveActiveInput(MediaInputPort* aPort);
 
   // The engine that will generate output for this node.
   nsAutoPtr<AudioNodeEngine> mEngine;
@@ -213,6 +221,10 @@ protected:
   OutputChunks mInputChunks;
   // The last block produced by this node.
   OutputChunks mLastChunks;
+  // Active non-AudioParam input ports, kept in lockstep with mActiveInputCount.
+  nsTArray<MediaInputPort*> mActiveInputs;
+  // AudioParam and EXTERNAL_OUTPUT input ports needed for UpdateStreamOrder.
+  nsTArray<MediaInputPort*> mAuxOrderInputs;
   // The stream's sampling rate
   const TrackRate mSampleRate;
   // Whether this is an internal or external stream

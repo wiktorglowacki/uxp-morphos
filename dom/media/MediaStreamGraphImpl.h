@@ -428,8 +428,17 @@ public:
    */
   bool IsEmpty() const
   {
-    return mStreams.IsEmpty() && mSuspendedStreams.IsEmpty() && mPortCount == 0;
+    return mStreams.IsEmpty() && mSuspendedStreams.IsEmpty() &&
+           mDormantStreams.IsEmpty() && mPortCount == 0;
   }
+
+  static bool CanBeDormant(MediaStream* aStream);
+  void AddToSuspendedArray(nsTArray<MediaStream*>& aArray,
+                           MediaStream* aStream,
+                           bool aDormant);
+  void RemoveFromSuspendedArray(nsTArray<MediaStream*>& aArray,
+                                MediaStream* aStream);
+  void EnsureNotDormant(MediaStream* aStream);
 
   /**
    * Add aStream to the graph and initializes its graph-specific state.
@@ -549,7 +558,7 @@ public:
       {
         ++(*this);
       }
-      iterator() : mGraph(nullptr), mArrayNum(2), mArrayIndex(0) {}
+      iterator() : mGraph(nullptr), mArrayNum(3), mArrayIndex(0) {}
       MediaStream* operator*()
       {
         return Array()->ElementAt(mArrayIndex);
@@ -557,7 +566,7 @@ public:
       iterator operator++()
       {
         ++mArrayIndex;
-        while (mArrayNum < 2 &&
+        while (mArrayNum < 3 &&
           (mArrayNum < 0 || mArrayIndex >= Array()->Length())) {
           ++mArrayNum;
           mArrayIndex = 0;
@@ -575,7 +584,9 @@ public:
     private:
       nsTArray<MediaStream*>* Array()
       {
-        return mArrayNum == 0 ? &mGraph->mStreams : &mGraph->mSuspendedStreams;
+        return mArrayNum == 0 ? &mGraph->mStreams :
+               mArrayNum == 1 ? &mGraph->mSuspendedStreams :
+                                &mGraph->mDormantStreams;
       }
       MediaStreamGraphImpl* mGraph;
       int mArrayNum;
@@ -617,6 +628,9 @@ public:
    * and are therefore not doing any processing.
    */
   nsTArray<MediaStream*> mSuspendedStreams;
+  // Suspended streams with no listeners, tracks, or main-thread updates;
+  // skipped by per-iteration graph loops and caught up lazily on wake.
+  nsTArray<MediaStream*> mDormantStreams;
   /**
    * Suspended AudioContext IDs
    */
