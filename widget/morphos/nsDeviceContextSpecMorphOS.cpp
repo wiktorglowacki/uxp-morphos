@@ -46,9 +46,10 @@
 #include <intuition/intuition.h>
 #include <libraries/asl.h>
 #include <utility/tagitem.h>
-#include <proto/asl.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
+#define ASL_BASE_NAME aslBase
+#include <ppcinline/asl.h>
 
 using namespace mozilla;
 using mozilla::gfx::IntSize;
@@ -70,6 +71,24 @@ struct IPPPrinterEntry
 {
   nsString name;
   nsCString uri;
+};
+
+class AutoAslLibrary
+{
+public:
+  AutoAslLibrary()
+    : mBase(OpenLibrary(reinterpret_cast<CONST_STRPTR>("asl.library"), 39))
+  {}
+  ~AutoAslLibrary()
+  {
+    if (mBase) {
+      CloseLibrary(mBase);
+    }
+  }
+  struct Library* get() const { return mBase; }
+
+private:
+  struct Library* mBase;
 };
 
 // Suppresses AmigaDOS "Please insert volume" requesters for the current scope.
@@ -537,7 +556,9 @@ nsDeviceContextSpecMorphOS::PromptSavePDF(nsIWidget* aWidget, nsIFile** aOutFile
   NS_ENSURE_ARG_POINTER(aOutFile);
   *aOutFile = nullptr;
 
-  if (!AslBase) {
+  AutoAslLibrary asl;
+  struct Library* aslBase = asl.get();
+  if (!aslBase) {
     return NS_ERROR_FAILURE;
   }
 
@@ -554,18 +575,20 @@ nsDeviceContextSpecMorphOS::PromptSavePDF(nsIWidget* aWidget, nsIFile** aOutFile
 
   // ASLFR_PrivateIDCMP gives ASL its own IDCMP port so nsWindow's shared
   // IDCMP port and WA_SimpleRefresh messages are never disturbed.
+  struct TagItem tags[] = {
+    { ASLFR_TitleText, reinterpret_cast<IPTR>("Save PDF As...") },
+    { ASLFR_DoSaveMode, TRUE },
+    { ASLFR_RejectIcons, TRUE },
+    { ASLFR_PrivateIDCMP, TRUE },
+    { ASLFR_InitialDrawer, reinterpret_cast<IPTR>("RAM:") },
+    { ASLFR_InitialFile, reinterpret_cast<IPTR>("page.pdf") },
+    { static_cast<Tag>(parentWin ? ASLFR_Window : TAG_IGNORE),
+      reinterpret_cast<IPTR>(parentWin) },
+    { static_cast<Tag>(parentWin ? ASLFR_SleepWindow : TAG_IGNORE), TRUE },
+    { TAG_DONE, 0 },
+  };
   struct FileRequester* req = static_cast<struct FileRequester*>(
-    AllocAslRequestTags(
-      ASL_FileRequest,
-      ASLFR_TitleText, reinterpret_cast<IPTR>("Save PDF As..."),
-      ASLFR_DoSaveMode, TRUE,
-      ASLFR_RejectIcons, TRUE,
-      ASLFR_PrivateIDCMP, TRUE,
-      ASLFR_InitialDrawer, reinterpret_cast<IPTR>("RAM:"),
-      ASLFR_InitialFile, reinterpret_cast<IPTR>("page.pdf"),
-      parentWin ? ASLFR_Window : TAG_IGNORE, reinterpret_cast<IPTR>(parentWin),
-      parentWin ? ASLFR_SleepWindow : TAG_IGNORE, TRUE,
-      TAG_DONE));
+    AllocAslRequest(ASL_FileRequest, tags));
   if (!req) {
     return NS_ERROR_OUT_OF_MEMORY;
   }

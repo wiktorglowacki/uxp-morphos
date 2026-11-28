@@ -10,6 +10,7 @@
 #include "nsBaseAppShell.h"
 #include "nsStringFwd.h"
 
+struct Library;
 struct Message;
 struct MsgPort;
 
@@ -75,6 +76,7 @@ private:
   // screennotify.library clients: public-screen close/open events (a Screen
   // Prefs mode change closes and reopens the Workbench screen) arrive here
   // and refresh the cached nsScreenMorphOS attributes.
+  struct Library* mScreenNotifyBase;
   struct MsgPort* mScreenNotifyPort;
   void* mPubScreenClient;
   void* mWorkbenchClient;

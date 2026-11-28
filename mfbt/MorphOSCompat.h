@@ -503,6 +503,11 @@ int MorphOSEnvNameIsSafe(const char* aName, const char* aWhat);
  * runs by itself at exit. */
 void MorphOSRestoreDosRequesters(void);
 
+/* Shows a native Intuition error requester unless MOZ_MORPHOS_DOS_REQUESTERS=0.
+ * Opens dos.library and intuition.library locally so it is safe before libauto
+ * runs and does not pull IntuitionBase into executables that only link mfbt. */
+void MorphOSShowErrorRequester(const char* aTitle, const char* aMessage);
+
 /* Can this process create, replace or delete this path?  libnix's access(W_OK)
  * is not that test: it locks with ACCESS_READ and looks only at the object's
  * owner protection bits, so everything on a write-protected volume (a CD, an

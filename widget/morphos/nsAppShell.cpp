@@ -41,11 +41,12 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/intuition.h>
-#include <proto/screennotify.h>
 #include <exec/ports.h>
 #include <devices/inputevent.h>
 #include <intuition/intuition.h>
 #include <libraries/screennotify.h>
+#define SCREENNOTIFY_BASE_NAME screenNotifyBase
+#include <ppcinline/screennotify.h>
 #include <rexx/errors.h>
 #include <rexx/storage.h>
 #include <workbench/startup.h>
@@ -66,6 +67,7 @@ nsAppShell::nsAppShell()
   , mRemotePort(nullptr)
   , mARexxPort(nullptr)
   , mSignalMask(0)
+  , mScreenNotifyBase(nullptr)
   , mScreenNotifyPort(nullptr)
   , mPubScreenClient(nullptr)
   , mWorkbenchClient(nullptr)
@@ -182,26 +184,33 @@ nsAppShell::~nsAppShell()
     }
   };
   drainScreenNotify();
-  if (mPubScreenClient) {
-    int tries = 0;
-    while (!RemPubScreenClient(mPubScreenClient) && ++tries < 100) {
-      drainScreenNotify();
-      Delay(1);
+  if (mScreenNotifyBase) {
+    struct Library* screenNotifyBase = mScreenNotifyBase;
+    if (mPubScreenClient) {
+      int tries = 0;
+      while (!RemPubScreenClient(mPubScreenClient) && ++tries < 100) {
+        drainScreenNotify();
+        Delay(1);
+      }
+      mPubScreenClient = nullptr;
     }
-    mPubScreenClient = nullptr;
-  }
-  if (mWorkbenchClient) {
-    int tries = 0;
-    while (!RemWorkbenchClient(mWorkbenchClient) && ++tries < 100) {
-      drainScreenNotify();
-      Delay(1);
+    if (mWorkbenchClient) {
+      int tries = 0;
+      while (!RemWorkbenchClient(mWorkbenchClient) && ++tries < 100) {
+        drainScreenNotify();
+        Delay(1);
+      }
+      mWorkbenchClient = nullptr;
     }
-    mWorkbenchClient = nullptr;
   }
   if (mScreenNotifyPort) {
     drainScreenNotify();
     DeleteMsgPort(mScreenNotifyPort);
     mScreenNotifyPort = nullptr;
+  }
+  if (mScreenNotifyBase) {
+    CloseLibrary(mScreenNotifyBase);
+    mScreenNotifyBase = nullptr;
   }
 }
 
@@ -225,12 +234,19 @@ nsAppShell::Init()
 
   // Screen Prefs mode changes close and reopen the public/Workbench screen;
   // these clients make that observable so the cached screen attributes can be
-  // refreshed.  The library is auto-opened by libnix like every other
-  // standard MorphOS library.
-  mScreenNotifyPort = CreateMsgPort();
-  if (mScreenNotifyPort) {
-    mPubScreenClient = AddPubScreenClient(mScreenNotifyPort, 0);
-    mWorkbenchClient = AddWorkbenchClient(mScreenNotifyPort, 0);
+  // refreshed.  Open lazily so missing screennotify.library is non-fatal.
+  mScreenNotifyBase =
+    OpenLibrary(reinterpret_cast<CONST_STRPTR>("screennotify.library"), 1);
+  if (mScreenNotifyBase) {
+    mScreenNotifyPort = CreateMsgPort();
+    if (mScreenNotifyPort) {
+      struct Library* screenNotifyBase = mScreenNotifyBase;
+      mPubScreenClient = AddPubScreenClient(mScreenNotifyPort, 0);
+      mWorkbenchClient = AddWorkbenchClient(mScreenNotifyPort, 0);
+    } else {
+      CloseLibrary(mScreenNotifyBase);
+      mScreenNotifyBase = nullptr;
+    }
   }
 
   mWorkbenchPort = CreateMsgPort();

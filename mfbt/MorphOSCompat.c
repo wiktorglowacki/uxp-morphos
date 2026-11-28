@@ -2732,6 +2732,7 @@ MorphOSRunFini(void)
  * after libnix's stdio/TLS entries.
  */
 void MorphOSStageInit(void);
+static int MorphOSCheckTimerDeviceV52(void);
 
 static int
 MorphOSEarlyInit(void)
@@ -2740,6 +2741,9 @@ MorphOSEarlyInit(void)
   MorphOSStageInit();
   if (!SysBase) {
     SysBase = *(struct ExecBase**)4;
+  }
+  if (MorphOSCheckTimerDeviceV52() != 0) {
+    return 1;
   }
   {
     /* Stack bounds diagnostics: the JS parser recurses deeply and MorphOS
@@ -2762,6 +2766,11 @@ MorphOSEarlyInit(void)
  * priorities are large positive constants, up to 0x7ff8....), so give it a
  * correspondingly large positive priority.
  */
+struct MorphOSCdtSlot {
+  void* fn;
+  intptr_t prio;
+};
+
 __attribute__((section(".ctdt"), used)) static void* const
   MorphOSCdtEarly[2] = { (void*)MorphOSEarlyInit, (void*)0 };
 __attribute__((section(".ctdt"), used)) static void* const
@@ -4846,12 +4855,180 @@ dlerror(void)
   return (char*)"dynamic loading is not supported";
 }
 
-/* This SDK API has no link stub; keep its inline macros below all other calls. */
+/* Stub dladdr() so StackWalk does not pull libauto's DynLoadBase dependency. */
+struct dl_info;
+int
+dladdr(const void* addr, struct dl_info* info)
+{
+  (void)addr;
+  (void)info;
+  return 0;
+}
+
+/* Keep ppcinline headers below all libauto-stubbed calls in this file. */
+#include <devices/timer.h>
+#include <intuition/intuition.h>
 #include <ppcinline/exec.h>
+#define DOS_BASE_NAME localDosBase
+#include <ppcinline/dos.h>
+#define INTUITION_BASE_NAME localIntuitionBase
+#include <ppcinline/intuition.h>
+
 static void*
 MorphOSNativeAllocVecAligned(ULONG len, ULONG flags, ULONG alignment)
 {
   return AllocVecAligned(len, flags, alignment, 0);
+}
+
+static int
+MorphOSDosRequestersSuppressedLocal(struct Library* localDosBase)
+{
+  char envBuf[32];
+  LONG len;
+
+  if (!localDosBase) {
+    return 0;
+  }
+  memset(envBuf, 0, sizeof(envBuf));
+  len = GetVar((CONST_STRPTR)"MOZ_MORPHOS_DOS_REQUESTERS",
+               (STRPTR)envBuf, (LONG)(sizeof(envBuf) - 1), 0);
+  if (len < 0) {
+    return 0;
+  }
+  envBuf[(size_t)len < sizeof(envBuf) ? (size_t)len : sizeof(envBuf) - 1] = '\0';
+  return MorphOSEnvValueIsZero(envBuf);
+}
+
+void
+MorphOSShowErrorRequester(const char* aTitle, const char* aMessage)
+{
+  struct Library* localDosBase;
+  struct Library* localIntuitionBase;
+  int suppressed;
+
+  if (!aMessage || !*aMessage) {
+    return;
+  }
+  if (!SysBase) {
+    SysBase = *(struct ExecBase**)4;
+  }
+  localDosBase = OpenLibrary((CONST_STRPTR)"dos.library", 39);
+  suppressed = MorphOSDosRequestersSuppressedLocal(localDosBase);
+  if (localDosBase) {
+    CloseLibrary(localDosBase);
+  }
+  if (suppressed) {
+    return;
+  }
+  localIntuitionBase = OpenLibrary((CONST_STRPTR)"intuition.library", 39);
+  if (localIntuitionBase) {
+    struct EasyStruct es;
+    CONST_STRPTR args[1];
+    es.es_StructSize = sizeof(es);
+    es.es_Flags = 0;
+    es.es_Title = (UBYTE*)(aTitle && *aTitle ? aTitle : "BlueFox");
+    es.es_TextFormat = (UBYTE*)"%s";
+    es.es_GadgetFormat = (UBYTE*)"OK";
+    args[0] = (CONST_STRPTR)aMessage;
+    EasyRequestArgs(NULL, &es, NULL, (APTR)args);
+    CloseLibrary(localIntuitionBase);
+  }
+}
+
+/* crt0i's callmain still runs negative .ctdt destructors when a priority-0
+ * constructor returns non-zero. Disarm libpthread.a's _DSTP__Exit_Func
+ * (priority 0x8007613f) so it does not touch an uninitialized semaphore or
+ * zeroed timerequests after aborting before __CSTP__Init_Func ran. */
+static void
+MorphOSDisarmPthreadExit(void)
+{
+  const uintptr_t kPthreadExitPrio = 0x8007613fUL;
+  const uintptr_t slotBytes = sizeof(struct MorphOSCdtSlot);
+  const uintptr_t baseAddr = (uintptr_t)MorphOSCdtEarly;
+  uintptr_t sentinelAddr = 0;
+  int i;
+
+  for (i = 0; i < 64; ++i) {
+    volatile struct MorphOSCdtSlot* e =
+      (volatile struct MorphOSCdtSlot*)(baseAddr - (uintptr_t)i * slotBytes);
+    if (e->fn == (void*)(intptr_t)-1 && e->prio == (intptr_t)-1) {
+      sentinelAddr = (uintptr_t)e;
+      break;
+    }
+  }
+  if (!sentinelAddr) {
+    return;
+  }
+  for (i = 1; i <= 512; ++i) {
+    volatile struct MorphOSCdtSlot* e =
+      (volatile struct MorphOSCdtSlot*)(sentinelAddr + (uintptr_t)i * slotBytes);
+    uintptr_t prio = (uintptr_t)e->prio;
+    if (prio > kPthreadExitPrio) {
+      break;
+    }
+    if (prio == kPthreadExitPrio) {
+      e->fn = (void*)(intptr_t)-1;
+      break;
+    }
+  }
+}
+
+/* Guard against MorphOS < 3.20 before libpthread.a runs its .ctdt init and
+ * silently aborts when timer.device V52 (UNIT_WAITUTC) is unavailable. */
+static int
+MorphOSCheckTimerDeviceV52(void)
+{
+  static const char kMsg[] =
+    "BlueFox requires MorphOS 3.20 or newer\n"
+    "(timer.device V52 / UNIT_WAITUTC is unavailable).";
+  static const char kCliMsg[] =
+    "BlueFox requires MorphOS 3.20 or newer "
+    "(timer.device V52 / UNIT_WAITUTC is unavailable).\n";
+  struct timerequest tr;
+  struct Library* localDosBase;
+  struct Task* task;
+  int suppressed;
+
+  memset(&tr, 0, sizeof(tr));
+  tr.tr_node.io_Message.mn_Node.ln_Type = NT_MESSAGE;
+  tr.tr_node.io_Message.mn_Length = sizeof(tr);
+  if (OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_WAITUTC, &tr.tr_node, 0) == 0) {
+    CloseDevice(&tr.tr_node);
+    return 0;
+  }
+
+  MorphOSTrace("timer.device UNIT_WAITUTC unavailable; MorphOS < 3.20");
+  localDosBase = OpenLibrary((CONST_STRPTR)"dos.library", 39);
+  suppressed = MorphOSDosRequestersSuppressedLocal(localDosBase);
+  task = FindTask(NULL);
+  if (localDosBase && task && task->tc_Node.ln_Type == NT_PROCESS) {
+    struct Process* proc = (struct Process*)task;
+    if (proc->pr_CLI) {
+      BPTR out = Output();
+      if (out) {
+        Write(out, (CONST APTR)kCliMsg, (LONG)(sizeof(kCliMsg) - 1));
+      }
+    }
+  }
+  if (localDosBase) {
+    CloseLibrary(localDosBase);
+  }
+  if (!suppressed) {
+    struct Library* localIntuitionBase =
+      OpenLibrary((CONST_STRPTR)"intuition.library", 39);
+    if (localIntuitionBase) {
+      struct EasyStruct es;
+      es.es_StructSize = sizeof(es);
+      es.es_Flags = 0;
+      es.es_Title = (UBYTE*)"BlueFox";
+      es.es_TextFormat = (UBYTE*)kMsg;
+      es.es_GadgetFormat = (UBYTE*)"OK";
+      EasyRequestArgs(NULL, &es, NULL, NULL);
+      CloseLibrary(localIntuitionBase);
+    }
+  }
+  MorphOSDisarmPthreadExit();
+  return 1;
 }
 
 /*
