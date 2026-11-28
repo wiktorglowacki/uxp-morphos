@@ -26,13 +26,16 @@ stub = r'''
 #include <cstdio>
 using PRIntervalTime = uint32_t;
 using UWORD = uint16_t;
+using ULONG = uint32_t;
 enum {
+  SIGBREAKF_CTRL_C = 0x1000,
   IDCMP_MOUSEMOVE = 0x10,
   IEQUALIFIER_LEFTBUTTON = 0x4000,
   IEQUALIFIER_RBUTTON = 0x2000,
   IEQUALIFIER_MIDBUTTON = 0x1000
 };
-static uint32_t now, cost, initial, total, created, dispatched, replies;
+static uint32_t now, cost, initial, total, created, dispatched, replies, quitCount;
+static ULONG pendingSignals;
 static int paintAt, callbackAt;
 static bool replenishing, queuedWake;
 static std::vector<unsigned> order;
@@ -57,8 +60,12 @@ Message* GetMsg(MsgPort* p) {
   auto* m=p->queue.front();p->queue.pop_front();return m;
 }
 void ReplyMsg(Message*) { ++replies; }
-void SetSignal(unsigned,unsigned) {}
-void Wait(unsigned) { assert(false && "unexpected blocking wait"); }
+ULONG SetSignal(ULONG newSignals, ULONG mask) {
+  ULONG old = pendingSignals;
+  pendingSignals = (pendingSignals & ~mask) | (newSignals & mask);
+  return old;
+}
+ULONG Wait(ULONG) { assert(false && "unexpected blocking wait"); return 0; }
 template<class T> struct RefPtr {
   T* p=nullptr;
   RefPtr()=default;
@@ -79,7 +86,7 @@ struct nsWindow {
 };
 struct nsAppShell {
   MsgPort* mIDCMPPort=&port; unsigned mSignalMask=1;
-  Flag mPaintRequested;unsigned mPaintCount=0,mIdcmpCount=0;
+  Flag mPaintRequested;bool mBreakQuitRequested=false;unsigned mPaintCount=0,mIdcmpCount=0;
   bool ProcessNextNativeEvent(bool);bool DrainIDCMPPort();
   bool DrainWakePort() { bool q=queuedWake;queuedWake=false;return q; }
   bool screenNotify=false; // a screennotify.library message, off by default
@@ -90,11 +97,18 @@ struct nsAppShell {
   bool DrainRemotePort() { bool q=remote;remote=false;return q; }
   bool arexx=false;
   bool DrainARexxPort() { bool q=arexx;arexx=false;return q; }
+  bool quitCancels=false;
+  void HandleBreakQuit() {
+    if (mBreakQuitRequested) return;
+    mBreakQuitRequested = true;
+    ++quitCount;
+    if (quitCancels) mBreakQuitRequested = false;
+  }
   void NativeEventCallback() { if(callbackAt<0)callbackAt=now; }
   void TraceRates() {}
 };
 static void reset(unsigned n,unsigned duration,bool replenish) {
-  now=created=dispatched=replies=0;paintAt=callbackAt=-1;
+  now=created=dispatched=replies=quitCount=0;pendingSignals=0;paintAt=callbackAt=-1;
   cost=duration;total=n;replenishing=replenish;queuedWake=false;
   order.clear();port.queue.clear();initial=replenish?(n?1:0):n;
   for(unsigned i=0;i<initial;i++)enqueue();
@@ -132,7 +146,18 @@ int main() {
   // A screen notification alone counts as handled: no blocking Wait().
   reset(0,1,false);nsAppShell screen;screen.screenNotify=true;
   assert(screen.ProcessNextNativeEvent(true) && dispatched==0 && paintAt==-1);
-  puts("PASS empty/finite/replenished/FIFO/reply/slow/short/wrap/screen-notify controls");
+
+  // SIGBREAKF_CTRL_C initiates quit once while shutting down and clears the signal.
+  reset(0,1,false);pendingSignals=SIGBREAKF_CTRL_C;nsAppShell brk;
+  assert(brk.ProcessNextNativeEvent(true) && quitCount==1 && pendingSignals==0);
+  pendingSignals=SIGBREAKF_CTRL_C;
+  assert(brk.ProcessNextNativeEvent(false) && quitCount==1 && pendingSignals==0);
+  // If quit was cancelled (e.g. close-tabs prompt), a subsequent Ctrl-C works.
+  reset(0,1,false);pendingSignals=SIGBREAKF_CTRL_C;nsAppShell cancelled;cancelled.quitCancels=true;
+  assert(cancelled.ProcessNextNativeEvent(true) && quitCount==1 && pendingSignals==0);
+  pendingSignals=SIGBREAKF_CTRL_C;
+  assert(cancelled.ProcessNextNativeEvent(true) && quitCount==2 && pendingSignals==0);
+  puts("PASS empty/finite/replenished/FIFO/reply/slow/short/wrap/screen-notify/ctrl-c controls");
 }
 '''
 

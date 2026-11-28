@@ -61,6 +61,7 @@ private:
   bool HandleRemoteOpenURL(const nsACString& aURL, bool aNewWindow);
   void HandleRemoteShow();
   void HandleRemoteQuit();
+  void HandleBreakQuit();
   void TraceRates();
 
   static nsAppShell* sInstance;
@@ -92,6 +93,7 @@ private:
   // Paint requests are main-thread only, so plain flags are enough.
   mozilla::Atomic<bool> mPaintPending;
   mozilla::Atomic<bool> mPaintRequested;
+  bool mBreakQuitRequested;
 
   // Once-a-second rate trace (see TraceRates()).
   mozilla::Atomic<uint32_t> mWakeCount;

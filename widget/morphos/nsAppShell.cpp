@@ -75,6 +75,7 @@ nsAppShell::nsAppShell()
   , mWakePending(false)
   , mPaintPending(false)
   , mPaintRequested(false)
+  , mBreakQuitRequested(false)
   , mWakeCount(0)
   , mPaintCount(0)
   , mIdcmpCount(0)
@@ -242,6 +243,10 @@ nsAppShell::ReleaseResources()
   }
 
   mSignalMask = 0;
+
+  // Clear any pending Ctrl-C break signal so it does not abort a parent
+  // MorphOS Shell script after BlueFox exits.
+  SetSignal(0, SIGBREAKF_CTRL_C);
 
   mozilla::widget::WindowGPU::Shutdown();
 }
@@ -418,7 +423,11 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
     // whatever was queued before the drain is still in the port list and
     // GetMsg() finds it, and whatever is queued after the drain sets its bit,
     // which unblocks the Wait() below.
-    SetSignal(0, mSignalMask);
+    ULONG pending = SetSignal(0, mSignalMask | SIGBREAKF_CTRL_C);
+    if (pending & SIGBREAKF_CTRL_C) {
+      HandleBreakQuit();
+      handled = true;
+    }
 
     if (DrainWakePort()) {
       // A ScheduleNativeEventCallback() wake-up is the native event the base
@@ -454,7 +463,11 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
 
     // Both ports are empty.  Any PutMsg() after this point sets its port's
     // signal bit, so it cannot be missed.
-    Wait(mSignalMask);
+    ULONG received = Wait(mSignalMask | SIGBREAKF_CTRL_C);
+    if (received & SIGBREAKF_CTRL_C) {
+      HandleBreakQuit();
+      handled = true;
+    }
   }
 
   // Paint only when something asked for it: an unrelated wake must not drag a
@@ -876,6 +889,22 @@ nsAppShell::HandleRemoteQuit()
   nsCOMPtr<nsIAppStartup> appStartup(do_GetService(NS_APPSTARTUP_CONTRACTID));
   if (appStartup) {
     appStartup->Quit(nsIAppStartup::eAttemptQuit);
+  }
+}
+
+void
+nsAppShell::HandleBreakQuit()
+{
+  if (mBreakQuitRequested) {
+    return;
+  }
+  mBreakQuitRequested = true;
+  HandleRemoteQuit();
+  bool shuttingDown = false;
+  nsCOMPtr<nsIAppStartup> appStartup(do_GetService(NS_APPSTARTUP_CONTRACTID));
+  if (!appStartup || NS_FAILED(appStartup->GetShuttingDown(&shuttingDown)) ||
+      !shuttingDown) {
+    mBreakQuitRequested = false;
   }
 }
 
