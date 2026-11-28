@@ -500,12 +500,26 @@ class ProcessExecutableMemory
 
 #if defined(XP_MORPHOS)
         // `MozTaggedAnonymousMmap` on MorphOS is AllocVec-backed contiguous
-        // physical RAM (mfbt/MorphOSCompat.c), so shrink the arena rather than
-        // fail startup.
+        // physical RAM (mfbt/MorphOSCompat.c), so cap the executable arena by
+        // total RAM to avoid starving 512-1024 MiB machines at startup.
+        long physPages = sysconf(_SC_PHYS_PAGES);
+        long pageSize = sysconf(_SC_PAGESIZE);
+        uint64_t totalMiB = (physPages > 0 && pageSize > 0)
+            ? (uint64_t(physPages) * uint64_t(pageSize)) / (1024ULL * 1024ULL)
+            : 0;
+        size_t maxCandidate = 96 * 1024 * 1024;
+        if (totalMiB > 0 && totalMiB <= 600) {
+            maxCandidate = 16 * 1024 * 1024;
+        } else if (totalMiB > 0 && totalMiB <= 1100) {
+            maxCandidate = 48 * 1024 * 1024;
+        }
         static const size_t CandidateBytes[] = {
-            96 * 1024 * 1024, 64 * 1024 * 1024, 32 * 1024 * 1024
+            96 * 1024 * 1024, 64 * 1024 * 1024, 48 * 1024 * 1024,
+            32 * 1024 * 1024, 16 * 1024 * 1024,  8 * 1024 * 1024
         };
         for (size_t bytes : CandidateBytes) {
+            if (bytes > maxCandidate)
+                continue;
             void* p = ReserveProcessExecutableMemory(bytes);
             if (!p)
                 continue;

@@ -1385,6 +1385,34 @@ static nsresult pref_InitInitialObjects()
   rv = pref_LoadPrefsInDirList(NS_APP_PREFS_DEFAULTS_DIR_LIST);
   NS_ENSURE_SUCCESS(rv, rv);
 
+#if defined(XP_MORPHOS)
+  // Scale default memory caps on low-RAM MorphOS systems (no virtual memory)
+  // without overriding user preferences in prefs.js.
+  {
+    const long physPages = sysconf(_SC_PHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (physPages > 0 && pageSize > 0) {
+      const uint64_t totalRam =
+        static_cast<uint64_t>(physPages) * static_cast<uint64_t>(pageSize);
+      const uint64_t k512MiB = 512ULL * 1024ULL * 1024ULL;
+      const uint64_t k1024MiB = 1024ULL * 1024ULL * 1024ULL;
+      if (totalRam <= k512MiB) {
+        PREF_SetIntPref("javascript.options.mem.max", 128, true);
+        PREF_SetIntPref("javascript.options.mem.high_water_mark", 48, true);
+        PREF_SetIntPref("dom.workers.options.mem.max", 48, true);
+        PREF_SetIntPref("image.animated.decode-on-demand.threshold-kb", 32768,
+                        true);
+      } else if (totalRam <= k1024MiB) {
+        PREF_SetIntPref("javascript.options.mem.max", 256, true);
+        PREF_SetIntPref("javascript.options.mem.high_water_mark", 80, true);
+        PREF_SetIntPref("dom.workers.options.mem.max", 64, true);
+        PREF_SetIntPref("image.animated.decode-on-demand.threshold-kb", 98304,
+                        true);
+      }
+    }
+  }
+#endif
+
   NS_CreateServicesFromCategory(NS_PREFSERVICE_APPDEFAULTS_TOPIC_ID,
                                 nullptr, NS_PREFSERVICE_APPDEFAULTS_TOPIC_ID);
 

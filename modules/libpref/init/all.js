@@ -3326,6 +3326,8 @@ pref("morphos.video.overlay", true);
 // G4 lane 2 GB in all (768 would need 2036 MB and was never reached).
 // The limit is per runtime: the main thread (chrome and all tabs) has one,
 // and every worker has its own, read from dom.workers.options.mem.max first.
+// Preferences.cpp scales these defaults (and high_water_mark / animated image
+// decode threshold) down on MorphOS machines with <= 1024 MiB total RAM.
 pref("javascript.options.mem.max", 448);
 pref("dom.workers.options.mem.max", 128);
 // WebGL 1 through TinyGL, non-conformant (4 texture units, fixed limits where

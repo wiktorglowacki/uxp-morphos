@@ -5,11 +5,19 @@
 
 #include "mozilla/AvailableMemoryTracker.h"
 
-#if defined(XP_WIN)
+#if defined(XP_WIN) || defined(XP_MORPHOS)
 #include "prinrval.h"
+#include "nsMemoryPressure.h"
+#endif
+
+#if defined(XP_WIN)
 #include "prenv.h"
 #include "nsIMemoryReporter.h"
-#include "nsMemoryPressure.h"
+#endif
+
+#if defined(XP_MORPHOS)
+#include "nsComponentManagerUtils.h"
+#include "nsITimer.h"
 #endif
 
 #include "nsIObserver.h"
@@ -371,6 +379,111 @@ nsMemoryPressureWatcher::Observe(nsISupports* aSubject, const char* aTopic,
   return NS_OK;
 }
 
+#if defined(XP_MORPHOS)
+class MorphOSMemoryMonitor final : public nsITimerCallback
+                                 , public nsIObserver
+{
+  ~MorphOSMemoryMonitor()
+  {
+    if (mTimer) {
+      mTimer->Cancel();
+      mTimer = nullptr;
+    }
+  }
+
+public:
+  NS_DECL_ISUPPORTS
+  NS_DECL_NSITIMERCALLBACK
+  NS_DECL_NSIOBSERVER
+
+  void Init();
+
+private:
+  nsCOMPtr<nsITimer> mTimer;
+  uint64_t mPageSize = 4096;
+  uint64_t mThresholdBytes = 48ULL * 1024ULL * 1024ULL;
+  PRIntervalTime mLastDispatch = 0;
+  bool mHasDispatched = false;
+};
+
+NS_IMPL_ISUPPORTS(MorphOSMemoryMonitor, nsITimerCallback, nsIObserver)
+
+void
+MorphOSMemoryMonitor::Init()
+{
+  const long physPages = sysconf(_SC_PHYS_PAGES);
+  const long pageSize = sysconf(_SC_PAGESIZE);
+  if (pageSize > 0) {
+    mPageSize = static_cast<uint64_t>(pageSize);
+  }
+  if (physPages > 0) {
+    const uint64_t totalBytes = static_cast<uint64_t>(physPages) * mPageSize;
+    const uint64_t k48MiB = 48ULL * 1024ULL * 1024ULL;
+    const uint64_t k128MiB = 128ULL * 1024ULL * 1024ULL;
+    uint64_t tenth = totalBytes / 10ULL;
+    if (tenth > k128MiB) {
+      tenth = k128MiB;
+    }
+    mThresholdBytes = (tenth > k48MiB) ? tenth : k48MiB;
+  }
+
+  mTimer = do_CreateInstance(NS_TIMER_CONTRACTID);
+  if (!mTimer) {
+    return;
+  }
+  if (NS_FAILED(mTimer->InitWithCallback(this, 3000,
+                                         nsITimer::TYPE_REPEATING_SLACK))) {
+    mTimer = nullptr;
+    return;
+  }
+
+  nsCOMPtr<nsIObserverService> os = services::GetObserverService();
+  if (!os || NS_FAILED(os->AddObserver(this, "xpcom-shutdown",
+                                       /* ownsWeak */ false))) {
+    mTimer->Cancel();
+    mTimer = nullptr;
+  }
+}
+
+NS_IMETHODIMP
+MorphOSMemoryMonitor::Notify(nsITimer* aTimer)
+{
+  const long availPages = sysconf(_SC_AVPHYS_PAGES);
+  if (availPages < 0) {
+    return NS_OK;
+  }
+  const uint64_t availBytes = static_cast<uint64_t>(availPages) * mPageSize;
+  if (availBytes >= mThresholdBytes) {
+    return NS_OK;
+  }
+
+  const PRIntervalTime now = PR_IntervalNow();
+  const uint32_t kCooldownMs = 10000;
+  if (!mHasDispatched ||
+      PR_IntervalToMilliseconds(now - mLastDispatch) >= kCooldownMs) {
+    mHasDispatched = true;
+    mLastDispatch = now;
+    NS_DispatchMemoryPressure(MemPressure_New);
+  }
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+MorphOSMemoryMonitor::Observe(nsISupports* aSubject, const char* aTopic,
+                              const char16_t* aData)
+{
+  if (mTimer) {
+    mTimer->Cancel();
+    mTimer = nullptr;
+  }
+  nsCOMPtr<nsIObserverService> os = services::GetObserverService();
+  if (os) {
+    os->RemoveObserver(this, "xpcom-shutdown");
+  }
+  return NS_OK;
+}
+#endif
+
 } // namespace
 
 namespace mozilla {
@@ -404,6 +517,11 @@ Activate()
   // This object is held alive by the observer service.
   RefPtr<nsMemoryPressureWatcher> watcher = new nsMemoryPressureWatcher();
   watcher->Init();
+
+#if defined(XP_MORPHOS)
+  RefPtr<MorphOSMemoryMonitor> monitor = new MorphOSMemoryMonitor();
+  monitor->Init();
+#endif
 }
 
 void
