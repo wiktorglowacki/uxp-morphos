@@ -21,7 +21,6 @@
 #include <signal.h>
 #include <dlfcn.h>
 #if defined(MORPHOS)
-#include <clib/socket_protos.h>  /* SetErrnoPtr() */
 #if !defined(_GNU_SOURCE)
 /* The SDK gates this matching declaration on _GNU_SOURCE. */
 extern int pthread_setname_np(pthread_t thread, const char *name);
@@ -132,11 +131,9 @@ static void *_pt_root(void *arg)
     PRBool detached = (thred->state & PT_THREAD_DETACHED) ? PR_TRUE : PR_FALSE;
     pthread_t id = pthread_self();
 #if defined(MORPHOS)
-    /* bsdsocket.library keeps a per-task errno; point it at this thread's
-     * libc errno so send/recv/connect/accept/select failures are visible to
-     * NSPR's error mapping.  libnix's errno is per-thread, so every NSPR
-     * thread has to do this for itself. */
-    SetErrnoPtr(&errno, sizeof(errno));
+    /* MorphOSCompat.c opens bsdsocket.library lazily per thread and binds
+     * errno/h_errno via SocketBaseTagList on first socket use so offline
+     * launches and non-socket threads never touch NetStack. */
 #endif
 #ifdef _PR_NICE_PRIORITY_SCHEDULING
     pid_t tid;
@@ -942,10 +939,6 @@ static void _pt_thread_death_internal(void *arg, PRBool callDestructors)
 void _PR_InitThreads(
     PRThreadType type, PRThreadPriority priority, PRUintn maxPTDs)
 {
-#if defined(MORPHOS)
-    /* Same binding for the main/primordial thread. */
-    SetErrnoPtr(&errno, sizeof(errno));
-#endif
     int rv;
     PRThread *thred;
 

@@ -2733,6 +2733,7 @@ MorphOSRunFini(void)
  */
 void MorphOSStageInit(void);
 static int MorphOSCheckTimerDeviceV52(void);
+static struct Task* sSocketMainTask = NULL;
 
 static int
 MorphOSEarlyInit(void)
@@ -2742,6 +2743,7 @@ MorphOSEarlyInit(void)
   if (!SysBase) {
     SysBase = *(struct ExecBase**)4;
   }
+  sSocketMainTask = FindTask(NULL);
   if (MorphOSCheckTimerDeviceV52() != 0) {
     return 1;
   }
@@ -5029,6 +5031,990 @@ MorphOSCheckTimerDeviceV52(void)
   }
   MorphOSDisarmPthreadExit();
   return 1;
+}
+
+/*
+ * Lazy usergroup.library and per-thread bsdsocket.library dispatch.
+ *
+ * Keeping these wrappers below the libauto-stubbed code lets ppcinline macros
+ * call through local library bases instead of libaboxstubs.a's global
+ * UserGroupBase/SocketBase symbols, dropping _CSTP_init_UserGroupBase and
+ * _CSTP_init_SocketBase so offline launches do not abort pre-main when
+ * NetStack is stopped.
+ */
+#define __NOLIBBASE__
+#include <netdb.h>
+#include <net/socketbasetags.h>
+#include <pwd.h>
+#include <libraries/usergroup.h>
+#define USERGROUP_BASE_NAME localUserGroupBase
+#include <ppcinline/usergroup.h>
+#define SOCKET_BASE_NAME localSocketBase
+#include <ppcinline/socket.h>
+
+static mode_t sMorphOSUmask = 0022;
+static pthread_once_t sUserIdsOnce = PTHREAD_ONCE_INIT;
+static uid_t sCachedUid = 0;
+static uid_t sCachedEuid = 0;
+static gid_t sCachedGid = 0;
+static gid_t sCachedEgid = 0;
+
+static void
+MorphOSInitUserIds(void)
+{
+  struct Library* localUserGroupBase =
+    OpenLibrary((CONST_STRPTR)"usergroup.library", 4);
+  if (localUserGroupBase) {
+    sCachedUid = getuid();
+    sCachedEuid = geteuid();
+    sCachedGid = getgid();
+    sCachedEgid = getegid();
+    CloseLibrary(localUserGroupBase);
+  }
+}
+
+mode_t
+(umask)(mode_t mask)
+{
+  return __atomic_exchange_n(&sMorphOSUmask, mask & 0777, __ATOMIC_ACQ_REL);
+}
+
+uid_t
+(getuid)(void)
+{
+  pthread_once(&sUserIdsOnce, MorphOSInitUserIds);
+  return sCachedUid;
+}
+
+uid_t
+(geteuid)(void)
+{
+  pthread_once(&sUserIdsOnce, MorphOSInitUserIds);
+  return sCachedEuid;
+}
+
+gid_t
+(getgid)(void)
+{
+  pthread_once(&sUserIdsOnce, MorphOSInitUserIds);
+  return sCachedGid;
+}
+
+gid_t
+(getegid)(void)
+{
+  pthread_once(&sUserIdsOnce, MorphOSInitUserIds);
+  return sCachedEgid;
+}
+
+int
+(setuid)(uid_t id)
+{
+  pthread_once(&sUserIdsOnce, MorphOSInitUserIds);
+  if (id == sCachedUid || id == sCachedEuid) {
+    return 0;
+  }
+  errno = EPERM;
+  return -1;
+}
+
+int
+(setgid)(gid_t id)
+{
+  pthread_once(&sUserIdsOnce, MorphOSInitUserIds);
+  if (id == sCachedGid || id == sCachedEgid) {
+    return 0;
+  }
+  errno = EPERM;
+  return -1;
+}
+
+static pthread_mutex_t sPasswdMutex = PTHREAD_MUTEX_INITIALIZER;
+static struct passwd sPasswdEntry;
+static char sPwName[64];
+static char sPwPasswd[32];
+static char sPwGecos[128];
+static char sPwDir[512];
+static char sPwShell[128];
+
+static struct passwd*
+MorphOSCopyPasswd(const struct passwd* src)
+{
+  if (!src) {
+    return NULL;
+  }
+  snprintf(sPwName, sizeof(sPwName), "%s", src->pw_name ? src->pw_name : "");
+  snprintf(sPwPasswd, sizeof(sPwPasswd), "%s",
+           src->pw_passwd ? src->pw_passwd : "*");
+  snprintf(sPwGecos, sizeof(sPwGecos), "%s", src->pw_gecos ? src->pw_gecos : "");
+  snprintf(sPwDir, sizeof(sPwDir), "%s",
+           (src->pw_dir && src->pw_dir[0]) ? src->pw_dir : "PROGDIR:");
+  snprintf(sPwShell, sizeof(sPwShell), "%s",
+           src->pw_shell ? src->pw_shell : "C:Shell");
+  sPasswdEntry.pw_name = sPwName;
+  sPasswdEntry.pw_passwd = sPwPasswd;
+  sPasswdEntry.pw_uid = src->pw_uid;
+  sPasswdEntry.pw_gid = src->pw_gid;
+  sPasswdEntry.pw_gecos = sPwGecos;
+  sPasswdEntry.pw_dir = sPwDir;
+  sPasswdEntry.pw_shell = sPwShell;
+  return &sPasswdEntry;
+}
+
+static struct passwd*
+MorphOSFallbackPasswd(uid_t uid, const char* reqName)
+{
+  const char* envUser = getenv("USER");
+  const char* envHome = getenv("HOME");
+  if (!envUser || !*envUser) {
+    envUser = getenv("LOGNAME");
+  }
+  if (!envUser || !*envUser) {
+    envUser = "morphos";
+  }
+  if (reqName && strcmp(reqName, envUser) != 0 &&
+      strcmp(reqName, "root") != 0 && strcmp(reqName, "morphos") != 0) {
+    errno = ENOENT;
+    return NULL;
+  }
+  if (!reqName && uid != 0) {
+    errno = ENOENT;
+    return NULL;
+  }
+  snprintf(sPwName, sizeof(sPwName), "%s", reqName ? reqName : envUser);
+  snprintf(sPwPasswd, sizeof(sPwPasswd), "%s", "*");
+  snprintf(sPwGecos, sizeof(sPwGecos), "%s", "MorphOS User");
+  snprintf(sPwDir, sizeof(sPwDir), "%s",
+           (envHome && *envHome) ? envHome : "PROGDIR:");
+  snprintf(sPwShell, sizeof(sPwShell), "%s", "C:Shell");
+  sPasswdEntry.pw_name = sPwName;
+  sPasswdEntry.pw_passwd = sPwPasswd;
+  sPasswdEntry.pw_uid = 0;
+  sPasswdEntry.pw_gid = 0;
+  sPasswdEntry.pw_gecos = sPwGecos;
+  sPasswdEntry.pw_dir = sPwDir;
+  sPasswdEntry.pw_shell = sPwShell;
+  return &sPasswdEntry;
+}
+
+struct passwd*
+(getpwuid)(uid_t uid)
+{
+  struct passwd* result = NULL;
+  pthread_mutex_lock(&sPasswdMutex);
+  {
+    struct Library* localUserGroupBase =
+      OpenLibrary((CONST_STRPTR)"usergroup.library", 4);
+    if (localUserGroupBase) {
+      result = MorphOSCopyPasswd(getpwuid(uid));
+      CloseLibrary(localUserGroupBase);
+    }
+  }
+  if (!result) {
+    result = MorphOSFallbackPasswd(uid, NULL);
+  }
+  pthread_mutex_unlock(&sPasswdMutex);
+  return result;
+}
+
+struct passwd*
+(getpwnam)(const char* name)
+{
+  struct passwd* result = NULL;
+  if (!name || !*name) {
+    errno = ENOENT;
+    return NULL;
+  }
+  pthread_mutex_lock(&sPasswdMutex);
+  {
+    struct Library* localUserGroupBase =
+      OpenLibrary((CONST_STRPTR)"usergroup.library", 4);
+    if (localUserGroupBase) {
+      result = MorphOSCopyPasswd(getpwnam(name));
+      CloseLibrary(localUserGroupBase);
+    }
+  }
+  if (!result) {
+    result = MorphOSFallbackPasswd(0, name);
+  }
+  pthread_mutex_unlock(&sPasswdMutex);
+  return result;
+}
+
+/*
+ * Per-thread bsdsocket.library handle + h_errno storage.
+ *
+ * Each task/thread that performs socket calls gets its own OpenLibrary()
+ * handle and closes it on thread exit (via pthread_key_t destructor) or on
+ * process exit (via atexit for the main thread).  Errno and h_errno pointers
+ * are detached before CloseLibrary() so bsdsocket.library never touches freed
+ * TLS storage.
+ */
+typedef struct MorphOSSocketTLS {
+  struct Library* base;
+  int h_errno_val;
+  time_t last_fail_time;
+  char ntoa_buf[16];
+} MorphOSSocketTLS;
+
+static pthread_once_t sSocketKeyOnce = PTHREAD_ONCE_INIT;
+static pthread_key_t sSocketTLSKey;
+static int sSocketKeyReady = 0;
+static MorphOSSocketTLS* sMainSocketTLS = NULL;
+static volatile int sMainSocketClosed = 0;
+static int sFallbackHErrno = 0;
+static char sFallbackNtoA[16];
+
+static void
+MorphOSSocketThreadCleanup(void* arg)
+{
+  MorphOSSocketTLS* tls = (MorphOSSocketTLS*)arg;
+  if (!tls) {
+    return;
+  }
+  if (__atomic_load_n(&sMainSocketTLS, __ATOMIC_ACQUIRE) == tls) {
+    MorphOSSocketTLS* expected = tls;
+    __atomic_compare_exchange_n(&sMainSocketTLS, &expected, NULL, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+  }
+  if (tls->base) {
+    struct Library* localSocketBase = tls->base;
+    struct TagItem clearTags[3];
+    clearTags[0].ti_Tag = SBTM_SETVAL(SBTC_ERRNOLONGPTR);
+    clearTags[0].ti_Data = 0;
+    clearTags[1].ti_Tag = SBTM_SETVAL(SBTC_HERRNOLONGPTR);
+    clearTags[1].ti_Data = 0;
+    clearTags[2].ti_Tag = TAG_END;
+    clearTags[2].ti_Data = 0;
+    SocketBaseTagList(clearTags);
+    CloseLibrary(localSocketBase);
+    tls->base = NULL;
+  }
+  FreeVec(tls);
+}
+
+/* libpthread's _DSTP__Exit_Func (0x8007613f) runs before atexit (-129) and
+ * destroys TLS keys without invoking main-thread destructors; release the
+ * cached main-task slot directly instead of calling pthread_getspecific(). */
+static void
+MorphOSSocketMainCleanup(void)
+{
+  MorphOSSocketTLS* tls;
+  __atomic_store_n(&sMainSocketClosed, 1, __ATOMIC_RELEASE);
+  tls = __atomic_exchange_n(&sMainSocketTLS, NULL, __ATOMIC_ACQ_REL);
+  if (tls) {
+    MorphOSSocketThreadCleanup(tls);
+  }
+}
+
+static void
+MorphOSSocketKeyInit(void)
+{
+  if (!sSocketMainTask) {
+    sSocketMainTask = FindTask(NULL);
+  }
+  if (pthread_key_create(&sSocketTLSKey, MorphOSSocketThreadCleanup) == 0) {
+    sSocketKeyReady = 1;
+    atexit(MorphOSSocketMainCleanup);
+  }
+}
+
+static MorphOSSocketTLS*
+MorphOSSocketGetTLS(int create)
+{
+  MorphOSSocketTLS* tls;
+  struct Task* self = FindTask(NULL);
+  pthread_once(&sSocketKeyOnce, MorphOSSocketKeyInit);
+  if (!sSocketKeyReady) {
+    return NULL;
+  }
+  if (__atomic_load_n(&sMainSocketClosed, __ATOMIC_ACQUIRE) &&
+      self == sSocketMainTask) {
+    return NULL;
+  }
+  tls = (MorphOSSocketTLS*)pthread_getspecific(sSocketTLSKey);
+  if (!tls && create) {
+    tls = (MorphOSSocketTLS*)AllocVec(sizeof(*tls), MEMF_PUBLIC | MEMF_CLEAR);
+    if (tls) {
+      if (pthread_setspecific(sSocketTLSKey, tls) != 0) {
+        FreeVec(tls);
+        return NULL;
+      }
+      if (self == sSocketMainTask) {
+        __atomic_store_n(&sMainSocketTLS, tls, __ATOMIC_RELEASE);
+      }
+    }
+  }
+  return tls;
+}
+
+int*
+__h_errno_location(void)
+{
+  MorphOSSocketTLS* tls = MorphOSSocketGetTLS(1);
+  return tls ? &tls->h_errno_val : &sFallbackHErrno;
+}
+
+struct Library*
+MorphOSGetSocketBase(void)
+{
+  MorphOSSocketTLS* tls = MorphOSSocketGetTLS(1);
+  struct Library* localSocketBase;
+  time_t now;
+  struct TagItem tags[4];
+
+  if (!tls) {
+    return NULL;
+  }
+  if (tls->base) {
+    return tls->base;
+  }
+
+  /* Avoid repeated DOS LIBS: probes in a tight loop while NetStack is down. */
+  now = time(NULL);
+  if (tls->last_fail_time != 0 && now >= tls->last_fail_time &&
+      (now - tls->last_fail_time) < 2) {
+    return NULL;
+  }
+
+  localSocketBase = OpenLibrary((CONST_STRPTR)"bsdsocket.library", 4);
+  if (!localSocketBase) {
+    tls->last_fail_time = now ? now : 1;
+    return NULL;
+  }
+
+  tags[0].ti_Tag = SBTM_SETVAL(SBTC_ERRNOLONGPTR);
+  tags[0].ti_Data = (ULONG)&errno;
+  tags[1].ti_Tag = SBTM_SETVAL(SBTC_HERRNOLONGPTR);
+  tags[1].ti_Data = (ULONG)&tls->h_errno_val;
+  tags[2].ti_Tag = SBTM_SETVAL(SBTC_LOGTAGPTR);
+  tags[2].ti_Data = (ULONG)"BlueFox";
+  tags[3].ti_Tag = TAG_END;
+  tags[3].ti_Data = 0;
+  SocketBaseTagList(tags);
+
+  tls->last_fail_time = 0;
+  tls->base = localSocketBase;
+  return localSocketBase;
+}
+
+LONG
+(socket)(LONG domain, LONG type, LONG protocol)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return socket(domain, type, protocol);
+}
+
+LONG
+(bind)(LONG s, const struct sockaddr* name, LONG namelen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return bind(s, name, namelen);
+}
+
+LONG
+(listen)(LONG s, LONG backlog)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return listen(s, backlog);
+}
+
+LONG
+(accept)(LONG s, struct sockaddr* addr, LONG* addrlen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return accept(s, addr, addrlen);
+}
+
+LONG
+(connect)(LONG s, const struct sockaddr* name, LONG namelen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return connect(s, name, namelen);
+}
+
+LONG
+(send)(LONG s, const UBYTE* msg, LONG len, LONG flags)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return send(s, msg, len, flags);
+}
+
+LONG
+(sendto)(LONG s, const UBYTE* msg, LONG len, LONG flags,
+         const struct sockaddr* to, LONG tolen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return sendto(s, msg, len, flags, to, tolen);
+}
+
+LONG
+(sendmsg)(LONG s, struct msghdr* msg, LONG flags)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return sendmsg(s, msg, flags);
+}
+
+LONG
+(recv)(LONG s, UBYTE* buf, LONG len, LONG flags)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return recv(s, buf, len, flags);
+}
+
+LONG
+(recvfrom)(LONG s, UBYTE* buf, LONG len, LONG flags,
+           struct sockaddr* from, LONG* fromlen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return recvfrom(s, buf, len, flags, from, fromlen);
+}
+
+LONG
+(recvmsg)(LONG s, struct msghdr* msg, LONG flags)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return recvmsg(s, msg, flags);
+}
+
+LONG
+(shutdown)(LONG s, LONG how)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return shutdown(s, how);
+}
+
+LONG
+(setsockopt)(LONG s, LONG level, LONG optname,
+             const void* optval, LONG optlen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return setsockopt(s, level, optname, optval, optlen);
+}
+
+LONG
+(getsockopt)(LONG s, LONG level, LONG optname,
+             void* optval, LONG* optlen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return getsockopt(s, level, optname, optval, optlen);
+}
+
+LONG
+(getsockname)(LONG s, struct sockaddr* name, LONG* namelen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return getsockname(s, name, namelen);
+}
+
+LONG
+(getpeername)(LONG s, struct sockaddr* name, LONG* namelen)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return getpeername(s, name, namelen);
+}
+
+LONG
+(IoctlSocket)(LONG d, ULONG request, char* argp)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return IoctlSocket(d, request, argp);
+}
+
+LONG
+(CloseSocket)(LONG d)
+{
+  MorphOSSocketTLS* tls = MorphOSSocketGetTLS(0);
+  if (!tls || !tls->base) {
+    errno = EBADF;
+    return -1;
+  }
+  {
+    struct Library* localSocketBase = tls->base;
+    return CloseSocket(d);
+  }
+}
+
+/* Handle WaitSelect(nfds <= 0, ...) via Exec signals and timer.device so
+ * MessagePumpLibevent and poll(NULL, 0, ms) block cleanly at 0% CPU even when
+ * NetStack / bsdsocket.library is offline. */
+static LONG
+MorphOSWaitSelectNoFds(struct timeval* timeout, ULONG* maskp)
+{
+  ULONG userMask = maskp ? *maskp : 0;
+
+  if (!timeout) {
+    if (userMask) {
+      ULONG received = Wait(userMask);
+      *maskp = received & userMask;
+    }
+    return 0;
+  }
+
+  if (timeout->tv_sec < 0 || timeout->tv_usec < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+
+  if (timeout->tv_sec == 0 && timeout->tv_usec == 0) {
+    if (maskp) {
+      *maskp = userMask ? (SetSignal(0, userMask) & userMask) : 0;
+    }
+    return 0;
+  }
+
+  if (userMask) {
+    ULONG pending = SetSignal(0, userMask) & userMask;
+    if (pending) {
+      *maskp = pending;
+      return 0;
+    }
+  }
+
+  struct MsgPort* port = CreateMsgPort();
+  if (!port) {
+    errno = ENOMEM;
+    return -1;
+  }
+
+  struct timerequest* tr =
+    (struct timerequest*)CreateIORequest(port, sizeof(*tr));
+  if (!tr) {
+    DeleteMsgPort(port);
+    errno = ENOMEM;
+    return -1;
+  }
+
+  if (OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_MICROHZ,
+                 &tr->tr_node, 0) != 0) {
+    DeleteIORequest(&tr->tr_node);
+    DeleteMsgPort(port);
+    errno = ENETDOWN;
+    return -1;
+  }
+
+  ULONG timerSig = 1UL << port->mp_SigBit;
+  tr->tr_node.io_Command = TR_ADDREQUEST;
+  tr->tr_time.tv_secs = (ULONG)(timeout->tv_sec > 0x7fffffffL
+                                  ? 0x7fffffffUL
+                                  : (ULONG)timeout->tv_sec);
+  tr->tr_time.tv_micro = (ULONG)timeout->tv_usec;
+  if (tr->tr_time.tv_micro >= 1000000UL) {
+    tr->tr_time.tv_secs += tr->tr_time.tv_micro / 1000000UL;
+    tr->tr_time.tv_micro %= 1000000UL;
+  }
+
+  SendIO(&tr->tr_node);
+  ULONG received = Wait(timerSig | userMask);
+
+  if (CheckIO(&tr->tr_node) == NULL) {
+    AbortIO(&tr->tr_node);
+  }
+  WaitIO(&tr->tr_node);
+
+  CloseDevice(&tr->tr_node);
+  DeleteIORequest(&tr->tr_node);
+  DeleteMsgPort(port);
+
+  if (maskp) {
+    *maskp = received & userMask;
+  }
+  return 0;
+}
+
+LONG
+(WaitSelect)(LONG nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
+             struct timeval* timeout, ULONG* maskp)
+{
+  if (nfds <= 0) {
+    return MorphOSWaitSelectNoFds(timeout, maskp);
+  }
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return WaitSelect(nfds, readfds, writefds, exceptfds, timeout, maskp);
+}
+
+LONG
+(Dup2Socket)(LONG fd1, LONG fd2)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return Dup2Socket(fd1, fd2);
+}
+
+LONG
+(getdtablesize)(void)
+{
+  MorphOSSocketTLS* tls = MorphOSSocketGetTLS(0);
+  if (tls && tls->base) {
+    struct Library* localSocketBase = tls->base;
+    return getdtablesize();
+  }
+  return MORPHOS_OPEN_MAX;
+}
+
+void
+(SetSocketSignals)(ULONG sigIntr, ULONG sigIo, ULONG sigUrg)
+{
+  MorphOSSocketTLS* tls = MorphOSSocketGetTLS(0);
+  if (tls && tls->base) {
+    struct Library* localSocketBase = tls->base;
+    SetSocketSignals(sigIntr, sigIo, sigUrg);
+  }
+}
+
+LONG
+(SetErrnoPtr)(void* errno_p, LONG size)
+{
+  MorphOSSocketTLS* tls = MorphOSSocketGetTLS(0);
+  if (!tls || !tls->base) {
+    return 0;
+  }
+  {
+    struct Library* localSocketBase = tls->base;
+    return SetErrnoPtr(errno_p, size);
+  }
+}
+
+LONG
+(SocketBaseTagList)(struct TagItem* tagList)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return SocketBaseTagList(tagList);
+}
+
+LONG
+(GetSocketEvents)(ULONG* eventmaskp)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return GetSocketEvents(eventmaskp);
+}
+
+LONG
+(Errno)(void)
+{
+  MorphOSSocketTLS* tls = MorphOSSocketGetTLS(0);
+  if (tls && tls->base) {
+    struct Library* localSocketBase = tls->base;
+    return Errno();
+  }
+  return errno ? (LONG)errno : (LONG)ENETDOWN;
+}
+
+LONG
+(gethostname)(STRPTR hostname, LONG size)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (localSocketBase) {
+    return gethostname(hostname, size);
+  }
+  if (!hostname || size <= 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  snprintf((char*)hostname, (size_t)size, "localhost");
+  return 0;
+}
+
+ULONG
+(gethostid)(void)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    return INADDR_LOOPBACK;
+  }
+  return gethostid();
+}
+
+LONG
+(ObtainSocket)(LONG id, LONG domain, LONG type, LONG protocol)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return ObtainSocket(id, domain, type, protocol);
+}
+
+LONG
+(ReleaseSocket)(LONG fd, LONG id)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return ReleaseSocket(fd, id);
+}
+
+LONG
+(ReleaseCopyOfSocket)(LONG fd, LONG id)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return -1;
+  }
+  return ReleaseCopyOfSocket(fd, id);
+}
+
+/* Pure C IPv4 address conversion so profile locking works offline without
+ * touching bsdsocket.library. */
+ULONG
+(inet_addr)(const UBYTE* cp)
+{
+  ULONG parts[4];
+  int n = 0;
+  const char* p = (const char*)cp;
+
+  if (!p || !*p) {
+    return (ULONG)INADDR_NONE;
+  }
+  for (;;) {
+    char* end = NULL;
+    unsigned long val;
+    if (*p < '0' || *p > '9') {
+      return (ULONG)INADDR_NONE;
+    }
+    val = strtoul(p, &end, 0);
+    if (end == p) {
+      return (ULONG)INADDR_NONE;
+    }
+    if (n >= 4) {
+      return (ULONG)INADDR_NONE;
+    }
+    parts[n++] = (ULONG)val;
+    if (*end == '.') {
+      p = end + 1;
+    } else if (*end == '\0') {
+      break;
+    } else {
+      return (ULONG)INADDR_NONE;
+    }
+  }
+  switch (n) {
+    case 1:
+      return parts[0];
+    case 2:
+      if (parts[0] > 0xff || parts[1] > 0xffffff) {
+        return (ULONG)INADDR_NONE;
+      }
+      return (parts[0] << 24) | parts[1];
+    case 3:
+      if (parts[0] > 0xff || parts[1] > 0xff || parts[2] > 0xffff) {
+        return (ULONG)INADDR_NONE;
+      }
+      return (parts[0] << 24) | (parts[1] << 16) | parts[2];
+    case 4:
+      if (parts[0] > 0xff || parts[1] > 0xff ||
+          parts[2] > 0xff || parts[3] > 0xff) {
+        return (ULONG)INADDR_NONE;
+      }
+      return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    default:
+      return (ULONG)INADDR_NONE;
+  }
+}
+
+char*
+(Inet_NtoA)(ULONG s_addr)
+{
+  MorphOSSocketTLS* tls = MorphOSSocketGetTLS(1);
+  char* buf = tls ? tls->ntoa_buf : sFallbackNtoA;
+  snprintf(buf, 16, "%u.%u.%u.%u",
+           (unsigned)((s_addr >> 24) & 0xff),
+           (unsigned)((s_addr >> 16) & 0xff),
+           (unsigned)((s_addr >> 8) & 0xff),
+           (unsigned)(s_addr & 0xff));
+  return buf;
+}
+
+struct hostent*
+(gethostbyname)(const UBYTE* name)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    *__h_errno_location() = TRY_AGAIN;
+    errno = ENETDOWN;
+    return NULL;
+  }
+  return gethostbyname(name);
+}
+
+struct hostent*
+(gethostbyaddr)(const UBYTE* addr, LONG len, LONG type)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    *__h_errno_location() = TRY_AGAIN;
+    errno = ENETDOWN;
+    return NULL;
+  }
+  return gethostbyaddr(addr, len, type);
+}
+
+struct netent*
+(getnetbyname)(const UBYTE* name)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return NULL;
+  }
+  return getnetbyname(name);
+}
+
+struct netent*
+(getnetbyaddr)(LONG net, LONG type)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return NULL;
+  }
+  return getnetbyaddr(net, type);
+}
+
+struct servent*
+(getservbyname)(const UBYTE* name, const UBYTE* proto)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return NULL;
+  }
+  return getservbyname(name, proto);
+}
+
+struct servent*
+(getservbyport)(LONG port, const UBYTE* proto)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return NULL;
+  }
+  return getservbyport(port, proto);
+}
+
+struct protoent*
+(getprotobyname)(const UBYTE* name)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return NULL;
+  }
+  return getprotobyname(name);
+}
+
+struct protoent*
+(getprotobynumber)(LONG proto)
+{
+  struct Library* localSocketBase = MorphOSGetSocketBase();
+  if (!localSocketBase) {
+    errno = ENETDOWN;
+    return NULL;
+  }
+  return getprotobynumber(proto);
+}
+
+void
+(vsyslog)(ULONG pri, const char* fmt, LONG* args)
+{
+  (void)pri;
+  (void)fmt;
+  (void)args;
+}
+
+void
+(syslog)(ULONG pri, const char* fmt, ...)
+{
+  (void)pri;
+  (void)fmt;
 }
 
 /*
