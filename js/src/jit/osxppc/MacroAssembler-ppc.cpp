@@ -871,22 +871,25 @@ MacroAssemblerPPC::ma_mul_branch_overflow(Register rd, Register rs, Imm32 imm, L
 void
 MacroAssemblerPPC::ma_div_branch_overflow(Register rd, Register rs, Register rt, Label *overflow)
 {
-	// Save the original multiplier just in case.
+	// Save the original divisor in emergencyTempRegister rather than
+	// addressTempRegister (r12), because emulated x_mcrxr inside
+	// ma_checkOverflow() clobbers r12 on the cold path.
 	Register orreg = rt;
 	Register prreg = rs;
 	if (rd == rt) {
-		MOZ_ASSERT(rt != addressTempRegister);
-		x_mr(addressTempRegister, rt);
-		orreg = addressTempRegister;
+		MOZ_ASSERT(rt != emergencyTempRegister);
+		x_mr(emergencyTempRegister, rt);
+		orreg = emergencyTempRegister;
 	}
 	if (rd == rs) {
 		MOZ_ASSERT(rs != tempRegister);
+		MOZ_ASSERT(rt != tempRegister);
 		x_mr(tempRegister, rs);
 		prreg = tempRegister;
 	}
 	// MIPS: LO = rs/rt
-	divwo(rd, rs, rt);
-	bc(Overflow, overflow);
+	divwo_rc(rd, rs, rt);
+	ma_checkOverflow(overflow);
 	// If the remainder is non-zero, branch to overflow as well.
 	MOZ_ASSERT(rs != tempRegister);
 	MOZ_ASSERT(rd != tempRegister);
@@ -899,8 +902,8 @@ MacroAssemblerPPC::ma_div_branch_overflow(Register rd, Register rs, Register rt,
 void
 MacroAssemblerPPC::ma_div_branch_overflow(Register rd, Register rs, Imm32 imm, Label *overflow)
 {
-    x_li32(tempRegister, imm.value);
-    ma_div_branch_overflow(rd, rs, tempRegister, overflow);
+    x_li32(emergencyTempRegister, imm.value);
+    ma_div_branch_overflow(rd, rs, emergencyTempRegister, overflow);
 }
 
 // Memory.

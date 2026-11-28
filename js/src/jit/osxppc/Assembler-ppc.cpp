@@ -904,17 +904,15 @@ BufferOffset Assembler::mfocrf(Register rd, CRegisterID crfs) { // G5 only
 	JSPW(PPC_mfcr | _RD << 21 | 1 << 20 | 1 << (19-(int)crfs), "mfocrf %s,%s", nGPR(rd), nCR(crfs));
 }
 BufferOffset Assembler::x_mcrxr(CRegisterID crt, Register temp) {	// Emulated on G5! EEEK!
-#if defined(_PPC970_) || defined(DEBUG) || defined(JS_CODEGEN_PPC_NO_MCRXR)
+#if defined(_PPC970_) || defined(DEBUG) || defined(JS_CODEGEN_PPC_NO_MCRXR) || defined(XP_MORPHOS)
 	// A temp register is required. r12 is the default.
 	// Use alternate code in DEBUG mode too since I usually debug on a G5 and I'd
 	// like my test runs to finish sometime before the heat death of the universe.
 	//
-	// JS_CODEGEN_PPC_NO_MCRXR is the e5500 lane: mcrxr is gone from Power ISA
-	// 2.06, and if the core does not implement it the trap costs more than
-	// everything else in a checked add. Defined in the e5500 mozconfig; the
-	// emulation is correct on every core, so it is safe even where mcrxr
-	// exists, and MacroAssemblerPPC::ma_checkOverflow() only reaches it on the
-	// cold path.
+	// Power ISA v2.01 (PPC970/G5) and v2.06 (e5500) removed mcrxr, and MorphOS
+	// G4/G5 systems share a single build. The mfspr/mtcrf/mtspr emulation is
+	// valid on every core, and MacroAssemblerPPC::ma_checkOverflow() keeps it
+	// off the hot path via bns+.
 	//
 	// Manually copy the bits out of the XER into the CR field we want.
 	// This is slower than the G3/G4 instruction, but it's sure faster

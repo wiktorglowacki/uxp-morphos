@@ -1383,8 +1383,8 @@ public:
 		MOZ_ASSERT(cond == Overflow);
 		
 		// Save a load, ride a cowboy. Wait, what?
-		addo(dest, src, dest); // No addio
-		bc(Overflow, overflow); 
+		addo_rc(dest, src, dest); // No addio
+		ma_checkOverflow(overflow);
 	}
     template <typename T>
     void branchAdd32(Condition cond, T src, Register dest, Label *overflow) {
@@ -1400,11 +1400,13 @@ public:
     	MOZ_ASSERT(cond == Overflow || cond == NonZero || cond == Zero);
     	
     	// Save a load, ride a ... never mind.
-    	if (cond == Overflow)
-    		subfo(dest, src, dest); // Operand order!!
-    	else
+    	if (cond == Overflow) {
+    		subfo_rc(dest, src, dest); // Operand order!!
+    		ma_checkOverflow(l);
+    	} else {
     		subf_rc(dest, src, dest);
-    	bc(cond, l);
+    		bc(cond, l);
+    	}
     }
     template <typename T>
     void branchSub32(Condition cond, T src, Register dest, Label *l) {
