@@ -244,7 +244,7 @@ MorphOSTinyGLCreate(int aSide, const char** aFailure)
 {
     struct MorphOSTinyGL* gl;
     struct Screen* screen;
-    struct TagItem tags[2];
+    struct TagItem tags[3];
     GetStringProc getString;
     const char* renderer;
     GLContext* prevSlot;
@@ -312,8 +312,11 @@ MorphOSTinyGLCreate(int aSide, const char** aFailure)
     TGLSetContextVersion(gl->context, TGL_CONTEXT_VERSION_53_11);
     tags[0].ti_Tag = TGL_CONTEXT_BITMAP;
     tags[0].ti_Data = (IPTR)gl->bitmap;
-    tags[1].ti_Tag = TAG_DONE;
-    tags[1].ti_Data = 0;
+    /* WebGL renders into its own FBOs and never uses the dummy default depth buffer. */
+    tags[1].ti_Tag = TGL_CONTEXT_NODEPTH;
+    tags[1].ti_Data = 1;
+    tags[2].ti_Tag = TAG_DONE;
+    tags[2].ti_Data = 0;
     gl->initialized = GLAInitializeContext(gl->context, tags) != 0;
     if (!gl->initialized) {
         *aFailure = "no TinyGL context for the bitmap";

@@ -44,10 +44,13 @@ public:
   WindowSurfaceMorphOS& operator=(const WindowSurfaceMorphOS&) = delete;
 
   // A non-null owner asks for the opt-in GPU target (WindowGPUMorphOS.h);
-  // the software surface is used whenever that is unavailable.
+  // the software surface is used whenever that is unavailable. Passing
+  // aAllowVram=false skips both the GPU target and BMF_DISPLAYABLE friend
+  // bitmaps so popups, alpha copies and invisible windows stay in CPU RAM.
   bool Allocate(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
-                const void* aGpuOwner = nullptr);
+                const void* aGpuOwner = nullptr, bool aAllowVram = true);
   void Free();
+  void TrimGpuCache();
 
   // Exchange the contents with another surface, so a buffer can be built next
   // to the live one and adopted only once it exists.  The previous contents of

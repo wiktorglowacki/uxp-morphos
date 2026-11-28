@@ -38,6 +38,8 @@ public:
   void MakeCurrent();
   // Completes this context's GL rendering before the BitMap is blitted.
   void Finish();
+  // Drops cached GPU resources on this context (e.g. before resize allocation).
+  void FreeGpuResources();
   struct BitMap* BitMap() const { return mBitMap; }
 
 private:

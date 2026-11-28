@@ -43,12 +43,12 @@ struct LayoutDeviceIntRect{int x,y,width,height;LayoutDeviceIntRect(int a,int b,
 #define MEMF_LARGEST 0
 static void MorphOSTrace(const char*,...){}static unsigned long AvailMem(int){return 0;}
 // Resize builds the new buffer in a local surface and swaps it in.
-struct Surface{bool valid=true,fail=false;int w=4,h=4,allocs=0,frees=0;bool IsValid(){return valid;}int Width(){return w;}int Height(){return h;}bool Allocate(void*,int x,int y,const void* =nullptr){++allocs;w=x;h=y;valid=!fail;return valid;}void Free(){++frees;valid=false;}void Swap(Surface&o){std::swap(valid,o.valid);std::swap(w,o.w);std::swap(h,o.h);}};
+struct Surface{bool valid=true,fail=false;int w=4,h=4,allocs=0,frees=0;bool IsValid(){return valid;}int Width(){return w;}int Height(){return h;}bool Allocate(void*,int x,int y,const void* =nullptr,bool =true){++allocs;w=x;h=y;valid=!fail;return valid;}void TrimGpuCache(){}void Free(){++frees;valid=false;}void Swap(Surface&o){std::swap(valid,o.valid);std::swap(w,o.w);std::swap(h,o.h);}};
 using WindowSurfaceMorphOS=Surface;
 struct Manager{int destroyed=0;void Destroy(){++destroyed;}};
 struct nsWindow{bool mIsDestroyed=false,mIsTransparent=false,mNativeSnapshotCurrent=false;uint64_t mNativeSnapshotGeneration=0;void InvalidateNativeSnapshot(){mNativeSnapshotCurrent=false;++mNativeSnapshotGeneration;}Window*mWindow=nullptr;int mWindowType=eWindowType_popup;nsWindow*mParent=nullptr;void*mScreen=reinterpret_cast<void*>(1);Surface mSurface,mAlphaSurface;Manager*mLayerManager=nullptr;LayoutDeviceIntRect mBounds{0,0,4,4};int invalidations=0;
  void Invalidate(LayoutDeviceIntRect r){assert(r.width==mBounds.width&&r.height==mBounds.height);++invalidations;}
- int overlayDetaches=0;void OverlayDetach(bool=false){++overlayDetaches;}const void* GpuOwner()const{return mWindowType==eWindowType_toplevel?this:nullptr;}
+ int overlayDetaches=0;void OverlayDetach(bool=false){++overlayDetaches;}const void* GpuOwner()const{return mWindowType==eWindowType_toplevel?this:nullptr;}bool AllowVramSurface()const{return mWindowType!=eWindowType_popup;}
  void SetTransparencyMode(nsTransparencyMode);nsTransparencyMode GetTransparencyMode();bool ReallocateSurface(WindowSurfaceMorphOS* aPrepared=nullptr);};
 '''
 statecases=r'''

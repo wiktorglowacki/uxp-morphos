@@ -1150,7 +1150,8 @@ nsWindow::SetTransparencyMode(nsTransparencyMode aMode)
       support != SASA_SourceAlphaSupport_None;
     CloseLibrary(intuition);
     if (!supported || !mSurface.IsValid() ||
-        !mAlphaSurface.Allocate(mScreen, mSurface.Width(), mSurface.Height())) {
+        !mAlphaSurface.Allocate(mScreen, mSurface.Width(), mSurface.Height(),
+                                nullptr, false)) {
       InvalidateNativeSnapshot();
       return;
     }
@@ -1397,7 +1398,11 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
   // adopts the new buffer.
   WindowSurfaceMorphOS prepared;
   const bool preparedValid = sizeChanged && width > 0 && height > 0 && mScreen;
-  if (preparedValid && !prepared.Allocate(mScreen, width, height, GpuOwner())) {
+  if (preparedValid) {
+    mSurface.TrimGpuCache();
+  }
+  if (preparedValid && !prepared.Allocate(mScreen, width, height, GpuOwner(),
+                                          AllowVramSurface())) {
     MorphOSTrace("resize: surface alloc failed %dx%d keep %dx%d largest=%lu",
                  (int)width, (int)height, (int)mSurface.Width(),
                  (int)mSurface.Height(), (unsigned long)AvailMem(MEMF_LARGEST));
@@ -1844,7 +1849,11 @@ nsWindow::SwapFullscreenWindow(struct Window* aNewWin, bool aFullScreen,
   WindowSurfaceMorphOS prepared;
   const bool needAlloc = !mSurface.IsValid() ||
     mSurface.Width() != newW || mSurface.Height() != newH;
-  if (needAlloc && !prepared.Allocate(mScreen, newW, newH, GpuOwner())) {
+  if (needAlloc) {
+    mSurface.TrimGpuCache();
+  }
+  if (needAlloc && !prepared.Allocate(mScreen, newW, newH, GpuOwner(),
+                                      AllowVramSurface())) {
     MorphOSTrace("fullscreen: surface alloc failed %dx%d keep %dx%d largest=%lu",
                  (int)newW, (int)newH, (int)mSurface.Width(),
                  (int)mSurface.Height(), (unsigned long)AvailMem(MEMF_LARGEST));
@@ -3741,13 +3750,16 @@ nsWindow::ReallocateSurface(WindowSurfaceMorphOS* aPrepared)
   WindowSurfaceMorphOS next;
   if (aPrepared) {
     next.Swap(*aPrepared);
-  } else if (!next.Allocate(mScreen, mBounds.width, mBounds.height,
-                            GpuOwner())) {
-    MorphOSTrace("surface: realloc failed %dx%d keep %dx%d largest=%lu",
-                 (int)mBounds.width, (int)mBounds.height,
-                 (int)mSurface.Width(), (int)mSurface.Height(),
-                 (unsigned long)AvailMem(MEMF_LARGEST));
-    return false;
+  } else {
+    mSurface.TrimGpuCache();
+    if (!next.Allocate(mScreen, mBounds.width, mBounds.height,
+                       GpuOwner(), AllowVramSurface())) {
+      MorphOSTrace("surface: realloc failed %dx%d keep %dx%d largest=%lu",
+                   (int)mBounds.width, (int)mBounds.height,
+                   (int)mSurface.Width(), (int)mSurface.Height(),
+                   (unsigned long)AvailMem(MEMF_LARGEST));
+      return false;
+    }
   }
 
   InvalidateNativeSnapshot();
@@ -3766,7 +3778,8 @@ nsWindow::ReallocateSurface(WindowSurfaceMorphOS* aPrepared)
   mSurface.Swap(next);
 
   if (mIsTransparent &&
-      !mAlphaSurface.Allocate(mScreen, mSurface.Width(), mSurface.Height())) {
+      !mAlphaSurface.Allocate(mScreen, mSurface.Width(), mSurface.Height(),
+                              nullptr, false)) {
     SetTransparencyMode(eTransparencyOpaque);
   }
   InvalidateNativeSnapshot();

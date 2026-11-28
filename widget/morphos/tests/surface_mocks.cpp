@@ -199,6 +199,7 @@ class WindowGPU {
   }
   void MakeCurrent() { assert(false); }
   void Finish() { assert(false); }
+  void FreeGpuResources() { assert(false); }
   struct BitMap* BitMap() const { assert(false); return nullptr; }
 };
 }}

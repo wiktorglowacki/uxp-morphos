@@ -69,7 +69,7 @@ static bool Logged(const char* text) {
 typedef unsigned char GLubyte; typedef unsigned GLenum; typedef int GLint;
 typedef unsigned GLuint; typedef char GLchar; typedef float GLfloat; typedef int GLsizei; typedef unsigned char GLboolean;
 static GLint currentProgram = 7;  // the program bound at the failing readback
-typedef const char* CONST_STRPTR; typedef unsigned long IPTR; typedef long GrBackendContext;
+typedef const char* CONST_STRPTR; typedef unsigned long IPTR; typedef unsigned long ULONG; typedef void* APTR; typedef long GrBackendContext;
 struct _GLContext { int id; };
 typedef _GLContext GLContext;
 struct Library { unsigned short lib_Version, lib_Revision; };
@@ -80,10 +80,27 @@ struct TagItem { unsigned long ti_Tag; IPTR ti_Data; };
 enum { GL_NO_ERROR=0, GL_INVALID_ENUM=0x500, GL_RENDERER=0x1F01, GL_VERSION=0x1F02, GL_MAX_RENDERBUFFER_SIZE=0x84E8, GL_EXTENSIONS=0x1F03,
        GL_SHADING_LANGUAGE_VERSION=0x8B8C, GL_MAX_VIEWPORT_DIMS=0x0D3A, GL_STENCIL_BITS=0x0D57,
        GL_MAX_TEXTURE_SIZE=0x0D33,
-       TGL_CONTEXT_BITMAP=0x80000003, TGL_CONTEXT_STENCIL=0x80000004, TAG_DONE=0,
+       TGL_CONTEXT_BITMAP=0x80000003, TGL_CONTEXT_STENCIL=0x80000004, TGL_CONTEXT_NODEPTH=0x80000005, TAG_DONE=0,
+       SA_MonitorObject=0x80001001, MA_MemorySize=0x80002001,
        TGL_CONTEXT_VERSION_53_11=3, BMF_CLEAR=1, BMF_DISPLAYABLE=2, BMF_MINPLANES=16,
        CYBRMATTR_BPPIX=0x80000002, CYBRMATTR_ISCYBERGFX=0x80000008,
        CYBRMATTR_WIDTH=0x80000005, CYBRMATTR_HEIGHT=0x80000006, GL_VIEWPORT=0x0BA2, GL_CURRENT_PROGRAM=0x8B8D };
+static int mockMonitorObj = 1;
+static ULONG mockVramBytes = 128u * 1024u * 1024u;
+static ULONG GetAttr(ULONG attrID, APTR obj, ULONG* storage) {
+  if (!obj || !storage) return 0;
+  if (attrID == SA_MonitorObject) {
+    if (!mockVramBytes) return 0;
+    *storage = reinterpret_cast<ULONG>(&mockMonitorObj);
+    return 1;
+  }
+  if (attrID == MA_MemorySize) {
+    assert(obj == &mockMonitorObj);
+    *storage = mockVramBytes;
+    return 1;
+  }
+  return 0;
+}
 static Library tinygl{53, 11};
 static bool noLibrary, badRenderer;
 static int partialClear, imageMissing, maskedImageEmpty, bgraUpload, dropForceSW, maskFail, windowMissesLastRow, stripedWindow, unsafeStencilDraws, brokenBelow = 1 << 30, rendererBufferMax, brokenPixels, brokenStencil, brokenClear, liveBitmaps, liveContexts, contextIds;
@@ -109,7 +126,7 @@ static void WaitBlit() { waited = true; }
 static void FreeBitMap(BitMap* b) { assert(waited); waited = false; --liveBitmaps; delete b; events.push_back("free"); }
 static GLContext* GLInit() { ++liveContexts; return new GLContext{++contextIds}; }
 static void TGLSetContextVersion(GLContext*, unsigned v) { assert(v == 3); }
-static int GLAInitializeContext(GLContext*, TagItem* t) { assert(t[0].ti_Tag == TGL_CONTEXT_BITMAP && t[0].ti_Data && t[1].ti_Tag == TGL_CONTEXT_STENCIL && t[2].ti_Tag == TAG_DONE); return 1; }
+static int GLAInitializeContext(GLContext*, TagItem* t) { assert(t[0].ti_Tag == TGL_CONTEXT_BITMAP && t[0].ti_Data && t[1].ti_Tag == TGL_CONTEXT_NODEPTH && t[1].ti_Data == 1 && t[2].ti_Tag == TAG_DONE); return 1; }
 static void GLADestroyContext(GLContext* c) { assert(Current() == c->id); events.push_back("destroy" + std::to_string(c->id)); }
 static void GLClose(GLContext* c) { --liveContexts; delete c; }
 static GLenum error;
@@ -197,6 +214,9 @@ struct GrCaps {
 };
 enum GrBackend { kOpenGL_GrBackend };
 static GrCaps lastCaps;
+static int lastCacheResources;
+static size_t lastCacheBytes;
+static int freeGpuResourcesCalls;
 class GrContext {
  public:
   int ctx, refs = 1; GrCaps fCaps;
@@ -207,6 +227,15 @@ class GrContext {
     return new GrContext(Current(), lastCaps.o);
   }
   const GrCaps* caps() const { return &fCaps; }
+  void setResourceCacheLimits(int maxResources, size_t maxBytes) {
+    assert(Current() == ctx);
+    lastCacheResources = maxResources;
+    lastCacheBytes = maxBytes;
+  }
+  void freeGpuResources() {
+    assert(Current() == ctx);
+    ++freeGpuResourcesCalls;
+  }
   bool gone = false; bool abandoned() const { return gone; }
   void releaseResourcesAndAbandonContext() { assert(Current() == ctx); gone = true; events.push_back("abandon" + std::to_string(ctx)); }
   void unref() { if (!--refs) delete this; }
@@ -715,13 +744,15 @@ int main(int argc, char** argv) {
   puts("PASS clips through FBO stencil, or a mask that cannot be made -> refused before the target exists");
   maskFail = 0; brokenBelow = 600; tests.clear();  // 800x800 target, rows past 600 dead
   assert(!WindowGPU::Create(&screen, 800, 600, &a, &dt1) && !dt1 && !liveBitmaps && !liveContexts);
-  brokenBelow = 1 << 30; tests.clear();
+  brokenBelow = 1 << 30; tests.clear(); freeGpuResourcesCalls = 0;
   WindowGPU* first = WindowGPU::Create(&screen, 800, 600, &a, &dt1);
   assert(first && dt1 && Current() == contextIds && assembledVersion == "2.0");
   assert(!mockUniform4f && realCalls > 0);
   assert(tests.size() == 3 && tests[0] == "target800x800" && tests[1] == "window" && tests[2] == "target800x503");
+  assert(lastCacheResources == 1024 && lastCacheBytes == 16u * 1024u * 1024u);
+  assert(freeGpuResourcesCalls == 2);  // after square target self-test and retained/copyrect self-test
   assert(static_cast<DrawTargetSkia*>(dt1.p)->desc.fStencilBits == 8);
-  assert(Logged("renderer=\"R300 TinyGL Driver by Mark Olsen\" stencil=8 maxRenderTargetSize=800 "
+  assert(Logged("renderer=\"R300 TinyGL Driver by Mark Olsen\" stencil=8 vram=128MB cache=16MB maxRenderTargetSize=800 "
                 "(GL_MAX_RENDERBUFFER_SIZE unsupported; drew at 800, error 0x500; "
                 "GL_MAX_TEXTURE_SIZE 2048)") &&
          Logged("on, window paints on the GPU 800x600"));
@@ -914,6 +945,24 @@ int main(int argc, char** argv) {
     probe = nullptr; live->unref();
   }
   puts("PASS gpu copyrect self-test: wrong pixels or no scratch -> copy unavailable, window stays on the GPU");
+  {  // VRAM cache tiers and FreeGpuResources().
+    const struct { ULONG vramMB; int wantRes; size_t wantMB; } tiers[] = {
+      { 64, 512, 8 }, { 128, 1024, 16 }, { 256, 4096, 48 }, { 0, 1024, 16 }
+    };
+    for (const auto& t : tiers) {
+      mockVramBytes = t.vramMB * 1024u * 1024u;
+      freeGpuResourcesCalls = 0;
+      WindowGPU* g = WindowGPU::Create(&screen, 640, 480, &a, &dt1);
+      assert(g && dt1 && lastCacheResources == t.wantRes &&
+             lastCacheBytes == t.wantMB * 1024u * 1024u);
+      g->FreeGpuResources();
+      assert(freeGpuResourcesCalls == 1);
+      dt1 = nullptr; delete g;
+    }
+    mockVramBytes = 128u * 1024u * 1024u;
+    assert(!liveBitmaps && !liveContexts);
+  }
+  puts("PASS VRAM cache tiers (64/128/256/unknown MB) and FreeGpuResources");
   puts("PASS all");
   return 0;
 }

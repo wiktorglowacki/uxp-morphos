@@ -26,8 +26,10 @@
 #include <proto/exec.h>
 #include <proto/graphics.h>
 #include <proto/cybergraphics.h>
+#include <proto/intuition.h>
 #include <cybergraphx/cybergraphics.h>
 #include <graphics/gfx.h>
+#include <intuition/monitorclass.h>
 #include <intuition/screens.h>
 #include <tgl/gl.h>
 #include <tgl/gla.h>
@@ -447,6 +449,64 @@ ResolveBasics()
   return sGetString && sGetIntegerv && sGetError && sFinish;
 }
 
+static uint64_t
+QueryMonitorVramBytes(struct Screen* aScreen)
+{
+  if (!aScreen) {
+    return 0;
+  }
+  ULONG mon = 0;
+  if (!GetAttr(SA_MonitorObject, aScreen, &mon) || !mon) {
+    return 0;
+  }
+  ULONG vram = 0;
+  if (!GetAttr(MA_MemorySize, reinterpret_cast<APTR>(mon), &vram)) {
+    return 0;
+  }
+  return static_cast<uint64_t>(vram);
+}
+
+static void
+ComputeResourceCacheLimits(uint64_t aVramBytes, int* aMaxResources,
+                           size_t* aMaxBytes)
+{
+  const size_t kMiB = 1024u * 1024u;
+  int maxResources = 1024;
+  size_t maxBytes = 16u * kMiB;
+
+  if (aVramBytes > 0 && aVramBytes <= 64ULL * kMiB) {
+    maxResources = 512;
+    maxBytes = 8u * kMiB;
+  } else if (aVramBytes > 0 && aVramBytes <= 128ULL * kMiB) {
+    maxResources = 1024;
+    maxBytes = 16u * kMiB;
+  } else if (aVramBytes > 128ULL * kMiB) {
+    maxResources = 4096;
+    maxBytes = 48u * kMiB;
+  }
+
+  const char* overrideEnv = getenv("MOZ_MORPHOS_GPU_CACHE_MB");
+  if (overrideEnv && *overrideEnv) {
+    char* end = nullptr;
+    long mb = strtol(overrideEnv, &end, 10);
+    while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) {
+      ++end;
+    }
+    if (end && *end == '\0' && mb > 0) {
+      if (mb < 4) {
+        mb = 4;
+      } else if (mb > 256) {
+        mb = 256;
+      }
+      maxBytes = static_cast<size_t>(mb) * kMiB;
+      maxResources = (mb <= 8) ? 512 : (mb <= 16) ? 1024 : 4096;
+    }
+  }
+
+  *aMaxResources = maxResources;
+  *aMaxBytes = maxBytes;
+}
+
 WindowGPU::WindowGPU(const void* aOwner)
   : mOwner(aOwner)
   , mNext(nullptr)
@@ -543,11 +603,11 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
     return "off: GLInit failed";
   }
   TGLSetContextVersion(mGL, TGL_CONTEXT_VERSION_53_11);
-  // Skia clips and fills concave paths through the stencil buffer; the
-  // granted bit count is queried below.
+  // fForceSWPathMasks disables hardware stencil paths, and Skia 2D does not
+  // use a depth buffer; omit both to save VRAM on 64-128 MiB Radeon cards.
   struct TagItem tags[] = {
     { TGL_CONTEXT_BITMAP, (IPTR)mBitMap },
-    { TGL_CONTEXT_STENCIL, 1 },
+    { TGL_CONTEXT_NODEPTH, 1 },
     { TAG_DONE, 0 }
   };
   mInitialized = GLAInitializeContext(mGL, tags) != 0;
@@ -669,6 +729,12 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
     return "off: GrContext::Create failed";
   }
 
+  const uint64_t vramBytes = QueryMonitorVramBytes(aScreen);
+  int cacheMaxResources = 0;
+  size_t cacheMaxBytes = 0;
+  ComputeResourceCacheLimits(vramBytes, &cacheMaxResources, &cacheMaxBytes);
+  mGrContext->setResourceCacheLimits(cacheMaxResources, cacheMaxBytes);
+
   // Retained layer buffers must be GPU render targets as well; CPU buffers
   // would be uploaded whole after every change.
   const int maxTarget = mGrContext->caps()->maxRenderTargetSize();
@@ -687,6 +753,7 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
                             kPremul_SkAlphaType)).get())) {
       return "off: render target self-test failed";
     }
+    mGrContext->freeGpuResources();
     sTestedTargetSize = needed;
   }
 
@@ -783,46 +850,50 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
   // makes them; verified once on the first full-size window.
   const int32_t pageHeight = aHeight - 97;
   if (!sRetainedTested && aWidth >= 128 && pageHeight >= 208) {
-    sk_sp<SkSurface> page = SkSurface::MakeRenderTarget(mGrContext, SkBudgeted::kYes,
-      SkImageInfo::Make(aWidth, pageHeight, kBGRA_8888_SkColorType, kPremul_SkAlphaType));
-    if (!page) {
-      return "off: retained-size render target could not be made";
-    }
-    if (!ImageThroughMask(page->getCanvas(), false)) {
-      return "off: retained image shader self-test failed";
-    }
-    if (!ImageThroughMask(page->getCanvas(), true)) {
-      return "off: retained image through clip mask self-test failed";
-    }
-    // A partial clear as DrawTargetSkia::ClearRect makes it: an AA rect clip
-    // that reduces to a GL scissor, near the top so a mirrored one misses.
-    SkCanvas* canvas = page->getCanvas();
-    canvas->clear(SK_ColorRED);
-    canvas->save();
-    canvas->clipRect(SkRect::MakeXYWH(48, 16, 32, 32), SkCanvas::kIntersect_Op, true);
-    canvas->clear(SK_ColorGREEN);
-    canvas->restore();
-    if (!PixelIs(canvas, 64, 32, SK_ColorGREEN) ||
-        !PixelIs(canvas, 64, pageHeight - 33, SK_ColorRED) ||
-        !PixelIs(canvas, 16, 32, SK_ColorRED)) {
-      return "off: retained partial clear self-test failed";
-    }
-    // The scroll keep-area copy fails closed on its own: a wrong pixel keeps
-    // RotatedBuffer on the full repaint and the GPU lane stays on.
-    sk_sp<SkSurface> scratch;
-    const bool copies = CopyRectMoves(mGrContext, page.get(), scratch);
-    DrawTargetSkia::SetGPUCopyRectSelfTest(copies);
-    if (!sLoggedCopyRect[copies]) {
-      sLoggedCopyRect[copies] = true;
-      if (copies) {
-        MorphOSTraceFile(kLog, "skia-gpu: gpu copyrect self-test passed %dx%d, scroll copy %s "
-                         "(MOZ_MORPHOS_GPUCOPYRECT)", (int)aWidth, (int)pageHeight,
-                         DrawTargetSkia::GPUCopyRectRequested() ? "on" : "off");
-      } else {
-        MorphOSTraceFile(kLog, "skia-gpu: off: gpu copyrect self-test failed %dx%d, scroll "
-                         "repaints", (int)aWidth, (int)pageHeight);
+    {
+      sk_sp<SkSurface> page = SkSurface::MakeRenderTarget(mGrContext, SkBudgeted::kYes,
+        SkImageInfo::Make(aWidth, pageHeight, kBGRA_8888_SkColorType, kPremul_SkAlphaType));
+      if (!page) {
+        return "off: retained-size render target could not be made";
+      }
+      if (!ImageThroughMask(page->getCanvas(), false)) {
+        return "off: retained image shader self-test failed";
+      }
+      if (!ImageThroughMask(page->getCanvas(), true)) {
+        return "off: retained image through clip mask self-test failed";
+      }
+      // A partial clear as DrawTargetSkia::ClearRect makes it: an AA rect clip
+      // that reduces to a GL scissor, near the top so a mirrored one misses.
+      SkCanvas* canvas = page->getCanvas();
+      canvas->clear(SK_ColorRED);
+      canvas->save();
+      canvas->clipRect(SkRect::MakeXYWH(48, 16, 32, 32), SkCanvas::kIntersect_Op, true);
+      canvas->clear(SK_ColorGREEN);
+      canvas->restore();
+      if (!PixelIs(canvas, 64, 32, SK_ColorGREEN) ||
+          !PixelIs(canvas, 64, pageHeight - 33, SK_ColorRED) ||
+          !PixelIs(canvas, 16, 32, SK_ColorRED)) {
+        return "off: retained partial clear self-test failed";
+      }
+      // The scroll keep-area copy fails closed on its own: a wrong pixel keeps
+      // RotatedBuffer on the full repaint and the GPU lane stays on.
+      sk_sp<SkSurface> scratch;
+      const bool copies = CopyRectMoves(mGrContext, page.get(), scratch);
+      DrawTargetSkia::SetGPUCopyRectSelfTest(copies);
+      if (!sLoggedCopyRect[copies]) {
+        sLoggedCopyRect[copies] = true;
+        if (copies) {
+          MorphOSTraceFile(kLog, "skia-gpu: gpu copyrect self-test passed %dx%d, scroll copy %s "
+                           "(MOZ_MORPHOS_GPUCOPYRECT)", (int)aWidth, (int)pageHeight,
+                           DrawTargetSkia::GPUCopyRectRequested() ? "on" : "off");
+        } else {
+          MorphOSTraceFile(kLog, "skia-gpu: off: gpu copyrect self-test failed %dx%d, scroll "
+                           "repaints", (int)aWidth, (int)pageHeight);
+        }
       }
     }
+    // Release self-test FBOs before normal browsing starts.
+    mGrContext->freeGpuResources();
     sRetainedTested = true;
   }
   RefPtr<DrawTargetSkia> dt = new DrawTargetSkia();
@@ -835,8 +906,11 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
     MorphOSTraceFile(kLog, "skia-gpu: path mask cache %s (MOZ_MORPHOS_PATHMASKCACHE)",
                      sPathMaskCache ? "on" : "off");
     MorphOSTraceFile(kLog, "skia-gpu: renderer=\"%.64s\" stencil=%d "
+                     "vram=%uMB cache=%uMB "
                      "maxRenderTargetSize=%d (GL_MAX_RENDERBUFFER_SIZE %s %d, "
                      "error %#x; GL_MAX_TEXTURE_SIZE %d)", renderer, (int)stencilBits,
+                     (unsigned)(vramBytes / (1024 * 1024)),
+                     (unsigned)(cacheMaxBytes / (1024 * 1024)),
                      maxTarget, queried ? "queried" : "unsupported; drew at",
                      queried ? (int)renderbufferMax : sTestedTargetSize,
                      (unsigned)renderbufferError, (int)textureMax);
@@ -914,6 +988,18 @@ WindowGPU::Finish()
     mVramTex[i].pendingFlush = false;
   }
 #endif
+}
+
+void
+WindowGPU::FreeGpuResources()
+{
+  if (!mGrContext || !mGL || mGrContext->abandoned()) {
+    return;
+  }
+  GLContext* previous = sCurrent;
+  sCurrent = mGL;
+  mGrContext->freeGpuResources();
+  sCurrent = previous;
 }
 
 #ifdef XP_MORPHOS

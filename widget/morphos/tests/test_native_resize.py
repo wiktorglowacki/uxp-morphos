@@ -53,9 +53,10 @@ struct Surface {
   bool valid=false;int width=0,height=0;
   bool IsValid() { return valid; }
   int Width() { return width; } int Height() { return height; }
-  bool Allocate(void*,int w,int h,const void* =nullptr) {
+  bool Allocate(void*,int w,int h,const void* =nullptr,bool =true) {
     Free();if(failAllocate)return false;++allocations;valid=true;width=w;height=h;return true;
   }
+  void TrimGpuCache() {}
   void Free() { if(valid)++frees;valid=false;width=height=0; }
   void Swap(Surface& o) { std::swap(valid,o.valid);std::swap(width,o.width);std::swap(height,o.height); }
   ~Surface() { Free(); }
@@ -82,6 +83,7 @@ struct nsWindow {
   void UpdateSizeModeFromNative() {}
   void OverlayDetach(bool=false) { ++overlayDetaches; }
   const void* GpuOwner() const { return nullptr; }
+  bool AllowVramSurface() const { return true; }
   int invalidations=0;
   SizeConstraints GetSizeConstraints() { return constraints; }
   void Invalidate(LayoutDeviceIntRect r) {

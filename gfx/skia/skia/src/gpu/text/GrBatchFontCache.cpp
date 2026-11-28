@@ -44,6 +44,29 @@ GrBatchFontCache::GrBatchFontCache(GrContext* context)
     }
 
     // setup default atlas configs
+#ifdef XP_MORPHOS
+    // Fit glyph atlases comfortably in 64-128 MiB VRAM (4 MiB total vs 16 MiB).
+    fAtlasConfigs[kA8_GrMaskFormat].fWidth = 1024;
+    fAtlasConfigs[kA8_GrMaskFormat].fHeight = 1024;
+    fAtlasConfigs[kA8_GrMaskFormat].fLog2Width = 10;
+    fAtlasConfigs[kA8_GrMaskFormat].fLog2Height = 10;
+    fAtlasConfigs[kA8_GrMaskFormat].fPlotWidth = 256;
+    fAtlasConfigs[kA8_GrMaskFormat].fPlotHeight = 256;
+
+    fAtlasConfigs[kA565_GrMaskFormat].fWidth = 512;
+    fAtlasConfigs[kA565_GrMaskFormat].fHeight = 1024;
+    fAtlasConfigs[kA565_GrMaskFormat].fLog2Width = 9;
+    fAtlasConfigs[kA565_GrMaskFormat].fLog2Height = 10;
+    fAtlasConfigs[kA565_GrMaskFormat].fPlotWidth = 256;
+    fAtlasConfigs[kA565_GrMaskFormat].fPlotHeight = 256;
+
+    fAtlasConfigs[kARGB_GrMaskFormat].fWidth = 512;
+    fAtlasConfigs[kARGB_GrMaskFormat].fHeight = 1024;
+    fAtlasConfigs[kARGB_GrMaskFormat].fLog2Width = 9;
+    fAtlasConfigs[kARGB_GrMaskFormat].fLog2Height = 10;
+    fAtlasConfigs[kARGB_GrMaskFormat].fPlotWidth = 256;
+    fAtlasConfigs[kARGB_GrMaskFormat].fPlotHeight = 256;
+#else
     fAtlasConfigs[kA8_GrMaskFormat].fWidth = 2048;
     fAtlasConfigs[kA8_GrMaskFormat].fHeight = 2048;
     fAtlasConfigs[kA8_GrMaskFormat].fLog2Width = 11;
@@ -64,6 +87,7 @@ GrBatchFontCache::GrBatchFontCache(GrContext* context)
     fAtlasConfigs[kARGB_GrMaskFormat].fLog2Height = 11;
     fAtlasConfigs[kARGB_GrMaskFormat].fPlotWidth = 256;
     fAtlasConfigs[kARGB_GrMaskFormat].fPlotHeight = 256;
+#endif
 }
 
 GrBatchFontCache::~GrBatchFontCache() {

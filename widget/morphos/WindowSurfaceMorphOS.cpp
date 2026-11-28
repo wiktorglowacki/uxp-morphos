@@ -62,7 +62,8 @@ WindowSurfaceMorphOS::~WindowSurfaceMorphOS()
 
 bool
 WindowSurfaceMorphOS::Allocate(struct Screen* aScreen, int32_t aWidth,
-                              int32_t aHeight, const void* aGpuOwner)
+                              int32_t aHeight, const void* aGpuOwner,
+                              bool aAllowVram)
 {
   Free();
 
@@ -70,12 +71,14 @@ WindowSurfaceMorphOS::Allocate(struct Screen* aScreen, int32_t aWidth,
     return false;
   }
 
-  mGPU = WindowGPU::Create(aScreen, aWidth, aHeight, aGpuOwner, &mDrawTarget);
-  if (mGPU) {
-    mBitMap = mGPU->BitMap();
-    mWidth = aWidth;
-    mHeight = aHeight;
-    return true;
+  if (aAllowVram) {
+    mGPU = WindowGPU::Create(aScreen, aWidth, aHeight, aGpuOwner, &mDrawTarget);
+    if (mGPU) {
+      mBitMap = mGPU->BitMap();
+      mWidth = aWidth;
+      mHeight = aHeight;
+      return true;
+    }
   }
 
   // Keep Cairo's retained pixels CPU-owned, independent of native format.
@@ -91,7 +94,8 @@ WindowSurfaceMorphOS::Allocate(struct Screen* aScreen, int32_t aWidth,
   // WritePixelArray's coordinates, dimensions and source stride are UWORD.
   // Choose the friend path only after checking the actual borrowed Cairo
   // layout; ineligible layouts retain the existing ARGB/manual-copy path.
-  if (aScreen->RastPort.BitMap && aWidth <= UINT16_MAX && aHeight <= UINT16_MAX) {
+  if (aAllowVram && aScreen->RastPort.BitMap &&
+      aWidth <= UINT16_MAX && aHeight <= UINT16_MAX) {
     uint8_t* pixels = nullptr;
     int32_t stride = 0;
     if (LockPixels(&pixels, &stride)) {
@@ -176,6 +180,14 @@ WindowSurfaceMorphOS::Swap(WindowSurfaceMorphOS& aOther)
   std::swap(mLocked, aOther.mLocked);
   std::swap(mFriendUpload, aOther.mFriendUpload);
   std::swap(mSyncDue, aOther.mSyncDue);
+}
+
+void
+WindowSurfaceMorphOS::TrimGpuCache()
+{
+  if (mGPU) {
+    mGPU->FreeGpuResources();
+  }
 }
 
 void

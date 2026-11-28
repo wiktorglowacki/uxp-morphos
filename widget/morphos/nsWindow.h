@@ -220,6 +220,11 @@ private:
   {
     return mWindowType == eWindowType_toplevel ? this : nullptr;
   }
+  bool AllowVramSurface() const
+  {
+    return mWindowType != eWindowType_invisible &&
+           mWindowType != eWindowType_popup;
+  }
   void InvalidateNativeSnapshot() { mNativeSnapshotCurrent = false; ++mNativeSnapshotGeneration; }
   void BlitRegionLocked(const LayoutDeviceIntRegion& aRegion,
                         bool aNeedsUpload = true);

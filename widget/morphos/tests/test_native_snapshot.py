@@ -69,7 +69,7 @@ static unsigned long AvailMem(int){return 0;}
 static bool failNextSurface=false;
 struct Surface{bool valid=true,fail=false,locked=false,uploadFail=false,copyFail=false;int w=4,h=4,allocs=0,frees=0,uploads=0,copies=0;std::vector<uint32_t>ram=std::vector<uint32_t>(16,0),native=ram;DrawTarget dt;struct BitMap bm{this};
  bool IsValid()const{return valid;}int Width(){return w;}int Height(){return h;}bool IsLocked()const{return locked;}bool Lock(){if(!valid||locked)return false;locked=true;return true;}void Unlock(){locked=false;}::DrawTarget*DrawTarget(){return &dt;}struct BitMap*BitMap(){return &bm;}
- bool Allocate(void*,int x,int y,const void* =nullptr){++allocs;w=x;h=y;valid=!fail&&!failNextSurface;failNextSurface=false;ram.assign(x*y,0);native.assign(x*y,0);return valid;}void Free(){++frees;valid=false;locked=false;}
+ bool Allocate(void*,int x,int y,const void* =nullptr,bool =true){++allocs;w=x;h=y;valid=!fail&&!failNextSurface;failNextSurface=false;ram.assign(x*y,0);native.assign(x*y,0);return valid;}void TrimGpuCache(){}void Free(){++frees;valid=false;locked=false;}
  void Swap(Surface&o){std::swap(valid,o.valid);std::swap(locked,o.locked);std::swap(w,o.w);std::swap(h,o.h);ram.swap(o.ram);native.swap(o.native);}
  bool UploadRect(LayoutDeviceIntRect r){return UploadRects(&r,1);}
  bool UploadRects(const LayoutDeviceIntRect*rs,size_t n){++uploads;if(!valid||locked||uploadFail||!rs||n==0)return false;for(size_t i=0;i<n;++i){const auto&r=rs[i];if(r.x<0||r.y<0||r.x+r.width>w||r.y+r.height>h)return false;}for(size_t i=0;i<n;++i){const auto&r=rs[i];for(int y=r.y;y<r.y+r.height;++y)for(int x=r.x;x<r.x+r.width;++x)native[y*w+x]=ram[y*w+x];}if(uploadHook)uploadHook();return true;}
