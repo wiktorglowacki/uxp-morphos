@@ -314,6 +314,13 @@ nsAppFileLocationProvider::GetProductDirectory(nsIFile** aLocalFile,
   if (NS_FAILED(rv)) {
     return rv;
   }
+#elif defined(XP_MORPHOS)
+  const char* home = PR_GetEnv("HOME");
+  nsDependentCString homePath((home && *home) ? home : "PROGDIR:");
+  rv = NS_NewNativeLocalFile(homePath, true, getter_AddRefs(localDir));
+  if (NS_FAILED(rv)) {
+    return rv;
+  }
 #elif defined(XP_UNIX)
   rv = NS_NewNativeLocalFile(nsDependentCString(PR_GetEnv("HOME")), true,
                              getter_AddRefs(localDir));

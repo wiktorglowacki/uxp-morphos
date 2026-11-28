@@ -422,6 +422,13 @@ static void Output(bool isError, const char *fmt, ... )
     MessageBoxW(nullptr, wide_msg, L"XULRunner", flags);
     PR_smprintf_free(msg);
   }
+#elif defined(XP_MORPHOS)
+  char msg[1024];
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  fputs(msg, stderr);
+  if (isError && msg[0]) {
+    MorphOSShowErrorRequester("BlueFox", msg);
+  }
 #else
   vfprintf(stderr, fmt, ap);
 #endif
@@ -2857,11 +2864,21 @@ XREMain::XRE_mainInit(bool* aExitFlag)
   const char *home = PR_GetEnv("HOME");
   if (!home || !*home) {
     struct passwd *pw = getpwuid(geteuid());
+#ifdef XP_MORPHOS
+    if (pw && pw->pw_dir && *pw->pw_dir) {
+      SaveWordToEnv("HOME", nsDependentCString(pw->pw_dir));
+    } else {
+      // MorphOS systems without ENV:HOME or a Users home dir still need a
+      // writable fallback rather than aborting startup.
+      SaveWordToEnv("HOME", NS_LITERAL_CSTRING("PROGDIR:"));
+    }
+#else
     if (!pw || !pw->pw_dir) {
       Output(true, "Could not determine HOME directory");
       return 1;
     }
     SaveWordToEnv("HOME", nsDependentCString(pw->pw_dir));
+#endif
   }
 #endif
 
