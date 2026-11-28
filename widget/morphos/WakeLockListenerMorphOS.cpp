@@ -28,6 +28,8 @@ static StaticRefPtr<WakeLockListenerMorphOS> sInstance;
 WakeLockListenerMorphOS::WakeLockListenerMorphOS()
   : mInhibitedScreen(nullptr)
   , mBlankerInhibited(false)
+  , mActive(false)
+  , mScreenClosed(false)
 {
 }
 
@@ -71,6 +73,28 @@ WakeLockListenerMorphOS::Shutdown()
     powerManager->RemoveWakeLockListener(listener);
   }
   listener->ReleaseBlanker();
+}
+
+/* static */ void
+WakeLockListenerMorphOS::SuspendForScreenClose()
+{
+  if (!sInstance) {
+    return;
+  }
+  sInstance->mScreenClosed = true;
+  sInstance->ReleaseBlanker();
+}
+
+/* static */ void
+WakeLockListenerMorphOS::ResumeAfterScreenOpen()
+{
+  if (!sInstance) {
+    return;
+  }
+  sInstance->mScreenClosed = false;
+  if (sInstance->mActive) {
+    sInstance->InhibitBlanker();
+  }
 }
 
 void
@@ -120,8 +144,12 @@ WakeLockListenerMorphOS::Callback(const nsAString& aTopic,
   }
 
   if (aState.EqualsLiteral("locked-foreground")) {
-    InhibitBlanker();
+    mActive = true;
+    if (!mScreenClosed) {
+      InhibitBlanker();
+    }
   } else {
+    mActive = false;
     ReleaseBlanker();
   }
   return NS_OK;

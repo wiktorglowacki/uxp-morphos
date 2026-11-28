@@ -174,6 +174,8 @@ public:
   static nsWindow* FindWindowByPtr(void* aPtr);
   static void PaintDirtyWindows();
   static void CloseAllAtExit();
+  static void SuspendAllForScreenClose();
+  static void ResumeAllAfterScreenOpen();
 
 protected:
   virtual ~nsWindow();
@@ -353,6 +355,18 @@ private:
   // Intuition never reports the pointer leaving the window, so the app shell's
   // IntuiTicks poll the screen pointer and synthesize enter/exit transitions.
   bool mMouseInside;
+  bool mSuspendedForScreenClose;
+  bool mSuspendedHadWindow;
+  bool mSuspendedFullscreenBorderless;
+  bool mSuspendedTransparent;
+  int32_t mSuspendedOuterX;
+  int32_t mSuspendedOuterY;
+  int32_t mSuspendedOuterW;
+  int32_t mSuspendedOuterH;
+  int32_t mSuspendedBorderW;
+  int32_t mSuspendedBorderH;
+  int32_t mSuspendedClientW;
+  int32_t mSuspendedClientH;
 };
 
 #endif /* nsWindow_h__ */

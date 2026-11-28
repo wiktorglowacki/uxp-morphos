@@ -18,6 +18,8 @@ public:
 
   static void Init();
   static void Shutdown();
+  static void SuspendForScreenClose();
+  static void ResumeAfterScreenOpen();
 
 private:
   WakeLockListenerMorphOS();
@@ -28,6 +30,8 @@ private:
 
   struct Screen* mInhibitedScreen;
   bool mBlankerInhibited;
+  bool mActive;
+  bool mScreenClosed;
 };
 
 #endif /* WakeLockListenerMorphOS_h__ */

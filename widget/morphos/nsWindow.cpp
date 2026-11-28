@@ -116,6 +116,7 @@ NS_IMPL_ISUPPORTS(MorphOSKeyListener, TextEventDispatcherListener,
 // Windows with a native Intuition window, in creation order.  Only touched
 // from the main thread: Create/Destroy and the IDCMP drain in the app shell.
 static nsWindow* sWindowList = nullptr;
+static bool sScreenSuspended = false;
 
 // VANILLAKEY is deliberately absent: when it is set together with RAWKEY,
 // Intuition delivers printable keys as VANILLAKEY and never reports their
@@ -706,6 +707,18 @@ nsWindow::nsWindow()
   , mNativeSnapshotGeneration(0)
   , mEnabled(true)
   , mMouseInside(false)
+  , mSuspendedForScreenClose(false)
+  , mSuspendedHadWindow(false)
+  , mSuspendedFullscreenBorderless(false)
+  , mSuspendedTransparent(false)
+  , mSuspendedOuterX(0)
+  , mSuspendedOuterY(0)
+  , mSuspendedOuterW(0)
+  , mSuspendedOuterH(0)
+  , mSuspendedBorderW(0)
+  , mSuspendedBorderH(0)
+  , mSuspendedClientW(0)
+  , mSuspendedClientH(0)
 {
   if (PaintWallEnabled()) {
     static const bool registered = PaintWallInit();
@@ -877,6 +890,27 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
   if (!mAppShell || !mAppShell->GetMsgPort()) {
     // No app shell means no IDCMP port and no event loop; nothing to create.
     return NS_ERROR_FAILURE;
+  }
+
+  if (sScreenSuspended) {
+    // Defer native window open until screennotify reports screen reopen so we
+    // never call LockPubScreen/OpenWindowTags while Ambient is closing it.
+    mSuspendedForScreenClose = true;
+    mSuspendedHadWindow = (mWindowType != eWindowType_invisible);
+    mSuspendedFullscreenBorderless = false;
+    mSuspendedTransparent =
+      (mWindowType == eWindowType_popup && aInitData &&
+       aInitData->mSupportTranslucency);
+    mSuspendedOuterX = mBounds.x;
+    mSuspendedOuterY = mBounds.y;
+    mSuspendedClientW = std::max<int32_t>(mBounds.width, 1);
+    mSuspendedClientH = std::max<int32_t>(mBounds.height, 1);
+    mSuspendedOuterW = mSuspendedClientW;
+    mSuspendedOuterH = mSuspendedClientH;
+    mSuspendedBorderW = 0;
+    mSuspendedBorderH = 0;
+    RegisterWindow();
+    return NS_OK;
   }
 
   struct Screen* screen = LockPubScreen(nullptr);
@@ -1090,6 +1124,7 @@ nsWindow::Destroy()
   mSurface.Free();
   mAlphaSurface.Free();
   mIsTransparent = false;
+  mSuspendedForScreenClose = false;
   mScreen = nullptr;
   mDirtyRegion.SetEmpty();
 
@@ -1120,12 +1155,328 @@ nsWindow::CloseAllAtExit()
     window->mSurface.Free();
     window->mAlphaSurface.Free();
     window->mIsTransparent = false;
+    window->mSuspendedForScreenClose = false;
     window->mScreen = nullptr;
     window->mDirtyRegion.SetEmpty();
   }
   if (CGXVideoBase) {
     CloseLibrary(CGXVideoBase);
     CGXVideoBase = nullptr;
+  }
+}
+
+/* static */ void
+nsWindow::SuspendAllForScreenClose()
+{
+  sScreenSuspended = true;
+  for (nsWindow* window = sWindowList; window; window = window->mNextWindow) {
+    if (window->mIsDestroyed || window->mSuspendedForScreenClose) {
+      continue;
+    }
+    if (!window->mWindow && !window->mScreen) {
+      continue;
+    }
+
+    window->mSuspendedForScreenClose = true;
+    window->mSuspendedHadWindow = (window->mWindow != nullptr);
+    window->mSuspendedFullscreenBorderless = window->mFullscreenBorderless;
+    window->mSuspendedTransparent = window->mIsTransparent;
+    if (window->mWindow) {
+      window->mSuspendedOuterX = window->mWindow->LeftEdge;
+      window->mSuspendedOuterY = window->mWindow->TopEdge;
+      window->mSuspendedOuterW = std::max<int32_t>(window->mWindow->Width, 1);
+      window->mSuspendedOuterH = std::max<int32_t>(window->mWindow->Height, 1);
+      window->mSuspendedBorderW =
+        window->mWindow->BorderLeft + window->mWindow->BorderRight;
+      window->mSuspendedBorderH =
+        window->mWindow->BorderTop + window->mWindow->BorderBottom;
+      window->mSuspendedClientW = std::max<int32_t>(
+        window->mSuspendedOuterW - window->mSuspendedBorderW, 1);
+      window->mSuspendedClientH = std::max<int32_t>(
+        window->mSuspendedOuterH - window->mSuspendedBorderH, 1);
+    } else {
+      window->mSuspendedOuterX = window->mBounds.x;
+      window->mSuspendedOuterY = window->mBounds.y;
+      window->mSuspendedClientW = std::max<int32_t>(window->mBounds.width, 1);
+      window->mSuspendedClientH = std::max<int32_t>(window->mBounds.height, 1);
+      window->mSuspendedOuterW = window->mSuspendedClientW;
+      window->mSuspendedOuterH = window->mSuspendedClientH;
+      window->mSuspendedBorderW = 0;
+      window->mSuspendedBorderH = 0;
+    }
+
+    window->InvalidateNativeSnapshot();
+    window->OverlayDetach(true);
+    window->mOverlayProbed = false;
+    window->mOverlayUnavailable = false;
+    window->mSurface.Free();
+    window->mAlphaSurface.Free();
+    window->UnregisterAppWindow();
+    if (window->mWindow) {
+      struct Window* win = window->mWindow;
+      window->mWindow = nullptr;
+      window->mFullscreenBorderless = false;
+      window->CloseNativeWindow(win);
+    }
+    window->mIsTransparent = false;
+    window->mScreen = nullptr;
+    window->mDirtyRegion.SetEmpty();
+  }
+}
+
+/* static */ void
+nsWindow::ResumeAllAfterScreenOpen()
+{
+  sScreenSuspended = false;
+
+  nsTArray<RefPtr<nsWindow>> suspended;
+  for (nsWindow* window = sWindowList; window; window = window->mNextWindow) {
+    if (!window->mIsDestroyed && window->mSuspendedForScreenClose) {
+      suspended.AppendElement(window);
+    }
+  }
+  if (suspended.IsEmpty()) {
+    return;
+  }
+
+  struct Screen* screen = LockPubScreen(nullptr);
+  if (!screen) {
+    return;
+  }
+
+  struct ResumedWindow {
+    RefPtr<nsWindow> window;
+    bool resized;
+    int32_t width;
+    int32_t height;
+    bool invalidate;
+  };
+  nsTArray<ResumedWindow> resumed;
+
+  const int32_t barH = ScreenTitlebarHeight(screen);
+
+  for (size_t i = 0; i < suspended.Length(); ++i) {
+    RefPtr<nsWindow> window = suspended[i];
+    if (window->mIsDestroyed || !window->mSuspendedForScreenClose) {
+      continue;
+    }
+    window->mScreen = screen;
+    window->mOverlayProbed = false;
+    window->mOverlayUnavailable = false;
+
+    if (window->mWindowType == eWindowType_invisible ||
+        !window->mSuspendedHadWindow || !window->mAppShell ||
+        !window->mAppShell->GetMsgPort()) {
+      window->mSuspendedForScreenClose = false;
+      window->ReallocateSurface();
+      continue;
+    }
+
+    const bool isPopup = (window->mWindowType == eWindowType_popup);
+    struct Window* newWin = nullptr;
+
+    if (window->mSuspendedFullscreenBorderless) {
+      const ULONG fsFlags =
+        WFLG_BORDERLESS | WFLG_SIMPLE_REFRESH | WFLG_REPORTMOUSE | WFLG_RMBTRAP;
+      newWin = OpenWindowTags(
+        nullptr,
+        WA_PubScreen, reinterpret_cast<ULONG>(screen),
+        WA_Left, 0,
+        WA_Top, 0,
+        WA_Width, screen->Width,
+        WA_Height, screen->Height,
+        WA_MinWidth, 1,
+        WA_MinHeight, 1,
+        WA_MaxWidth, 0xffff,
+        WA_MaxHeight, 0xffff,
+        WA_Title, static_cast<ULONG>(0),
+        WA_SkinInfo, static_cast<ULONG>(0),
+        WA_UserPort, reinterpret_cast<ULONG>(window->mAppShell->GetMsgPort()),
+        WA_IDCMP, kIDCMPFlags,
+        WA_Flags, fsFlags,
+        WA_HasAlpha, FALSE,
+        WA_Activate, FALSE,
+        TAG_DONE);
+      if (newWin) {
+        window->mFullscreenBorderless = true;
+      }
+    }
+
+    if (!newWin) {
+      ULONG windowFlags =
+        NativeFlagsForBorderStyle(window->mBorderStyle, window->mWindowType) &
+        ~WFLG_ACTIVATE;
+      const bool isTopLevelFramed =
+        (window->mWindowType == eWindowType_toplevel &&
+         (windowFlags & WFLG_SIZEGADGET));
+      const int32_t borderW = std::max<int32_t>(window->mSuspendedBorderW, 0);
+      const int32_t borderH = std::max<int32_t>(window->mSuspendedBorderH, 0);
+      const int32_t maxOuterW = std::max<int32_t>(screen->Width, 1);
+      const int32_t maxOuterH = std::max<int32_t>(screen->Height - barH, 1);
+      int32_t openW = std::max<int32_t>(window->mSuspendedClientW, 1);
+      int32_t openH = std::max<int32_t>(window->mSuspendedClientH, 1);
+      int32_t openOuterW = std::max<int32_t>(
+        window->mSuspendedOuterW > 0 ? window->mSuspendedOuterW
+                                     : (openW + borderW), 1);
+      int32_t openOuterH = std::max<int32_t>(
+        window->mSuspendedOuterH > 0 ? window->mSuspendedOuterH
+                                     : (openH + borderH), 1);
+      int32_t openLeft = window->mSuspendedOuterX;
+      int32_t openTop = window->mSuspendedOuterY;
+
+      if (!isPopup) {
+        const int32_t maxInnerW = std::max<int32_t>(maxOuterW - borderW, 1);
+        const int32_t maxInnerH = std::max<int32_t>(maxOuterH - borderH, 1);
+        if (openW > maxInnerW) {
+          openW = maxInnerW;
+        }
+        if (openH > maxInnerH) {
+          openH = maxInnerH;
+        }
+        if (openOuterW > maxOuterW) {
+          openOuterW = maxOuterW;
+        }
+        if (openOuterH > maxOuterH) {
+          openOuterH = maxOuterH;
+        }
+        const int32_t clampedOuterW = std::min<int32_t>(openW + borderW, maxOuterW);
+        const int32_t clampedOuterH = std::min<int32_t>(openH + borderH, maxOuterH);
+        if (openTop < barH) {
+          openTop = barH;
+        }
+        if (openLeft < 0) {
+          openLeft = 0;
+        }
+        if (openLeft + clampedOuterW > screen->Width) {
+          openLeft = std::max<int32_t>(0, screen->Width - clampedOuterW);
+        }
+        if (openTop + clampedOuterH > screen->Height) {
+          openTop = std::max<int32_t>(barH, screen->Height - clampedOuterH);
+        }
+      }
+
+      WORD zoomBox[4] = {
+        0,
+        static_cast<WORD>(barH),
+        static_cast<WORD>(screen->Width),
+        static_cast<WORD>(maxOuterH)
+      };
+
+      newWin = OpenWindowTags(
+        nullptr,
+        WA_PubScreen, reinterpret_cast<ULONG>(screen),
+        WA_Left, openLeft,
+        WA_Top, openTop,
+        WA_InnerWidth, openW,
+        WA_InnerHeight, openH,
+        WA_MinWidth, 1,
+        WA_MinHeight, 1,
+        WA_MaxWidth, 0xffff,
+        WA_MaxHeight, 0xffff,
+        isTopLevelFramed ? WA_Zoom : TAG_IGNORE, reinterpret_cast<ULONG>(zoomBox),
+        isTopLevelFramed ? WA_ExtraGadget_Iconify : TAG_IGNORE, TRUE,
+        WA_Title, isPopup ? 0 : reinterpret_cast<ULONG>(window->mTitle.get()),
+        WA_SkinInfo, static_cast<ULONG>(0),
+        WA_UserPort, reinterpret_cast<ULONG>(window->mAppShell->GetMsgPort()),
+        WA_IDCMP, kIDCMPFlags,
+        WA_Flags, windowFlags,
+        WA_ToolbarWindow, isPopup ? TRUE : FALSE,
+        WA_HasAlpha, FALSE,
+        WA_Activate, (!isPopup && window->mIsShown) ? TRUE : FALSE,
+        TAG_DONE);
+
+      if (!newWin) {
+        // Fallback to screen-clamped outer bounds if skin borders grew on the
+        // reopened screen mode.
+        int32_t fallbackLeft = isPopup ? openLeft : 0;
+        int32_t fallbackTop = isPopup ? openTop : barH;
+        if (!isPopup) {
+          fallbackLeft = std::max<int32_t>(
+            0, std::min<int32_t>(openLeft, screen->Width - openOuterW));
+          fallbackTop = std::max<int32_t>(
+            barH, std::min<int32_t>(openTop, screen->Height - openOuterH));
+        }
+        newWin = OpenWindowTags(
+          nullptr,
+          WA_PubScreen, reinterpret_cast<ULONG>(screen),
+          WA_Left, fallbackLeft,
+          WA_Top, fallbackTop,
+          WA_Width, openOuterW,
+          WA_Height, openOuterH,
+          WA_MinWidth, 1,
+          WA_MinHeight, 1,
+          WA_MaxWidth, 0xffff,
+          WA_MaxHeight, 0xffff,
+          isTopLevelFramed ? WA_Zoom : TAG_IGNORE, reinterpret_cast<ULONG>(zoomBox),
+          isTopLevelFramed ? WA_ExtraGadget_Iconify : TAG_IGNORE, TRUE,
+          WA_Title, isPopup ? 0 : reinterpret_cast<ULONG>(window->mTitle.get()),
+          WA_SkinInfo, static_cast<ULONG>(0),
+          WA_UserPort, reinterpret_cast<ULONG>(window->mAppShell->GetMsgPort()),
+          WA_IDCMP, kIDCMPFlags,
+          WA_Flags, windowFlags,
+          WA_ToolbarWindow, isPopup ? TRUE : FALSE,
+          WA_HasAlpha, FALSE,
+          WA_Activate, (!isPopup && window->mIsShown) ? TRUE : FALSE,
+          TAG_DONE);
+      }
+    }
+
+    if (!newWin) {
+      // Keep mSuspendedForScreenClose set so a later reopen can retry.
+      window->mScreen = nullptr;
+      continue;
+    }
+
+    window->mSuspendedForScreenClose = false;
+    window->mWindow = newWin;
+    if (!window->mIsShown) {
+      WindowAction(newWin, WAC_HIDEWINDOW, nullptr);
+    }
+
+    const int32_t oldW = window->mBounds.width;
+    const int32_t oldH = window->mBounds.height;
+    window->mBounds.SetRect(
+      newWin->LeftEdge + newWin->BorderLeft,
+      newWin->TopEdge + newWin->BorderTop,
+      std::max<int32_t>(newWin->Width - newWin->BorderLeft -
+                          newWin->BorderRight, 0),
+      std::max<int32_t>(newWin->Height - newWin->BorderTop -
+                          newWin->BorderBottom, 0));
+
+    window->UpdateNativeSizeConstraints();
+    window->ReallocateSurface();
+    if (window->mSuspendedTransparent) {
+      window->SetTransparencyMode(eTransparencyTransparent);
+    }
+    window->RegisterAppWindow();
+    window->ApplyNativeCursor(true);
+
+    ResumedWindow item = {
+      window,
+      (window->mBounds.width != oldW || window->mBounds.height != oldH),
+      window->mBounds.width,
+      window->mBounds.height,
+      window->mIsShown
+    };
+    resumed.AppendElement(item);
+  }
+
+  // Release the public screen lock before notifying Gecko, which may run JS
+  // or spin a nested event loop.
+  UnlockPubScreen(nullptr, screen);
+
+  for (size_t i = 0; i < resumed.Length(); ++i) {
+    RefPtr<nsWindow> window = resumed[i].window;
+    if (window->mIsDestroyed) {
+      continue;
+    }
+    if (resumed[i].resized) {
+      window->NotifyWindowResized(resumed[i].width, resumed[i].height);
+    }
+    if (resumed[i].invalidate && !window->mIsDestroyed) {
+      window->Invalidate(LayoutDeviceIntRect(0, 0, window->mBounds.width,
+                                             window->mBounds.height));
+    }
   }
 }
 

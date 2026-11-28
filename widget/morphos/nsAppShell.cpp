@@ -583,22 +583,34 @@ nsAppShell::DrainScreenNotifyPort()
   while ((message = GetMsg(mScreenNotifyPort))) {
     struct ScreenNotifyMessage* notify =
       reinterpret_cast<struct ScreenNotifyMessage*>(message);
-    // A public-screen close sends PRIVATESCREEN/WORKBENCH with a null value
-    // before the screen goes away and waits for the reply; do not lock it
-    // then.  Only an open (PUBLICSCREEN, or WORKBENCH with a value) can
-    // change the attributes we cache.
-    if (notify->snm_Type == SCREENNOTIFY_TYPE_PUBLICSCREEN ||
-        (notify->snm_Type == SCREENNOTIFY_TYPE_WORKBENCH && notify->snm_Value)) {
-      opened = true;
+    const ULONG type = notify->snm_Type;
+    const APTR value = notify->snm_Value;
+
+    if ((type == SCREENNOTIFY_TYPE_WORKBENCH && !value) ||
+        type == SCREENNOTIFY_TYPE_CLOSESCREEN) {
+      // Release blanker lock, visitor windows, overlays, and VRAM surfaces
+      // before replying so Ambient/CloseWorkBench can close the screen.
+      WakeLockListenerMorphOS::SuspendForScreenClose();
+      nsWindow::SuspendAllForScreenClose();
+      opened = false;
+      ReplyMsg(message);
+    } else {
+      // SCREENNOTIFY_TYPE_PRIVATESCREEN carries a non-NULL screen name and
+      // is not a reopen event; only WORKBENCH (non-NULL) and PUBLICSCREEN
+      // indicate a public/Workbench screen opened.
+      if (value && (type == SCREENNOTIFY_TYPE_PUBLICSCREEN ||
+                    type == SCREENNOTIFY_TYPE_WORKBENCH)) {
+        opened = true;
+      }
+      ReplyMsg(message);
     }
-    ReplyMsg(message);
     handled = true;
   }
 
   if (opened) {
-    // Open of the public/Workbench screen: the geometry and depth may have
-    // changed underneath us, re-read them into the cached screen.
     nsScreenManagerMorphOS::RefreshScreens();
+    nsWindow::ResumeAllAfterScreenOpen();
+    WakeLockListenerMorphOS::ResumeAfterScreenOpen();
   }
 
   return handled;
