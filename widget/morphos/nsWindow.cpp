@@ -4424,7 +4424,7 @@ nsWindow::EndRemoteDrawingInRegion(DrawTarget* aDrawTarget,
   if (dumpFrames && mSurface.IsLocked()) {
     // Disk, not RAM: the file is read after the process is gone; a launcher on
     // a read-only CD points MOZ_MORPHOS_LOG_DIR at a writable drawer.
-    char ppmPath[256];
+    char ppmPath[512];
     MorphOSLogPath("bluefox-window.ppm", ppmPath, sizeof(ppmPath));
     if (mSurface.DumpPPM(ppmPath)) {
       MorphOSTrace("window: dump type=%d %dx%d path=%s", (int)mWindowType,

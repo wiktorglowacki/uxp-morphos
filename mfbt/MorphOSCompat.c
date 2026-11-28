@@ -2783,6 +2783,12 @@ __attribute__((section(".ctdt"), used)) static void* const
 void MorphOSRestoreDosRequesters(void);
 __attribute__((section(".ctdt"), used)) static void* const
   MorphOSCdtRequestersExit[2] = { (void*)MorphOSRestoreDosRequesters, (void*)(intptr_t)-78 };
+/* Run strictly before libpthread's _DSTP__Exit_Func (0x8007613f) so early
+ * exit() stops the trap server/watchdog threads and restores TRAPMSGPORT
+ * before libpthread blocks waiting on helper threads. */
+void MorphOSStopWatchdog(void);
+__attribute__((section(".ctdt"), used)) static void* const
+  MorphOSCdtWatchdogExit[2] = { (void*)MorphOSStopWatchdog, (void*)(uintptr_t)0x8007613eUL };
 
 /* A plain .ctors constructor as well, so the ordering (this one inside the
  * run above) is visible in the trace. */
@@ -3166,7 +3172,19 @@ MorphOSStartWatchdog(void)
   }
   sMorphOSTrapReady = 0;
   sMorphOSDiagnosticsStopping = 0;
-  if (!pthread_create(&sMorphOSTrapThread, NULL, MorphOSTrapServer, NULL)) {
+
+  /* Cap diagnostic helper stacks to 1 MiB instead of inheriting __stack (16 MiB). */
+  pthread_attr_t attr;
+  pthread_attr_t* attrPtr = NULL;
+  if (pthread_attr_init(&attr) == 0) {
+    if (pthread_attr_setstacksize(&attr, 1024 * 1024) == 0) {
+      attrPtr = &attr;
+    } else {
+      pthread_attr_destroy(&attr);
+    }
+  }
+
+  if (!pthread_create(&sMorphOSTrapThread, attrPtr, MorphOSTrapServer, NULL)) {
     sMorphOSTrapStarted = 1;
     pthread_mutex_lock(&sMorphOSDiagnosticsLock);
     while (!sMorphOSTrapReady) {
@@ -3188,10 +3206,14 @@ MorphOSStartWatchdog(void)
     MorphOSTrace("TRAP server create failed");
   }
 
-  if (!pthread_create(&sMorphOSWatchdogThread, NULL, MorphOSWatchdog, NULL)) {
+  if (!pthread_create(&sMorphOSWatchdogThread, attrPtr, MorphOSWatchdog, NULL)) {
     sMorphOSWatchdogStarted = 1;
   } else {
     MorphOSTrace("WD create failed");
+  }
+
+  if (attrPtr) {
+    pthread_attr_destroy(&attr);
   }
 }
 
@@ -3201,6 +3223,10 @@ MorphOSStartWatchdog(void)
 void
 MorphOSStopWatchdog(void)
 {
+  if (!sMorphOSTrapInstalled && !sMorphOSWatchdogStarted &&
+      !sMorphOSTrapStarted) {
+    return;
+  }
   if (sMorphOSTrapInstalled) {
     struct MorphOSRestoreTrapContext context = {
       sMorphOSTrapPort, sMorphOSPreviousTrapPort, 0, 0, 0
@@ -3354,7 +3380,7 @@ void
 MorphOSTraceFile(const char* aFile, const char* fmt, ...)
 {
   char msg[512]; /* the path guard's line is ~330 bytes; the ring keeps 224 */
-  char path[256];
+  char path[512];
   va_list ap;
   int fd;
   int n;

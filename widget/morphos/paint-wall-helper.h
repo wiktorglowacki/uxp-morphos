@@ -197,7 +197,7 @@ static uint64_t PaintWallTicksToNs(uint64_t aTicks)
 static void PaintWallLog(const char* aFormat, ...)
 {
   static bool sLogStarted = false;
-  static char sLogPath[256];
+  static char sLogPath[512];
   char line[512];
   va_list args;
   va_start(args, aFormat);

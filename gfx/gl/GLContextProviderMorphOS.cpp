@@ -1087,7 +1087,7 @@ TracedFinish(const char* aWhy)
 static void
 TraceText(const char* aTitle, unsigned aName, const char* aText)
 {
-    char path[256];
+    char path[512];
     MorphOSLogPath(kLog, path, sizeof(path));
     if (FILE* file = fopen(path, "a")) {
         fprintf(file, "webgl-trace: --- %s %u\n%s\nwebgl-trace: --- end %s %u\n",

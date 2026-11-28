@@ -1496,7 +1496,7 @@ PFGraphStatsOn()
     if (getenv("MOZ_MORPHOS_GRAPH_STATS")) {
       return true;
     }
-    char path[256];
+    char path[512];
     MorphOSLogPath("pfgraph.on", path, sizeof(path));
     FILE* flag = fopen(path, "r");
     bool on = flag != nullptr;
@@ -1571,7 +1571,7 @@ MediaStreamGraphImpl::OneIteration(GraphTime aStateEnd)
     TimeStamp now = TimeStamp::Now();
     if (s.start.IsNull()) {
       s.start = s.second = now;
-      char path[256];
+      char path[512];
       MorphOSLogPath("pfgraph.log", path, sizeof(path));
       s.f = fopen(path, "w");
     }
