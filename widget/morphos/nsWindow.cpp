@@ -1097,6 +1097,38 @@ nsWindow::Destroy()
   OnDestroy();
 }
 
+/* static */ void
+nsWindow::CloseAllAtExit()
+{
+  // Release native Intuition, Workbench, overlay, and surface resources only;
+  // XPCOM may already be torn down during atexit(), so skip OnDestroy().
+  while (sWindowList) {
+    nsWindow* window = sWindowList;
+    window->UnregisterWindow();
+    window->mIsDestroyed = true;
+    window->mCreated = false;
+    window->InvalidateNativeSnapshot();
+    window->RemoveAppIconResources();
+    window->UnregisterAppWindow();
+    window->OverlayDetach(true);
+    if (window->mWindow) {
+      struct Window* win = window->mWindow;
+      window->mWindow = nullptr;
+      window->mFullscreenBorderless = false;
+      window->CloseNativeWindow(win);
+    }
+    window->mSurface.Free();
+    window->mAlphaSurface.Free();
+    window->mIsTransparent = false;
+    window->mScreen = nullptr;
+    window->mDirtyRegion.SetEmpty();
+  }
+  if (CGXVideoBase) {
+    CloseLibrary(CGXVideoBase);
+    CGXVideoBase = nullptr;
+  }
+}
+
 void
 nsWindow::OnDestroy()
 {
@@ -2958,8 +2990,8 @@ nsWindow::OnNativeResize()
  */
 
 /* cgxvideo.library base.  -D_NO_PPCINLINE leaves the clib prototypes in place
- * and libauto resolves them through this symbol; opened once, kept for the
- * life of the process. */
+ * and libauto resolves them through this symbol; opened once, closed in
+ * CloseAllAtExit(). */
 struct Library* CGXVideoBase = nullptr;
 
 /* GetVLayerAttr's answer for an attribute it cannot provide; also the state of

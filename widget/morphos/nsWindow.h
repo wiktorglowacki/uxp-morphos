@@ -173,6 +173,7 @@ public:
   static nsWindow* FindWindow(struct Window* aNativeWindow);
   static nsWindow* FindWindowByPtr(void* aPtr);
   static void PaintDirtyWindows();
+  static void CloseAllAtExit();
 
 protected:
   virtual ~nsWindow();

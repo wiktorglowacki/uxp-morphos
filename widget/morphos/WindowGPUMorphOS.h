@@ -32,6 +32,9 @@ public:
   static WindowGPU* Create(struct Screen* aScreen, int32_t aWidth,
                            int32_t aHeight, const void* aOwner,
                            RefPtr<gfx::DrawTarget>* aTarget);
+  // Releases cached GL state and closes tinygl.library once no WindowGPU
+  // instances remain live.
+  static void Shutdown();
   ~WindowGPU();
 
   // Before any Skia call that may touch this context's objects.

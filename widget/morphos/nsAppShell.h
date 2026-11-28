@@ -50,7 +50,8 @@ private:
   virtual ~nsAppShell();
 
   void ClosePublicPorts();
-  static void ClosePublicPortsAtExit();
+  void ReleaseResources();
+  static void ReleaseResourcesAtExit();
   bool DrainWakePort();
   bool DrainIDCMPPort();
   bool DrainScreenNotifyPort();

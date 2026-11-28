@@ -30,6 +30,7 @@
 #include "nsToolkitCompsCID.h"
 #include "nsWindow.h"
 #include "WakeLockListenerMorphOS.h"
+#include "WindowGPUMorphOS.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,10 +122,10 @@ nsAppShell::ClosePublicPorts()
 }
 
 void
-nsAppShell::ClosePublicPortsAtExit()
+nsAppShell::ReleaseResourcesAtExit()
 {
   if (sInstance) {
-    sInstance->ClosePublicPorts();
+    sInstance->ReleaseResources();
   }
 }
 
@@ -135,38 +136,56 @@ nsAppShell::Exit(void)
   return nsBaseAppShell::Exit();
 }
 
-nsAppShell::~nsAppShell()
+void
+nsAppShell::ReleaseResources()
 {
-  WakeLockListenerMorphOS::Shutdown();
+  // Close any remaining native windows, AppIcons, AppWindows, overlays, and
+  // GPU surfaces first so nothing references our ports or tinygl.library.
+  nsWindow::CloseAllAtExit();
 
-  if (sInstance == this) {
-    sInstance = nullptr;
-  }
+  WakeLockListenerMorphOS::Shutdown();
 
   // Answer anything still queued so that no message node outlives the ports;
   // replying an IntuiMessage hands it back to Intuition.
   ClosePublicPorts();
+
   struct Message* message;
   if (mWakePort) {
-    while ((message = GetMsg(mWakePort))) {
-      ReplyMsg(message);
-    }
-    DeleteMsgPort(mWakePort);
+    Forbid();
+    struct MsgPort* port = mWakePort;
     mWakePort = nullptr;
+    Permit();
+    if (port) {
+      mSignalMask &= ~(1UL << port->mp_SigBit);
+      while ((message = GetMsg(port))) {
+        if (message == &sPaintMsg) {
+          mPaintPending = false;
+        } else if (message == &sWakeMsg) {
+          mWakePending = false;
+        } else {
+          ReplyMsg(message);
+        }
+      }
+      DeleteMsgPort(port);
+    }
   }
   if (mIDCMPPort) {
-    while ((message = GetMsg(mIDCMPPort))) {
+    struct MsgPort* port = mIDCMPPort;
+    mIDCMPPort = nullptr;
+    mSignalMask &= ~(1UL << port->mp_SigBit);
+    while ((message = GetMsg(port))) {
       ReplyMsg(message);
     }
-    DeleteMsgPort(mIDCMPPort);
-    mIDCMPPort = nullptr;
+    DeleteMsgPort(port);
   }
   if (mWorkbenchPort) {
-    while ((message = GetMsg(mWorkbenchPort))) {
+    struct MsgPort* port = mWorkbenchPort;
+    mWorkbenchPort = nullptr;
+    mSignalMask &= ~(1UL << port->mp_SigBit);
+    while ((message = GetMsg(port))) {
       ReplyMsg(message);
     }
-    DeleteMsgPort(mWorkbenchPort);
-    mWorkbenchPort = nullptr;
+    DeleteMsgPort(port);
   }
 
   // Clients first so no new notification can arrive while we tear the port
@@ -187,30 +206,52 @@ nsAppShell::~nsAppShell()
   if (mScreenNotifyBase) {
     struct Library* screenNotifyBase = mScreenNotifyBase;
     if (mPubScreenClient) {
+      bool removed = false;
       int tries = 0;
-      while (!RemPubScreenClient(mPubScreenClient) && ++tries < 100) {
+      while (!(removed = RemPubScreenClient(mPubScreenClient)) && ++tries < 100) {
         drainScreenNotify();
         Delay(1);
       }
-      mPubScreenClient = nullptr;
+      if (removed) {
+        mPubScreenClient = nullptr;
+      }
     }
     if (mWorkbenchClient) {
+      bool removed = false;
       int tries = 0;
-      while (!RemWorkbenchClient(mWorkbenchClient) && ++tries < 100) {
+      while (!(removed = RemWorkbenchClient(mWorkbenchClient)) && ++tries < 100) {
         drainScreenNotify();
         Delay(1);
       }
-      mWorkbenchClient = nullptr;
+      if (removed) {
+        mWorkbenchClient = nullptr;
+      }
     }
   }
-  if (mScreenNotifyPort) {
-    drainScreenNotify();
-    DeleteMsgPort(mScreenNotifyPort);
-    mScreenNotifyPort = nullptr;
+  if (!mPubScreenClient && !mWorkbenchClient) {
+    if (mScreenNotifyPort) {
+      drainScreenNotify();
+      mSignalMask &= ~(1UL << mScreenNotifyPort->mp_SigBit);
+      DeleteMsgPort(mScreenNotifyPort);
+      mScreenNotifyPort = nullptr;
+    }
+    if (mScreenNotifyBase) {
+      CloseLibrary(mScreenNotifyBase);
+      mScreenNotifyBase = nullptr;
+    }
   }
-  if (mScreenNotifyBase) {
-    CloseLibrary(mScreenNotifyBase);
-    mScreenNotifyBase = nullptr;
+
+  mSignalMask = 0;
+
+  mozilla::widget::WindowGPU::Shutdown();
+}
+
+nsAppShell::~nsAppShell()
+{
+  ReleaseResources();
+
+  if (sInstance == this) {
+    sInstance = nullptr;
   }
 }
 
@@ -304,9 +345,9 @@ nsAppShell::Init()
     mSignalMask |= (1UL << mARexxPort->mp_SigBit);
   }
   sInstance = this;
-  // Release builds fast-exit without running ~nsAppShell(); ensure public
-  // Exec ports are unlinked on exit() even if Exit() was bypassed.
-  static const bool sAtExit = atexit(ClosePublicPortsAtExit) == 0;
+  // Release builds fast-exit without running ~nsAppShell(); ensure Exec ports,
+  // screennotify clients, and tinygl.library are released on exit().
+  static const bool sAtExit = atexit(ReleaseResourcesAtExit) == 0;
   (void)sAtExit;
 
   MorphOSStage(48, 0);
@@ -331,7 +372,15 @@ nsAppShell::ScheduleNativeEventCallback()
   if (mWakePending.exchange(true)) {
     return;
   }
-  PutMsg(mWakePort, &sWakeMsg);
+  // Serialize against ReleaseResources() clearing and deleting mWakePort.
+  Forbid();
+  struct MsgPort* port = mWakePort;
+  if (port) {
+    PutMsg(port, &sWakeMsg);
+  } else {
+    mWakePending = false;
+  }
+  Permit();
 }
 
 void
@@ -343,7 +392,14 @@ nsAppShell::SchedulePaint()
 
   mPaintRequested = true;
   if (!mPaintPending.exchange(true)) {
-    PutMsg(mWakePort, &sPaintMsg);
+    Forbid();
+    struct MsgPort* port = mWakePort;
+    if (port) {
+      PutMsg(port, &sPaintMsg);
+    } else {
+      mPaintPending = false;
+    }
+    Permit();
   }
 }
 
@@ -416,6 +472,10 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
 bool
 nsAppShell::DrainWakePort()
 {
+  if (!mWakePort) {
+    return false;
+  }
+
   bool needGeckoEvents = false;
 
   struct Message* message;
@@ -438,6 +498,10 @@ nsAppShell::DrainWakePort()
 bool
 nsAppShell::DrainIDCMPPort()
 {
+  if (!mIDCMPPort) {
+    return false;
+  }
+
   bool handled = false;
   const UWORD kMouseButtonMask =
     IEQUALIFIER_LEFTBUTTON | IEQUALIFIER_RBUTTON | IEQUALIFIER_MIDBUTTON;

@@ -113,8 +113,16 @@ static int fboSampleBlank, copyMirrored, failBudgetedAt, budgetedTargets, snapsh
 static std::vector<std::string> scratches;
 static GLContext** slot;  // what TGLGetProcAddress's thunks read
 static int Current() { return *slot ? (*slot)->id : 0; }
-static Library* OpenLibrary(CONST_STRPTR, int) { return noLibrary ? nullptr : &tinygl; }
-static void CloseLibrary(Library*) {}
+static int tinyglOpenCount, liveInterfaces;
+static Library* OpenLibrary(CONST_STRPTR, int) {
+  if (noLibrary) return nullptr;
+  ++tinyglOpenCount;
+  return &tinygl;
+}
+static void CloseLibrary(Library* lib) {
+  assert(lib == &tinygl && tinyglOpenCount > 0);
+  --tinyglOpenCount;
+}
 static BitMap* AllocBitMap(int w, int h, int, unsigned flags, BitMap* f) {
   assert(f && (flags & BMF_DISPLAYABLE)); ++liveBitmaps; return new BitMap{w, h};
 }
@@ -180,7 +188,10 @@ static void* TGLGetProcAddress(GLContext** s, const char* name) {
 }
 typedef void (*GrGLFuncPtr)();
 typedef GrGLFuncPtr (*GrGLGetProc)(void*, const char[]);
-struct GrGLInterface {};
+struct GrGLInterface {
+  GrGLInterface() { ++liveInterfaces; }
+  void unref() const { assert(liveInterfaces > 0); --liveInterfaces; delete this; }
+};
 static std::string assembledVersion;
 // What Skia would call through the assembled interface.
 static void (*mockShaderSource)(GLuint, GLsizei, const GLchar* const*, const GLint*);
@@ -963,6 +974,25 @@ int main(int argc, char** argv) {
     assert(!liveBitmaps && !liveContexts);
   }
   puts("PASS VRAM cache tiers (64/128/256/unknown MB) and FreeGpuResources");
+  {  // WindowGPU::Shutdown() refuses while a surface is live, then closes tinygl.library once empty.
+    assert(tinyglOpenCount == 1 && liveInterfaces == 1);
+    WindowGPU* g = WindowGPU::Create(&screen, 640, 480, &a, &dt1);
+    assert(g && dt1);
+    WindowGPU::Shutdown();
+    assert(tinyglOpenCount == 1 && liveInterfaces == 1);
+    dt1 = nullptr; delete g;
+    WindowGPU::Shutdown();
+    assert(tinyglOpenCount == 0 && liveInterfaces == 0 && Current() == 0);
+    WindowGPU::Shutdown();
+    assert(tinyglOpenCount == 0 && liveInterfaces == 0);
+    // Re-opening after Shutdown() re-acquires tinygl.library and sInterface cleanly.
+    WindowGPU* again = WindowGPU::Create(&screen, 640, 480, &a, &dt1);
+    assert(again && dt1 && tinyglOpenCount == 1 && liveInterfaces == 1);
+    dt1 = nullptr; delete again;
+    WindowGPU::Shutdown();
+    assert(tinyglOpenCount == 0 && liveInterfaces == 0 && !liveBitmaps && !liveContexts);
+  }
+  puts("PASS WindowGPU::Shutdown closes tinygl.library and releases GrGLInterface when no owner is live");
   puts("PASS all");
   return 0;
 }

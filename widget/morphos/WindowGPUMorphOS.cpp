@@ -583,7 +583,7 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
     if (!base) {
       return "off: tinygl.library 53.11 not available";
     }
-    // Stays open: resolved entry points live in the library.
+    // Stays open until Shutdown(): resolved entry points live in the library.
     sTinyGLBase = base;
   }
 
@@ -957,6 +957,36 @@ WindowGPU::~WindowGPU()
     FreeBitMap(mBitMap);
   }
   sCurrent = sLive ? sLive->mGL : nullptr;
+}
+
+/* static */ void
+WindowGPU::Shutdown()
+{
+  if (sLive) {
+    return;
+  }
+  sCurrent = nullptr;
+  if (sInterface) {
+    sInterface->unref();
+    sInterface = nullptr;
+  }
+  sGetString = nullptr;
+  sGetIntegerv = nullptr;
+  sGetError = nullptr;
+  sFinish = nullptr;
+#ifdef XP_MORPHOS
+  sGenTextures = nullptr;
+  sDeleteTextures = nullptr;
+  sBindTexture = nullptr;
+  sActiveTexture = nullptr;
+  sTexParameteri = nullptr;
+  sBindFramebuffer = nullptr;
+  sCopyTexImage2D = nullptr;
+#endif
+  if (sTinyGLBase) {
+    CloseLibrary(sTinyGLBase);
+    sTinyGLBase = nullptr;
+  }
 }
 
 void
