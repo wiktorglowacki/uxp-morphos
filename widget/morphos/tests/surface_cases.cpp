@@ -37,7 +37,7 @@ static void FriendSnapRows(SourceSurfaceCairo* snapshot,const std::vector<uint8_
   for(int y=0;y<height;++y) assert(!memcmp(p+y*actualStride,before.data()+y*stride,width*4));
 }
 static void FriendCases() {
-  BitMap screenBitmap(1,1);screen.RastPort.BitMap=&screenBitmap;
+  BitMap screenBitmap(1,1);screenBitmap.format=PIXFMT_BGRA32;screen.RastPort.BitMap=&screenBitmap;
   {
     WindowSurfaceMorphOS s;allocationPlan={PIXFMT_BGRA32};allocationAt=0;
     ramPadding=12;assert(s.Allocate(&screen,13,4));ramPadding=0;
@@ -81,6 +81,12 @@ static void FriendCases() {
     assert(wide.Allocate(&screen,16384,1) && !wide.mFriendUpload);
     assert(allocationFlags.size()==1 && !(allocationFlags[0]&BMF_DISPLAYABLE));
     Fill(wide);UploadAndCompare(wide,{16383,0,1,1});
+    // Non-BGRA32 screens skip BMF_DISPLAYABLE allocation entirely.
+    screenBitmap.format=PIXFMT_LUT8;
+    WindowSurfaceMorphOS nonBgra;allocationPlan={PIXFMT_ARGB32};allocationAt=0;allocationFlags.clear();
+    assert(nonBgra.Allocate(&screen,7,4) && !nonBgra.mFriendUpload);
+    assert(allocationFlags.size()==1 && !(allocationFlags[0]&BMF_DISPLAYABLE));
+    screenBitmap.format=PIXFMT_BGRA32;
   }
   {
     // Popup conversion remains CPU-owned and source-premultiplied; upload only

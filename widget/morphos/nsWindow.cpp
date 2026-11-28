@@ -40,7 +40,9 @@
 #include <proto/intuition.h>
 #include <proto/graphics.h>
 #include <proto/keymap.h>
+#pragma GCC visibility push(default)
 #include <proto/cgxvideo.h>
+#pragma GCC visibility pop
 #include <proto/cybergraphics.h>
 #include <proto/icon.h>
 #include <proto/wb.h>
@@ -3343,7 +3345,7 @@ nsWindow::OnNativeResize()
 /* cgxvideo.library base.  -D_NO_PPCINLINE leaves the clib prototypes in place
  * and libauto resolves them through this symbol; opened once, closed in
  * CloseAllAtExit(). */
-struct Library* CGXVideoBase = nullptr;
+__attribute__((visibility("default"))) struct Library* CGXVideoBase = nullptr;
 
 /* GetVLayerAttr's answer for an attribute it cannot provide; also the state of
  * mOverlayKey before the driver's key has been read. */

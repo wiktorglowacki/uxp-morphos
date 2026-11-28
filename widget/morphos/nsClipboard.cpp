@@ -292,6 +292,10 @@ ReadImageStream(struct Library* clipboardBase, const nsACString& aFlavor,
 {
   *aStream = nullptr;
 
+  if (clipboardBase->lib_Version < 53) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
   // Query dimensions and required buffer size first, then read into our own
   // buffer via CLP_Data so ownership stays with Gecko.
   LONG width = 0;
@@ -416,6 +420,7 @@ nsClipboard::SetNativeClipboardData(int32_t aWhichClipboard)
 
   // "Copy Image" populates kNativeImageMime alongside fallback URL/HTML text;
   // prefer the image clip since clipboard unit 0 holds a single type.
+  bool imageUnsupportedV52 = false;
   nsCOMPtr<imgIContainer> image;
   if (TransferImage(transferable, getter_AddRefs(image))) {
     AutoClipboardLibrary library;
@@ -423,7 +428,9 @@ nsClipboard::SetNativeClipboardData(int32_t aWhichClipboard)
     if (!clipboardBase) {
       return NS_ERROR_NOT_AVAILABLE;
     }
-    if (WriteImage(clipboardBase, image)) {
+    if (clipboardBase->lib_Version < 53) {
+      imageUnsupportedV52 = true;
+    } else if (WriteImage(clipboardBase, image)) {
       return NS_OK;
     }
   }
@@ -431,7 +438,7 @@ nsClipboard::SetNativeClipboardData(int32_t aWhichClipboard)
   nsAutoCString plain;
   if (!TransferText(transferable, kUnicodeMime, plain) &&
       !TransferText(transferable, kTextMime, plain)) {
-    return NS_ERROR_FAILURE;
+    return imageUnsupportedV52 ? NS_ERROR_NOT_AVAILABLE : NS_ERROR_FAILURE;
   }
   nsAutoCString html;
   bool haveHTML = TransferText(transferable, kHTMLMime, html);
@@ -539,6 +546,9 @@ nsClipboard::HasDataMatchingFlavors(const char** aFlavorList, uint32_t aLength,
   }
   const LONG clipType = GetClipType(0);
   if (clipType == CLIPTYPE_IMAGE) {
+    if (clipboardBase->lib_Version < 53) {
+      return NS_OK;
+    }
     for (uint32_t i = 0; i < aLength; ++i) {
       if (IsImageFlavor(aFlavorList[i])) {
         *aResult = true;

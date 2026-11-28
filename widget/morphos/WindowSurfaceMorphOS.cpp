@@ -92,10 +92,13 @@ WindowSurfaceMorphOS::Allocate(struct Screen* aScreen, int32_t aWidth,
   mHeight = aHeight;
 
   // WritePixelArray's coordinates, dimensions and source stride are UWORD.
-  // Choose the friend path only after checking the actual borrowed Cairo
-  // layout; ineligible layouts retain the existing ARGB/manual-copy path.
+  // Pre-check the screen's pixel format so 16-bit and 24-bit screens do not
+  // allocate and immediately discard a BMF_DISPLAYABLE bitmap on every resize.
   if (aAllowVram && aScreen->RastPort.BitMap &&
-      aWidth <= UINT16_MAX && aHeight <= UINT16_MAX) {
+      aWidth <= UINT16_MAX && aHeight <= UINT16_MAX &&
+      GetCyberMapAttr(aScreen->RastPort.BitMap, CYBRMATTR_ISCYBERGFX) &&
+      GetCyberMapAttr(aScreen->RastPort.BitMap, CYBRMATTR_PIXFMT) ==
+        PIXFMT_BGRA32) {
     uint8_t* pixels = nullptr;
     int32_t stride = 0;
     if (LockPixels(&pixels, &stride)) {
