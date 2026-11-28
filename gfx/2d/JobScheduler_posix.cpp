@@ -18,7 +18,20 @@ public:
   explicit WorkerThreadPosix(MultiThreadedJobQueue* aJobQueue)
   : WorkerThread(aJobQueue)
   {
+#ifdef __MORPHOS__
+    pthread_attr_t attr;
+    pthread_attr_t* attrPtr = nullptr;
+    if (pthread_attr_init(&attr) == 0) {
+      pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+      attrPtr = &attr;
+    }
+    pthread_create(&mThread, attrPtr, ThreadCallback, static_cast<WorkerThread*>(this));
+    if (attrPtr) {
+      pthread_attr_destroy(&attr);
+    }
+#else
     pthread_create(&mThread, nullptr, ThreadCallback, static_cast<WorkerThread*>(this));
+#endif
   }
 
   ~WorkerThreadPosix()

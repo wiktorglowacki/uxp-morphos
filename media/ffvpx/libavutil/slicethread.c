@@ -170,7 +170,22 @@ int avpriv_slicethread_create(AVSliceThread **pctx, void *priv,
         pthread_mutex_lock(&w->mutex);
         w->done = 0;
 
+#ifdef __MORPHOS__
+        {
+            pthread_attr_t attr;
+            pthread_attr_t *attr_ptr = NULL;
+            if (pthread_attr_init(&attr) == 0) {
+                pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+                attr_ptr = &attr;
+            }
+            ret = pthread_create(&w->thread, attr_ptr, thread_worker, w);
+            if (attr_ptr)
+                pthread_attr_destroy(&attr);
+        }
+        if (ret) {
+#else
         if (ret = pthread_create(&w->thread, NULL, thread_worker, w)) {
+#endif
             ctx->nb_threads = main_func ? i : i + 1;
             pthread_mutex_unlock(&w->mutex);
             pthread_cond_destroy(&w->cond);

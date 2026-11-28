@@ -841,7 +841,21 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
 
     atomic_init(&p->debug_threads, (copy->debug & FF_DEBUG_THREADS) != 0);
 
+#ifdef __MORPHOS__
+    {
+        pthread_attr_t attr;
+        pthread_attr_t *attr_ptr = NULL;
+        if (pthread_attr_init(&attr) == 0) {
+            pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+            attr_ptr = &attr;
+        }
+        err = AVERROR(pthread_create(&p->thread, attr_ptr, frame_worker_thread, p));
+        if (attr_ptr)
+            pthread_attr_destroy(&attr);
+    }
+#else
     err = AVERROR(pthread_create(&p->thread, NULL, frame_worker_thread, p));
+#endif
     if (err < 0)
         return err;
     p->thread_init = INITIALIZED;

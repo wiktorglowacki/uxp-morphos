@@ -100,11 +100,18 @@ js::Thread::create(void* (*aMain)(void*), void* aArg)
   pthread_attr_t attrs;
   int r = pthread_attr_init(&attrs);
   MOZ_RELEASE_ASSERT(!r);
-  if (options_.stackSize()) {
-    r = pthread_attr_setstacksize(&attrs, options_.stackSize());
+  size_t stackSize = options_.stackSize();
+#ifdef __MORPHOS__
+  if (!stackSize) {
+    stackSize = 2 * 1024 * 1024;
+  }
+#endif
+  if (stackSize) {
+    r = pthread_attr_setstacksize(&attrs, stackSize);
     MOZ_RELEASE_ASSERT(!r);
   }
   r = pthread_create(&id_.platformData()->ptThread, &attrs, aMain, aArg);
+  pthread_attr_destroy(&attrs);
   if (r) {
     // |pthread_create| may leave id_ in an undefined state.
     id_ = Id();
