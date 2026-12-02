@@ -279,14 +279,11 @@ ModifiersForQualifier(uint16_t aQualifier)
      * that). */
     modifiers |= MODIFIER_ALTGRAPH;
   }
-  /* R-Amiga is the native app accelerator (ui.key.accelKey = 224 -> Meta);
-   * L-Amiga belongs to Ambient/OS shortcuts (screen cycling, etc.) and must
-   * not trigger browser accelerators. */
-  if (aQualifier & IEQUALIFIER_RCOMMAND) {
+  /* Map both Amiga/Command keys to Meta (ui.key.accelKey = 224): Intuition
+   * COMMSEQ only matches RCOMMAND, while PowerBook/iBook keyboards only have
+   * a Left Command key (IEQUALIFIER_LCOMMAND); matches Odyssey/Wayfarer. */
+  if (aQualifier & (IEQUALIFIER_LCOMMAND | IEQUALIFIER_RCOMMAND)) {
     modifiers |= MODIFIER_META;
-  }
-  if (aQualifier & IEQUALIFIER_LCOMMAND) {
-    modifiers |= MODIFIER_OS;
   }
   return modifiers;
 }
@@ -438,7 +435,7 @@ SpecialKeyInfo(uint16_t aCode, KeyInfo& aInfo)
     { RAWKEY_CONTROL, nsIDOMKeyEvent::DOM_VK_CONTROL, KEY_NAME_INDEX_Control },
     { RAWKEY_LALT, nsIDOMKeyEvent::DOM_VK_ALT, KEY_NAME_INDEX_Alt },
     { RAWKEY_RALT, nsIDOMKeyEvent::DOM_VK_ALT, KEY_NAME_INDEX_Alt },
-    { RAWKEY_LAMIGA, nsIDOMKeyEvent::DOM_VK_WIN, KEY_NAME_INDEX_OS },
+    { RAWKEY_LAMIGA, nsIDOMKeyEvent::DOM_VK_META, KEY_NAME_INDEX_Meta },
     { RAWKEY_RAMIGA, nsIDOMKeyEvent::DOM_VK_META, KEY_NAME_INDEX_Meta },
     { RAWKEY_F1, nsIDOMKeyEvent::DOM_VK_F1, KEY_NAME_INDEX_F1 },
     { RAWKEY_F2, nsIDOMKeyEvent::DOM_VK_F2, KEY_NAME_INDEX_F2 },

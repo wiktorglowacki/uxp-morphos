@@ -440,7 +440,7 @@ FormatShortcutFromKeyElement(nsIContent* aMenuItem,
     aOut.AppendLiteral("Shift+");
   }
   if (hasAccel || hasMeta) {
-    aOut.AppendLiteral("RAmiga+");
+    aOut.AppendLiteral("Amiga+");
   }
   aOut.Append(keyPart);
 }
