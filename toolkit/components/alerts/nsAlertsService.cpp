@@ -219,8 +219,32 @@ NS_IMETHODIMP nsAlertsService::ShowPersistentNotification(const nsAString & aPer
     return NS_OK;
   }
 
-  // Check if there is an optional service that handles system-level notifications
-  if (mBackend) {
+  bool useSystemBackend = mBackend != nullptr;
+#ifdef XP_MORPHOS
+  bool doNotDisturb = false;
+  nsCOMPtr<nsIAlertsDoNotDisturb> settings(GetDNDBackend());
+  if (settings &&
+      NS_SUCCEEDED(settings->GetManualDoNotDisturb(&doNotDisturb)) &&
+      doNotDisturb) {
+    if (aAlertListener) {
+      aAlertListener->Observe(nullptr, "alertfinished", cookie.get());
+    }
+    return NS_OK;
+  }
+  // MagicBeacon cannot click, replace or close an alert after submission.
+  nsCOMPtr<nsIPrincipal> principal;
+  nsAutoString name;
+  bool clickable = false;
+  bool requireInteraction = false;
+  aAlert->GetPrincipal(getter_AddRefs(principal));
+  aAlert->GetName(name);
+  aAlert->GetTextClickable(&clickable);
+  aAlert->GetRequireInteraction(&requireInteraction);
+  useSystemBackend = useSystemBackend && name.IsEmpty() && !aAlertListener &&
+                     !principal && !clickable &&
+                     !requireInteraction && aPersistentData.IsEmpty();
+#endif
+  if (useSystemBackend) {
     rv = ShowWithBackend(mBackend, aAlert, aAlertListener, aPersistentData);
     if (NS_SUCCEEDED(rv)) {
       return rv;
@@ -252,6 +276,11 @@ NS_IMETHODIMP nsAlertsService::CloseAlert(const nsAString& aAlertName,
     return NS_OK;
   }
 
+#ifdef XP_MORPHOS
+  nsCOMPtr<nsIAlertsService> xulBackend(nsXULAlerts::GetInstance());
+  NS_ENSURE_TRUE(xulBackend, NS_ERROR_FAILURE);
+  return xulBackend->CloseAlert(aAlertName, aPrincipal);
+#else
   nsresult rv;
   // Try the system notification service.
   if (mBackend) {
@@ -267,6 +296,7 @@ NS_IMETHODIMP nsAlertsService::CloseAlert(const nsAString& aAlertName,
     rv = xulBackend->CloseAlert(aAlertName, aPrincipal);
   }
   return rv;
+#endif
 }
 
 
@@ -290,11 +320,15 @@ NS_IMETHODIMP nsAlertsService::SetManualDoNotDisturb(bool aDoNotDisturb)
 already_AddRefed<nsIAlertsDoNotDisturb>
 nsAlertsService::GetDNDBackend()
 {
+#ifdef XP_MORPHOS
+  nsCOMPtr<nsIAlertsService> backend = nsXULAlerts::GetInstance();
+#else
   // Try the system notification service.
   nsCOMPtr<nsIAlertsService> backend = mBackend;
   if (!backend) {
     backend = nsXULAlerts::GetInstance();
   }
+#endif
 
   nsCOMPtr<nsIAlertsDoNotDisturb> alertsDND(do_QueryInterface(backend));
   return alertsDND.forget();

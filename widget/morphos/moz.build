@@ -25,6 +25,7 @@ LOCAL_INCLUDES += [
 
 SOURCES += [
     'MorphOSMUI.cpp',
+    'nsAlertsServiceMorphOS.cpp',
     'nsAppShell.cpp',
     'nsClipboard.cpp',
     'nsDeviceContextSpecMorphOS.cpp',

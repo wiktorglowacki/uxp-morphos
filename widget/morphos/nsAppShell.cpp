@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include "nsAlertsServiceMorphOS.h"
 #include "nsAppShell.h"
 
 #include "MorphOSMUI.h"
@@ -149,6 +150,7 @@ nsAppShell::ReleaseResources()
   mozilla::widget::MorphOSMUI::Shutdown();
   mMuiSignals = 0;
 
+  nsAlertsServiceMorphOS::Shutdown();
   WakeLockListenerMorphOS::Shutdown();
 
   // Answer anything still queued so that no message node outlives the ports;
