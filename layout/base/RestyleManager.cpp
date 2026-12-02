@@ -179,6 +179,7 @@ RestyleManager::ReframingStyleContexts::ReframingStyleContexts(
                                           RestyleManager* aRestyleManager)
   : mRestyleManager(aRestyleManager)
   , mRestorePointer(mRestyleManager->mReframingStyleContexts)
+  , mNthIndexCache(nullptr)
 {
   MOZ_ASSERT(!mRestyleManager->mReframingStyleContexts,
              "shouldn't construct recursively");
@@ -193,6 +194,24 @@ RestyleManager::ReframingStyleContexts::~ReframingStyleContexts()
   // that calls our member functions from our destructor, but it's at
   // the beginning of our destructor, so it shouldn't be too bad.
   mRestyleManager->PresContext()->FrameConstructor()->CreateNeededFrames();
+  delete mNthIndexCache;
+}
+
+nsNthIndexCache*
+RestyleManager::ReframingStyleContexts::EnsureNthIndexCache()
+{
+  if (!mNthIndexCache) {
+    mNthIndexCache = new nsNthIndexCache();
+  }
+  return mNthIndexCache;
+}
+
+void
+RestyleManager::ReframingStyleContexts::ResetNthIndexCache()
+{
+  if (mNthIndexCache) {
+    mNthIndexCache->Reset();
+  }
 }
 
 RestyleManager::AnimationsWithDestroyedFrame::AnimationsWithDestroyedFrame(
@@ -271,9 +290,12 @@ RestyleManager::ContentStateChanged(nsIContent* aContent,
   ContentStateChangedInternal(aElement, aStateMask, &changeHint, &restyleHint);
 
   PostRestyleEvent(aElement, restyleHint, changeHint);
+  if (mReframingStyleContexts) {
+    mReframingStyleContexts->ResetNthIndexCache();
+  }
   if (aElement->OwnerDoc()->HasHasSelectorDependency() &&
       StyleSet()->HasHasDependentState(aElement, aStateMask)) {
-    RestyleForHasPseudoClassChange(aElement);
+    RestyleForSelectorDependencies(aElement);
   }
 }
 
@@ -386,15 +408,18 @@ RestyleManager::AttributeChanged(Element* aElement,
                                            aOldValue,
                                            rsdata);
   PostRestyleEvent(aElement, rshint, hint, &rsdata);
+  if (mReframingStyleContexts) {
+    mReframingStyleContexts->ResetNthIndexCache();
+  }
   if (aElement->OwnerDoc()->HasHasSelectorDependency() &&
       StyleSet()->HasHasDependentAttribute(
         aElement, aNameSpaceID, aAttribute, aModType, aOldValue)) {
-    RestyleForHasPseudoClassChange(aElement);
+    RestyleForSelectorDependencies(aElement);
   }
 }
 
 bool
-RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode)
+RestyleManager::RestyleForSelectorDependencies(nsINode* aNode, bool aChildrenChanged)
 {
   if (!aNode || !aNode->OwnerDoc()->HasHasSelectorDependency()) {
     return false;
@@ -403,10 +428,12 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode)
   Element* affectedRoot = nullptr;
   for (nsINode* node = aNode; node; node = node->GetParentNode()) {
     auto dependency = nsCSSRuleUtils::GetHasDependency(node);
-    if (dependency == nsCSSRuleUtils::HasDependency::Subtree ||
-        (dependency == nsCSSRuleUtils::HasDependency::Self && node == aNode) ||
-        (dependency == nsCSSRuleUtils::HasDependency::Children &&
-         (node == aNode || node == aNode->GetParentNode()))) {
+    using Dependency = nsCSSRuleUtils::HasDependency;
+    if (dependency == Dependency::Subtree ||
+        (node == aNode && dependency != Dependency::None) ||
+        (node == aNode->GetParentNode() && !aChildrenChanged &&
+         (dependency == Dependency::Children ||
+          dependency == Dependency::SiblingGroup))) {
       if (node->IsElement()) {
         affectedRoot = node->AsElement();
       } else if (ShadowRoot* shadow = ShadowRoot::FromNode(node)) {
@@ -457,9 +484,12 @@ void
 RestyleManager::RestyleForAppend(nsIContent* aContainer,
                                  nsIContent* aFirstNewContent)
 {
+  if (mReframingStyleContexts) {
+    mReframingStyleContexts->ResetNthIndexCache();
+  }
   // The container cannot be a document, but might be a ShadowRoot.
   if (aContainer->OwnerDoc()->HasHasSelectorDependency() &&
-      RestyleForHasPseudoClassChange(aContainer)) {
+      RestyleForSelectorDependencies(aContainer, true)) {
     return;
   }
 
@@ -551,9 +581,12 @@ void
 RestyleManager::RestyleForInsertOrChange(nsINode* aContainer,
                                          nsIContent* aChild)
 {
+  if (mReframingStyleContexts) {
+    mReframingStyleContexts->ResetNthIndexCache();
+  }
   // The container might be a document or a ShadowRoot.
   if (aContainer->OwnerDoc()->HasHasSelectorDependency() &&
-      RestyleForHasPseudoClassChange(aContainer)) {
+      RestyleForSelectorDependencies(aContainer, true)) {
     return;
   }
 
@@ -646,9 +679,12 @@ RestyleManager::ContentRemoved(nsINode* aContainer,
                                nsIContent* aOldChild,
                                nsIContent* aFollowingSibling)
 {
+  if (mReframingStyleContexts) {
+    mReframingStyleContexts->ResetNthIndexCache();
+  }
   // The container might be a document or a ShadowRoot.
   if (aContainer->OwnerDoc()->HasHasSelectorDependency() &&
-      RestyleForHasPseudoClassChange(aContainer)) {
+      RestyleForSelectorDependencies(aContainer, true)) {
     return;
   }
 
@@ -3429,9 +3465,13 @@ ElementRestyler::ComputeStyleChangeFor(nsIFrame*          aFrame,
 
   nsPresContext* presContext = aFrame->PresContext();
 
+  RestyleManager::ReframingStyleContexts* rsc =
+    presContext->RestyleManager()->GetReframingStyleContexts();
   TreeMatchContext treeMatchContext(true,
                                     nsRuleWalker::eRelevantLinkUnvisited,
-                                    presContext->Document());
+                                    presContext->Document(),
+                                    TreeMatchContext::eMatchVisitedDefault,
+                                    rsc ? rsc->EnsureNthIndexCache() : nullptr);
   Element* parent =
     content ? content->GetParentElementCrossingShadowRoot() : nullptr;
   treeMatchContext.InitAncestors(parent);
@@ -3903,7 +3943,11 @@ RestyleManager::ComputeAndProcessStyleChange(nsStyleContext*        aNewContext,
   }
   TreeMatchContext treeMatchContext(true,
                                     nsRuleWalker::eRelevantLinkUnvisited,
-                                    frame->PresContext()->Document());
+                                    frame->PresContext()->Document(),
+                                    TreeMatchContext::eMatchVisitedDefault,
+                                    mReframingStyleContexts
+                                      ? mReframingStyleContexts->EnsureNthIndexCache()
+                                      : nullptr);
   nsIContent* parent = aElement->GetParent();
   Element* parentElement =
     parent && parent->IsElement() ? parent->AsElement() : nullptr;

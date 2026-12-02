@@ -78,7 +78,7 @@ struct nsCSSRuleUtils
                                   bool aPreventComplexSelectors = false,
                                   bool* const aDependence = nullptr);
 
-  enum class HasDependency : uintptr_t { None, Self, Children, Subtree };
+  enum class HasDependency : uintptr_t { None, Self, SiblingGroup, Children, Subtree };
   static HasDependency GetHasDependency(nsINode* aNode);
 
   static bool RelativeSelectorListMatches(

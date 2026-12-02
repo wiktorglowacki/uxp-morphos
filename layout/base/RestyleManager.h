@@ -24,6 +24,7 @@
 class nsIFrame;
 class nsStyleChangeList;
 struct TreeMatchContext;
+class nsNthIndexCache;
 
 namespace mozilla {
   enum class CSSPseudoElementType : uint8_t;
@@ -191,6 +192,9 @@ public:
       MOZ_ASSERT(false, "unexpected aPseudoType");
       return nullptr;
     }
+
+    nsNthIndexCache* EnsureNthIndexCache();
+    void ResetNthIndexCache();
     
   private:
     RestyleManager* mRestyleManager;
@@ -198,6 +202,7 @@ public:
     ReframingStyleContextTable mElementContexts;
     ReframingStyleContextTable mBeforePseudoContexts;
     ReframingStyleContextTable mAfterPseudoContexts;
+    nsNthIndexCache* mNthIndexCache;
   };
 
   /**
@@ -314,9 +319,8 @@ public:
   // the container is null, no work is needed.
   void RestyleForAppend(nsIContent* aContainer, nsIContent* aFirstNewContent);
 
-  // Restyle a subtree containing any :has() anchor affected by a change at
-  // or below aNode. Returns true when such a restyle was posted.
-  bool RestyleForHasPseudoClassChange(nsINode* aNode);
+  // Restyle the :has() anchors or filtered sibling groups affected by a change.
+  bool RestyleForSelectorDependencies(nsINode* aNode, bool aChildrenChanged = false);
 
   // Process any pending restyles. This should be called after
   // CreateNeededFrames.

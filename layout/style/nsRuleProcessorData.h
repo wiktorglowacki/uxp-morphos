@@ -391,6 +391,9 @@ struct MOZ_STACK_CLASS TreeMatchContext {
 
   // The nth-index cache we should use
   nsNthIndexCache mNthIndexCache;
+  nsNthIndexCache& NthIndexCache() {
+    return mSharedNthIndexCache ? *mSharedNthIndexCache : mNthIndexCache;
+  }
 
   // An ancestor filter
   AncestorFilter mAncestorFilter;
@@ -434,7 +437,8 @@ struct MOZ_STACK_CLASS TreeMatchContext {
   TreeMatchContext(bool aForStyling,
                    nsRuleWalker::VisitedHandlingType aVisitedHandling,
                    nsIDocument* aDocument,
-                   MatchVisited aMatchVisited = eMatchVisitedDefault)
+                   MatchVisited aMatchVisited = eMatchVisitedDefault,
+                   nsNthIndexCache* aSharedNthIndexCache = nullptr)
     : mForStyling(aForStyling)
     , mRecordSelectorDependencies(aForStyling)
     , mHaveRelevantLink(false)
@@ -453,6 +457,8 @@ struct MOZ_STACK_CLASS TreeMatchContext {
     , mIsTopmostScope(false)
     , mForAssignedSlot(false)
     , mRelativeSelectorAnchor(nullptr)
+    , mNthFilterParent(nullptr)
+    , mSharedNthIndexCache(aSharedNthIndexCache)
   {
     if (aMatchVisited != eNeverMatchVisited) {
       nsILoadContext* loadContext = mDocument->GetLoadContext();
@@ -475,6 +481,8 @@ struct MOZ_STACK_CLASS TreeMatchContext {
   // relative selector.  This is deliberately separate from mScopes: an
   // explicit :scope inside :has() still refers to the API/style scope.
   mozilla::dom::Element* mRelativeSelectorAnchor;
+  nsINode* mNthFilterParent;
+  nsNthIndexCache* mSharedNthIndexCache;
 };
 
 struct MOZ_STACK_CLASS RuleProcessorData {

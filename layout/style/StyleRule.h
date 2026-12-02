@@ -66,7 +66,8 @@ public:
 
   explicit nsPseudoClassList(CSSPseudoClassType aType);
   nsPseudoClassList(CSSPseudoClassType aType, const char16_t *aString);
-  nsPseudoClassList(CSSPseudoClassType aType, const int32_t *aIntPair);
+  nsPseudoClassList(CSSPseudoClassType aType, const int32_t* aIntPair,
+                    nsCSSSelectorList* aOfSelectors);
   nsPseudoClassList(CSSPseudoClassType aType,
                     nsCSSSelectorList *aSelectorList /* takes ownership */);
   ~nsPseudoClassList(void);
@@ -76,19 +77,24 @@ public:
 
   size_t SizeOfIncludingThis(mozilla::MallocSizeOf aMallocSizeOf) const;
 
+  struct NthData {
+    int32_t mNumbers[2];
+    nsCSSSelectorList* mOfSelectors;
+  };
+
   union {
     // For a given value of mType, we have either:
     //   a. no value, which means mMemory is always null
     //      (if none of the conditions for (b), (c), or (d) is true)
     //   b. a string value, which means mString/mMemory is non-null
     //      (if nsCSSPseudoClasses::HasStringArg(mType))
-    //   c. an integer pair value, which means mNumbers/mMemory is non-null
+    //   c. an An+B pair and optional selector list, with non-null mNth
     //      (if nsCSSPseudoClasses::HasNthPairArg(mType))
     //   d. a selector list, which means mSelectors is non-null
     //      (if nsCSSPseudoClasses::HasSelectorListArg(mType))
-    void*           mMemory; // mString and mNumbers use moz_xmalloc/free
+    void*           mMemory; // mString uses moz_xmalloc/free
     char16_t*       mString;
-    int32_t*        mNumbers;
+    NthData*        mNth;
     nsCSSSelectorList* mSelectorList;
   } u;
   CSSPseudoClassType mType;
@@ -171,7 +177,9 @@ public:
   void AddClass(const nsString& aClass);
   void AddPseudoClass(CSSPseudoClassType aType);
   void AddPseudoClass(CSSPseudoClassType aType, const char16_t* aString);
-  void AddPseudoClass(CSSPseudoClassType aType, const int32_t* aIntPair);
+  // Takes ownership of aOfSelectors.
+  void AddPseudoClass(CSSPseudoClassType aType, const int32_t* aIntPair,
+                     nsCSSSelectorList* aOfSelectors);
   // takes ownership of aSelectorList
   void AddPseudoClass(CSSPseudoClassType aType,
                       nsCSSSelectorList* aSelectorList);

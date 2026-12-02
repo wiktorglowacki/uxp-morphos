@@ -1650,11 +1650,14 @@ RuleCascadeData::RecordHasSelectorDependencies(nsCSSSelector* aSelector)
           default:
             break;
         }
+        nsCSSSelectorList* args = nullptr;
         if (nsCSSPseudoClasses::HasSelectorListArg(pseudoClass->mType)) {
-          for (nsCSSSelectorList* l = pseudoClass->u.mSelectorList; l;
-               l = l->mNext) {
-            RecordHasSelectorDependencies(l->mSelectors);
-          }
+          args = pseudoClass->u.mSelectorList;
+        } else if (nsCSSPseudoClasses::HasNthPairArg(pseudoClass->mType)) {
+          args = pseudoClass->u.mNth->mOfSelectors;
+        }
+        for (nsCSSSelectorList* l = args; l; l = l->mNext) {
+          RecordHasSelectorDependencies(l->mSelectors);
         }
       }
     }
@@ -1772,16 +1775,15 @@ RuleCascadeData::AddSelector(
     for (nsPseudoClassList* pseudoClass = negation->mPseudoClassList;
          pseudoClass;
          pseudoClass = pseudoClass->mNext) {
-      if (nsCSSPseudoClasses::HasSelectorListArg(pseudoClass->mType)) {
-        if (pseudoClass->mType == CSSPseudoClassType::has) {
-          // Record :has() inner dependencies in dedicated tables instead of
-          // polluting mPossiblyNegated*/mAttributeSelectors/mStateSelectors.
-          for (nsCSSSelectorList* l = pseudoClass->u.mSelectorList; l;
-               l = l->mNext) {
-            RecordHasSelectorDependencies(l->mSelectors);
-          }
-          continue;
+      if (pseudoClass->mType == CSSPseudoClassType::has ||
+          nsCSSPseudoClasses::HasNthPairArg(pseudoClass->mType)) {
+        nsCSSSelectorList* args = pseudoClass->mType == CSSPseudoClassType::has
+                                ? pseudoClass->u.mSelectorList
+                                : pseudoClass->u.mNth->mOfSelectors;
+        for (nsCSSSelectorList* l = args; l; l = l->mNext) {
+          RecordHasSelectorDependencies(l->mSelectors);
         }
+      } else if (nsCSSPseudoClasses::HasSelectorListArg(pseudoClass->mType)) {
         const bool childNegated =
           isNegated ||
           pseudoClass->mType == CSSPseudoClassType::negation ||

@@ -6,8 +6,11 @@
 #define nsContentIndexCache_h__
 
 #include "js/HashTable.h"
+#include "nsClassHashtable.h"
+#include "nsDataHashtable.h"
 
 class nsIContent;
+struct nsCSSSelectorList;
 
 namespace mozilla {
 namespace dom {
@@ -41,6 +44,12 @@ public:
   // This must only be called on nodes which have a non-null parent.
   int32_t GetNthIndex(Element* aChild, bool aIsOfType, bool aIsFromEnd,
                       bool aCheckEdgeOnly);
+
+  using FilterIndices = nsDataHashtable<nsPtrHashKey<Element>, int32_t>;
+  FilterIndices* IndicesForFilter(nsCSSSelectorList* aFilter)
+  {
+    return mFilteredIndices.LookupOrAdd(aFilter);
+  }
 
   void Reset();
 
@@ -105,6 +114,8 @@ private:
   // The first subscript is 0 for -child and 1 for -of-type, the second
   // subscript is 0 for nth- and 1 for nth-last-.
   Cache mCaches[2][2];
+  // Each positional pseudo owns its filter, so the key also fixes the direction.
+  nsClassHashtable<nsPtrHashKey<nsCSSSelectorList>, FilterIndices> mFilteredIndices;
 };
 
 #endif /* nsContentIndexCache_h__ */

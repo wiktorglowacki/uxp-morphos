@@ -11,6 +11,8 @@
 
 #include "mozilla/css/StyleRule.h"
 
+#include <algorithm>
+
 #include "mozilla/StyleSheetInlines.h"
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/css/GroupRule.h"
@@ -129,7 +131,8 @@ nsPseudoClassList::nsPseudoClassList(CSSPseudoClassType aType,
 }
 
 nsPseudoClassList::nsPseudoClassList(CSSPseudoClassType aType,
-                                     const int32_t* aIntPair)
+                                     const int32_t* aIntPair,
+                                     nsCSSSelectorList* aOfSelectors)
   : mType(aType),
     mNext(nullptr)
 {
@@ -137,8 +140,7 @@ nsPseudoClassList::nsPseudoClassList(CSSPseudoClassType aType,
                "unexpected pseudo-class");
   NS_ASSERTION(aIntPair, "integer pair expected");
   MOZ_COUNT_CTOR(nsPseudoClassList);
-  u.mNumbers =
-    static_cast<int32_t*>(nsMemory::Clone(aIntPair, sizeof(int32_t) * 2));
+  u.mNth = new NthData{{aIntPair[0], aIntPair[1]}, aOfSelectors};
 }
 
 // adopts aSelectorList
@@ -164,7 +166,8 @@ nsPseudoClassList::Clone(bool aDeep) const
   } else if (nsCSSPseudoClasses::HasStringArg(mType)) {
     result = new nsPseudoClassList(mType, u.mString);
   } else if (nsCSSPseudoClasses::HasNthPairArg(mType)) {
-    result = new nsPseudoClassList(mType, u.mNumbers);
+    result = new nsPseudoClassList(mType, u.mNth->mNumbers,
+      u.mNth->mOfSelectors ? u.mNth->mOfSelectors->Clone() : nullptr);
   } else {
     NS_ASSERTION(nsCSSPseudoClasses::HasSelectorListArg(mType),
                  "unexpected pseudo-class");
@@ -193,7 +196,10 @@ nsPseudoClassList::SizeOfIncludingThis(mozilla::MallocSizeOf aMallocSizeOf) cons
       n += aMallocSizeOf(p->u.mString);
 
     } else if (nsCSSPseudoClasses::HasNthPairArg(p->mType)) {
-      n += aMallocSizeOf(p->u.mNumbers);
+      n += aMallocSizeOf(p->u.mNth);
+      if (p->u.mNth->mOfSelectors) {
+        n += p->u.mNth->mOfSelectors->SizeOfIncludingThis(aMallocSizeOf);
+      }
 
     } else {
       NS_ASSERTION(nsCSSPseudoClasses::HasSelectorListArg(p->mType),
@@ -210,6 +216,9 @@ nsPseudoClassList::~nsPseudoClassList(void)
   MOZ_COUNT_DTOR(nsPseudoClassList);
   if (nsCSSPseudoClasses::HasSelectorListArg(mType)) {
     delete u.mSelectorList;
+  } else if (nsCSSPseudoClasses::HasNthPairArg(mType)) {
+    delete u.mNth->mOfSelectors;
+    delete u.mNth;
   } else if (u.mMemory) {
     free(u.mMemory);
   }
@@ -452,9 +461,10 @@ void nsCSSSelector::AddPseudoClass(CSSPseudoClassType aType,
 }
 
 void nsCSSSelector::AddPseudoClass(CSSPseudoClassType aType,
-                                   const int32_t* aIntPair)
+                                   const int32_t* aIntPair,
+                                   nsCSSSelectorList* aOfSelectors)
 {
-  AddPseudoClassInternal(new nsPseudoClassList(aType, aIntPair));
+  AddPseudoClassInternal(new nsPseudoClassList(aType, aIntPair, aOfSelectors));
 }
 
 void nsCSSSelector::AddPseudoClass(CSSPseudoClassType aType,
@@ -539,6 +549,14 @@ int32_t nsCSSSelector::CalcWeightWithoutNegations() const
   nsPseudoClassList *plist = mPseudoClassList;
   while (nullptr != plist) {
     int pseudoClassWeight = 0x000100;
+    if (nsCSSPseudoClasses::HasNthPairArg(plist->mType)) {
+      int32_t filterWeight = 0;
+      for (auto* filter = plist->u.mNth->mOfSelectors; filter;
+           filter = filter->mNext) {
+        filterWeight = std::max(filterWeight, filter->mWeight);
+      }
+      pseudoClassWeight += filterWeight;
+    }
     // XXX(franklindm): Check for correctness.
     if (nsCSSPseudoClasses::HasSelectorListArg(plist->mType) &&
         plist->mType != CSSPseudoClassType::mozAny) {
@@ -931,8 +949,8 @@ nsCSSSelector::AppendToStringWithoutCombinatorsOrNegations
         nsStyleUtil::AppendEscapedCSSIdent(
           nsDependentString(list->u.mString), aString);
       } else if (nsCSSPseudoClasses::HasNthPairArg(list->mType)) {
-        int32_t a = list->u.mNumbers[0],
-                b = list->u.mNumbers[1];
+        int32_t a = list->u.mNth->mNumbers[0],
+                b = list->u.mNth->mNumbers[1];
         temp.Truncate();
         if (a != 0) {
           if (a == -1) {
@@ -948,6 +966,11 @@ nsCSSSelector::AppendToStringWithoutCombinatorsOrNegations
           temp.AppendInt(b);
         }
         aString.Append(temp);
+        if (list->u.mNth->mOfSelectors) {
+          aString.AppendLiteral(" of ");
+          list->u.mNth->mOfSelectors->ToString(temp, aSheet);
+          aString.Append(temp);
+        }
       } else {
         NS_ASSERTION(nsCSSPseudoClasses::HasSelectorListArg(list->mType),
                      "unexpected pseudo-class");

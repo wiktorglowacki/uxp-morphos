@@ -1152,7 +1152,8 @@ protected:
                                                        CSSPseudoClassType aType);
 
   nsSelectorParsingStatus ParsePseudoClassWithNthPairArg(nsCSSSelector& aSelector,
-                                                         CSSPseudoClassType aType);
+                                                         CSSPseudoClassType aType,
+                                                         SelectorParsingFlags aFlags);
 
   nsSelectorParsingStatus ParsePseudoClassWithSelectorListArg(nsCSSSelector& aSelector,
                                                               CSSPseudoClassType aType,
@@ -7198,7 +7199,7 @@ CSSParserImpl::ParsePseudoSelector(int32_t&              aDataMask,
       }
       else if (nsCSSPseudoClasses::HasNthPairArg(pseudoClassType)) {
         parsingStatus =
-          ParsePseudoClassWithNthPairArg(aSelector, pseudoClassType);
+          ParsePseudoClassWithNthPairArg(aSelector, pseudoClassType, flags);
       }
       else {
         MOZ_ASSERT(nsCSSPseudoClasses::HasSelectorListArg(pseudoClassType),
@@ -7416,7 +7417,8 @@ CSSParserImpl::ParsePseudoClassWithIdentArg(nsCSSSelector& aSelector,
 
 CSSParserImpl::nsSelectorParsingStatus
 CSSParserImpl::ParsePseudoClassWithNthPairArg(nsCSSSelector& aSelector,
-                                              CSSPseudoClassType aType)
+                                              CSSPseudoClassType aType,
+                                              SelectorParsingFlags aFlags)
 {
   int32_t numbers[2] = { 0, 0 };
   int32_t sign[2] = { 1, 1 };
@@ -7548,7 +7550,11 @@ CSSParserImpl::ParsePseudoClassWithNthPairArg(nsCSSSelector& aSelector,
     REPORT_UNEXPECTED_EOF(PEPseudoClassArgEOF);
     return eSelectorParsingStatus_Error;
   }
-  if (lookForB && !mToken.IsSymbol(')')) {
+  auto isOf = [this]() {
+    return mToken.mType == eCSSToken_Ident &&
+           mToken.mIdent.LowerCaseEqualsLiteral("of");
+  };
+  if (lookForB && !mToken.IsSymbol(')') && !isOf()) {
     // The '+' or '-' sign can optionally be separated by whitespace.
     // If it is separated by whitespace from what follows it, it appears
     // as a separate token rather than part of the number token.
@@ -7574,11 +7580,23 @@ CSSParserImpl::ParsePseudoClassWithNthPairArg(nsCSSSelector& aSelector,
       return eSelectorParsingStatus_Error;
     }
   }
-  if (!mToken.IsSymbol(')')) {
+  nsAutoPtr<nsCSSSelectorList> ofSelectors;
+  if (isOf() && (aType == CSSPseudoClassType::nthChild ||
+                 aType == CSSPseudoClassType::nthLastChild)) {
+    SelectorParsingFlags ofFlags =
+      (aFlags & ~SelectorParsingFlags::eDisallowCombinators) |
+      SelectorParsingFlags::eDisallowPseudoElements |
+      SelectorParsingFlags::eInheritNamespace;
+    if (!ParseSelectorList(*getter_Transfers(ofSelectors), ')', ofFlags) ||
+        !ExpectSymbol(')', true)) {
+      return eSelectorParsingStatus_Error;
+    }
+  } else if (!mToken.IsSymbol(')')) {
     REPORT_UNEXPECTED_TOKEN(PEPseudoClassNoClose);
+    UngetToken();
     return eSelectorParsingStatus_Error; // our caller calls SkipUntil(')')
   }
-  aSelector.AddPseudoClass(aType, numbers);
+  aSelector.AddPseudoClass(aType, numbers, ofSelectors.forget());
   return eSelectorParsingStatus_Continue;
 }
 

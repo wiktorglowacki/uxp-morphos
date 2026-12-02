@@ -23,6 +23,7 @@ nsNthIndexCache::~nsNthIndexCache()
 void
 nsNthIndexCache::Reset()
 {
+  mFilteredIndices.Clear();
   mCaches[0][0].clear();
   mCaches[0][1].clear();
   mCaches[1][0].clear();
