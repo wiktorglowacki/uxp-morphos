@@ -474,9 +474,12 @@ ComputeResourceCacheLimits(uint64_t aVramBytes, int* aMaxResources,
   int maxResources = 1024;
   size_t maxBytes = 16u * kMiB;
 
-  if (aVramBytes > 0 && aVramBytes <= 64ULL * kMiB) {
+  if (aVramBytes > 0 && aVramBytes <= 32ULL * kMiB) {
+    maxResources = 256;
+    maxBytes = 6u * kMiB;
+  } else if (aVramBytes > 0 && aVramBytes <= 64ULL * kMiB) {
     maxResources = 512;
-    maxBytes = 8u * kMiB;
+    maxBytes = 12u * kMiB;
   } else if (aVramBytes > 0 && aVramBytes <= 128ULL * kMiB) {
     maxResources = 1024;
     maxBytes = 16u * kMiB;
@@ -499,7 +502,7 @@ ComputeResourceCacheLimits(uint64_t aVramBytes, int* aMaxResources,
         mb = 256;
       }
       maxBytes = static_cast<size_t>(mb) * kMiB;
-      maxResources = (mb <= 8) ? 512 : (mb <= 16) ? 1024 : 4096;
+      maxResources = (mb <= 6) ? 256 : (mb <= 12) ? 512 : (mb <= 16) ? 1024 : 4096;
     }
   }
 
@@ -518,6 +521,7 @@ WindowGPU::WindowGPU(const void* aOwner)
   , mGrContext(nullptr)
 #ifdef XP_MORPHOS
   , mVramTex{}
+  , mMaxVramTexSlots(kVramTexSlots)
   , mVramTexTick(0)
 #endif
 {
@@ -572,6 +576,17 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
       aWidth > aScreen->Width || aHeight > aScreen->Height) {
     return "off: window size";
   }
+
+  const uint64_t vramBytes = QueryMonitorVramBytes(aScreen);
+  if (vramBytes > 0 && vramBytes <= 32ULL * 1024u * 1024u &&
+      uint64_t(aWidth) * uint64_t(aHeight) * 4u > 4ULL * 1024u * 1024u) {
+    return "off: window exceeds 32MB VRAM budget";
+  }
+#ifdef XP_MORPHOS
+  mMaxVramTexSlots = (vramBytes > 0 && vramBytes <= 32ULL * 1024u * 1024u) ? 1
+                   : (vramBytes > 0 && vramBytes <= 64ULL * 1024u * 1024u) ? 2
+                   : kVramTexSlots;
+#endif
 
   if (!sTinyGLBase) {
     struct Library* base = OpenLibrary((CONST_STRPTR)"tinygl.library", 53);
@@ -729,7 +744,6 @@ WindowGPU::Init(struct Screen* aScreen, int32_t aWidth, int32_t aHeight,
     return "off: GrContext::Create failed";
   }
 
-  const uint64_t vramBytes = QueryMonitorVramBytes(aScreen);
   int cacheMaxResources = 0;
   size_t cacheMaxBytes = 0;
   ComputeResourceCacheLimits(vramBytes, &cacheMaxResources, &cacheMaxBytes);
@@ -936,7 +950,7 @@ WindowGPU::~WindowGPU()
     }
 #ifdef XP_MORPHOS
     if (mInitialized && sDeleteTextures) {
-      for (int i = 0; i < kVramTexSlots; ++i) {
+      for (int i = 0; i < mMaxVramTexSlots; ++i) {
         if (mVramTex[i].tex) {
           sDeleteTextures(1, &mVramTex[i].tex);
           mVramTex[i].tex = 0;
@@ -1003,7 +1017,7 @@ WindowGPU::Finish()
   sCurrent = mGL;
 #ifdef XP_MORPHOS
   if (mGrContext && !mGrContext->abandoned()) {
-    for (int i = 0; i < kVramTexSlots; ++i) {
+    for (int i = 0; i < mMaxVramTexSlots; ++i) {
       if (mVramTex[i].pendingFlush) {
         mGrContext->flush();
         sCurrent = mGL;
@@ -1014,7 +1028,7 @@ WindowGPU::Finish()
 #endif
   sFinish();
 #ifdef XP_MORPHOS
-  for (int i = 0; i < kVramTexSlots; ++i) {
+  for (int i = 0; i < mMaxVramTexSlots; ++i) {
     mVramTex[i].pendingFlush = false;
   }
 #endif
@@ -1029,6 +1043,21 @@ WindowGPU::FreeGpuResources()
   GLContext* previous = sCurrent;
   sCurrent = mGL;
   mGrContext->freeGpuResources();
+#ifdef XP_MORPHOS
+  if (mInitialized && sDeleteTextures) {
+    bool deletedAny = false;
+    for (int i = 0; i < mMaxVramTexSlots; ++i) {
+      if (mVramTex[i].tex && !mVramTex[i].pendingFlush) {
+        sDeleteTextures(1, &mVramTex[i].tex);
+        mVramTex[i] = {};
+        deletedAny = true;
+      }
+    }
+    if (deletedAny) {
+      mGrContext->resetContext(kTextureBinding_GrGLBackendState);
+    }
+  }
+#endif
   sCurrent = previous;
 }
 
@@ -1091,13 +1120,17 @@ MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
   if (!gpu || aWidth > gpu->mWidth || aHeight > gpu->mHeight) {
     return nullptr;
   }
+  const int maxSlots = gpu->mMaxVramTexSlots;
+  if (maxSlots <= 0) {
+    return nullptr;
+  }
 
   gpu->MakeCurrent();
   auto flushSlots = [&]() {
     gpu->mGrContext->flush();
     gpu->MakeCurrent();
     sFinish();
-    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+    for (int i = 0; i < maxSlots; ++i) {
       gpu->mVramTex[i].pendingFlush = false;
     }
   };
@@ -1106,7 +1139,7 @@ MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
   // allocation overhead; prefer an empty slot before flushing a pending one so
   // multi-canvas pages avoid mid-frame flushes.
   WindowGPU::VramTexSlot* slot = nullptr;
-  for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+  for (int i = 0; i < maxSlots; ++i) {
     WindowGPU::VramTexSlot& s = gpu->mVramTex[i];
     if (s.tex && s.key == aBitMap && s.width == aWidth && s.height == aHeight &&
         !s.pendingFlush) {
@@ -1115,7 +1148,7 @@ MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
     }
   }
   if (!slot) {
-    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+    for (int i = 0; i < maxSlots; ++i) {
       WindowGPU::VramTexSlot& s = gpu->mVramTex[i];
       if (s.tex && s.width == aWidth && s.height == aHeight && !s.pendingFlush) {
         slot = &s;
@@ -1124,7 +1157,7 @@ MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
     }
   }
   if (!slot) {
-    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+    for (int i = 0; i < maxSlots; ++i) {
       if (!gpu->mVramTex[i].tex) {
         slot = &gpu->mVramTex[i];
         break;
@@ -1132,7 +1165,7 @@ MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
     }
   }
   if (!slot) {
-    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+    for (int i = 0; i < maxSlots; ++i) {
       WindowGPU::VramTexSlot& s = gpu->mVramTex[i];
       if (s.tex && s.width == aWidth && s.height == aHeight && s.pendingFlush) {
         if (!slot || s.key == aBitMap) {
@@ -1149,7 +1182,7 @@ MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
   }
   bool deletedOldTex = false;
   if (!slot) {
-    for (int i = 0; i < WindowGPU::kVramTexSlots; ++i) {
+    for (int i = 0; i < maxSlots; ++i) {
       WindowGPU::VramTexSlot& s = gpu->mVramTex[i];
       if (!s.pendingFlush && (!slot || s.lastUse < slot->lastUse)) {
         slot = &s;
@@ -1158,7 +1191,7 @@ MorphOSImportBitMapToSkiaGPU(gfx::DrawTarget* aDT, struct BitMap* aBitMap,
     if (!slot) {
       flushSlots();
       slot = &gpu->mVramTex[0];
-      for (int i = 1; i < WindowGPU::kVramTexSlots; ++i) {
+      for (int i = 1; i < maxSlots; ++i) {
         if (gpu->mVramTex[i].lastUse < slot->lastUse) {
           slot = &gpu->mVramTex[i];
         }

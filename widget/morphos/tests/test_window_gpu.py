@@ -8,6 +8,7 @@ see, failure cleanup and teardown order. Not a driver, GPU or pixel test.
 from pathlib import Path
 import os
 import re
+import resource
 import subprocess
 import tempfile
 
@@ -231,6 +232,16 @@ static int freeGpuResourcesCalls;
 class GrContext {
  public:
   int ctx, refs = 1; GrCaps fCaps;
+  int cacheMaxResources = 1024;
+  size_t cacheLimit = 48u * 1024 * 1024, cacheUsed = 0;
+  void getResourceCacheLimits(int* count, size_t* bytes) const {
+    if (count) *count = cacheMaxResources;
+    if (bytes) *bytes = cacheLimit;
+  }
+  void getResourceCacheUsage(int*, size_t* bytes) const {
+    if (bytes) *bytes = cacheUsed;
+  }
+  void flush() { assert(Current() == ctx); }
   GrContext(int c, const GrContextOptions& o) : ctx(c) { fCaps.o = o; }
   static GrContext* Create(GrBackend, GrBackendContext, const GrContextOptions& o) {
     assert(o.fUseDrawInsteadOfClear && o.fForceSWPathMasks && o.fKeyProgramsByRenderTargetSize && o.fUseBGRA8888NativeWords && o.fFloatGlyphTexCoords && o.fFBOFragCoordTopLeft && o.fFBOScissorTopLeft && o.fNearestForIntegerTranslate);
@@ -240,6 +251,8 @@ class GrContext {
   const GrCaps* caps() const { return &fCaps; }
   void setResourceCacheLimits(int maxResources, size_t maxBytes) {
     assert(Current() == ctx);
+    cacheMaxResources = maxResources;
+    cacheLimit = maxBytes;
     lastCacheResources = maxResources;
     lastCacheBytes = maxBytes;
   }
@@ -260,7 +273,14 @@ static unsigned SkColorGetB(SkColor c) { return c & 255; }
 static unsigned SkColorGetA(SkColor c) { return c >> 24; }
 enum class SkBlendMode { kSrc, kSrcOver }; enum SkFilterQuality { kLow_SkFilterQuality }; enum class SkBudgeted { kNo, kYes };
 enum SkColorType { kRGBA_8888_SkColorType, kBGRA_8888_SkColorType }; enum SkAlphaType { kPremul_SkAlphaType };
-struct SkImageInfo { bool scratch; int w, h; bool alphaOnly; static SkImageInfo Make(int w, int h, SkColorType, SkAlphaType) { return {false, w, h}; } static SkImageInfo MakeA8(int w, int h) { return {false, w, h, true}; } static SkImageInfo MakeN32Premul(int w, int h) { return {false, w, h}; } };
+struct SkImageInfo {
+  bool scratch; int w, h; bool alphaOnly;
+  int height() const { return h; }
+  size_t minRowBytes() const { return size_t(w) * (alphaOnly ? 1 : 4); }
+  static SkImageInfo Make(int w, int h, SkColorType, SkAlphaType) { return {false, w, h}; }
+  static SkImageInfo MakeA8(int w, int h) { return {false, w, h, true}; }
+  static SkImageInfo MakeN32Premul(int w, int h) { return {false, w, h}; }
+};
 struct SkPixmap { SkImageInfo info; const void* addr; size_t rowBytes; SkPixmap(const SkImageInfo& i, const void* a, size_t r) : info(i), addr(a), rowBytes(r) {} };
 struct SkIRect { int l, t, r, b; static SkIRect MakeWH(int w, int h) { return {0, 0, w, h}; } static SkIRect MakeXYWH(int x, int y, int w, int h) { return {x, y, x + w, y + h}; }
   int x() const { return l; } int y() const { return t; } int width() const { return r - l; } int height() const { return b - t; } };
@@ -573,6 +593,7 @@ prelude += (
     + "".join(
         body(dts, signature) + "\n"
         for signature in (
+            "static bool\nMorphOSCachedTargetFits(",
             "void\nDrawTargetSkia::SetGPUCopyRectSelfTest(",
             "bool\nDrawTargetSkia::GPUCopyRectRequested(",
             "const char*\nDrawTargetSkia::GPUCopyRectRefusal(",
@@ -958,7 +979,7 @@ int main(int argc, char** argv) {
   puts("PASS gpu copyrect self-test: wrong pixels or no scratch -> copy unavailable, window stays on the GPU");
   {  // VRAM cache tiers and FreeGpuResources().
     const struct { ULONG vramMB; int wantRes; size_t wantMB; } tiers[] = {
-      { 64, 512, 8 }, { 128, 1024, 16 }, { 256, 4096, 48 }, { 0, 1024, 16 }
+      { 64, 512, 12 }, { 128, 1024, 16 }, { 256, 4096, 48 }, { 0, 1024, 16 }
     };
     for (const auto& t : tiers) {
       mockVramBytes = t.vramMB * 1024u * 1024u;
@@ -1513,6 +1534,7 @@ with tempfile.TemporaryDirectory(prefix="window-gpu-") as d:
         r = subprocess.run(
             [str(exe), "copyrect"],
             env=dict(env, MOZ_MORPHOS_GPUCOPYRECT="1", EXPECT_GPUCOPYRECT="1"),
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         assert r.returncode != 0, "negative control passed: " + name
@@ -1572,7 +1594,7 @@ template<class T> struct RefPtr {
 namespace gfx {
 enum class DrawTargetType { SOFTWARE_RASTER, HARDWARE_RASTER };
 enum class SurfaceFormat { B8G8R8A8 };
-enum class BackendType { CAIRO };
+enum class BackendType { CAIRO, SKIA };
 struct IntSize { int width, height; IntSize(int w, int h) : width(w), height(h) {} };
 struct IntRect { int x, y, width, height; };
 static int current = 99, similarCalls;
@@ -1580,6 +1602,7 @@ static bool gpuFails;
 struct DrawTarget {
   DrawTargetType type; int ctx;
   DrawTargetType GetType() const { return type; }
+  BackendType GetBackendType() const { return ctx ? BackendType::SKIA : BackendType::CAIRO; }
   RefPtr<DrawTarget> CreateSimilarDrawTarget(IntSize, SurfaceFormat) const {
     assert(current == ctx); ++similarCalls;  // the window's context, made current
     return std::make_shared<DrawTarget>(DrawTarget{gpuFails ? DrawTargetType::SOFTWARE_RASTER : type, ctx});
@@ -1863,6 +1886,7 @@ with tempfile.TemporaryDirectory(prefix="glyph-float-", dir="/tmp/opencode") as 
         )
         r = subprocess.run(
             [str(exe)] + ([] if tag == "actual" else ["m"]),
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

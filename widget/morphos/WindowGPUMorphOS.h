@@ -78,6 +78,7 @@ private:
   };
   static const int kVramTexSlots = 4;
   VramTexSlot mVramTex[kVramTexSlots];
+  int mMaxVramTexSlots;
   uint32_t mVramTexTick;
 #endif
 };

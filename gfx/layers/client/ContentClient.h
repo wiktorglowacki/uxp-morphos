@@ -155,6 +155,15 @@ public:
                                  aMask, aMaskTransform);
   }
 
+#ifdef XP_MORPHOS
+  // True only when the retained buffer is an admitted GPU render target.
+  bool MorphOSBufferOnGPU() const
+  {
+    return mDTBuffer && mDTBuffer->IsValid() &&
+           mDTBuffer->GetType() == gfx::DrawTargetType::HARDWARE_RASTER;
+  }
+#endif
+
   virtual void CreateBuffer(ContentType aType, const gfx::IntRect& aRect, uint32_t aFlags,
                             RefPtr<gfx::DrawTarget>* aBlackDT, RefPtr<gfx::DrawTarget>* aWhiteDT) override;
 

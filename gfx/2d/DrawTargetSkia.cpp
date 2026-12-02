@@ -2185,6 +2185,36 @@ DrawTargetSkia::CopySurface(SourceSurface *aSurface,
 // 0: not run, 1: passed in every context so far, -1: failed once.
 static int sGPUCopyRectSelfTest;
 
+static bool
+MorphOSCachedTargetFits(GrContext* aContext, uint64_t aBytes)
+{
+  if (!aContext || aContext->abandoned()) {
+    return false;
+  }
+  const size_t kMiB = 1024u * 1024u;
+  int maxCount = 0;
+  size_t limit = 0;
+  aContext->getResourceCacheLimits(&maxCount, &limit);
+  if (limit > 12u * kMiB) {
+    return true;
+  }
+  const size_t ceiling = limit;
+  if (aBytes > ceiling) {
+    return false;
+  }
+  // Evict unlocked LRU resources before checking against the active ceiling.
+  const size_t purgeTarget = (aBytes < limit) ? (limit - static_cast<size_t>(aBytes)) : 0;
+  size_t used = 0;
+  aContext->getResourceCacheUsage(nullptr, &used);
+  if (used > purgeTarget) {
+    aContext->flush();
+    aContext->setResourceCacheLimits(maxCount, purgeTarget);
+    aContext->setResourceCacheLimits(maxCount, limit);
+    aContext->getResourceCacheUsage(nullptr, &used);
+  }
+  return used <= ceiling - static_cast<size_t>(aBytes);
+}
+
 void
 DrawTargetSkia::SetGPUCopyRectSelfTest(bool aPassed)
 {
@@ -2194,7 +2224,8 @@ DrawTargetSkia::SetGPUCopyRectSelfTest(bool aPassed)
 bool
 DrawTargetSkia::GPUCopyRectRequested()
 {
-  // Default off until the copy is proven on hardware.
+  // Default off (MOZ_MORPHOS_GPUCOPYRECT=1 opts in): GPU scroll-copy locks up
+  // RV570 when overlapping WebGL presentation.
   static const bool sRequested = [] {
     return MorphOSEnvValueIsOne(getenv("MOZ_MORPHOS_GPUCOPYRECT")) != 0;
   }();
@@ -2230,6 +2261,21 @@ DrawTargetSkia::CopySurfaceRectOnGPU(GrContext* aContext, SkSurface* aSurface,
                                      const SkIRect& aSource,
                                      const SkIPoint& aDestination)
 {
+  const int64_t surfW = aSurface->width();
+  const int64_t surfH = aSurface->height();
+  const int64_t dx = int64_t(0) + aDestination.x() - aSource.x();
+  const int64_t dy = int64_t(0) + aDestination.y() - aSource.y();
+  const int64_t sx0 = std::max<int64_t>(0, std::max<int64_t>(aSource.x(), -dx));
+  const int64_t sy0 = std::max<int64_t>(0, std::max<int64_t>(aSource.y(), -dy));
+  const int64_t sx1 = std::min(surfW, std::min(int64_t(aSource.x()) + aSource.width(), surfW - dx));
+  const int64_t sy1 = std::min(surfH, std::min(int64_t(aSource.y()) + aSource.height(), surfH - dy));
+  if (sx0 >= sx1 || sy0 >= sy1) {
+    return true;
+  }
+  const int copyW = int(sx1 - sx0);
+  const int copyH = int(sy1 - sy0);
+  const SkIRect clippedSource = SkIRect::MakeXYWH(int(sx0), int(sy0), copyW, copyH);
+
   SkCanvas* canvas = aSurface->getCanvas();
   if (!aScratch) {
     aScratch = SkSurface::MakeRenderTarget(aContext, SkBudgeted::kYes,
@@ -2251,7 +2297,7 @@ DrawTargetSkia::CopySurfaceRectOnGPU(GrContext* aContext, SkSurface* aSurface,
       return false;
     }
     scratch->save();
-    scratch->clipRect(SkRect::Make(aSource), kReplace_SkClipOp);
+    scratch->clipRect(SkRect::Make(clippedSource), kReplace_SkClipOp);
     scratch->drawImage(image, 0, 0, &paint);
     scratch->restore();
     // The read of aSurface is issued before anything writes to it.
@@ -2265,14 +2311,15 @@ DrawTargetSkia::CopySurfaceRectOnGPU(GrContext* aContext, SkSurface* aSurface,
   // and matrix, clip and save count are back as they were afterwards.
   canvas->save();
   canvas->resetMatrix();
-  canvas->clipRect(SkRect::MakeXYWH(SkIntToScalar(aDestination.x()),
-                                    SkIntToScalar(aDestination.y()),
-                                    SkIntToScalar(aSource.width()),
-                                    SkIntToScalar(aSource.height())),
+  canvas->clipRect(SkRect::MakeXYWH(SkIntToScalar(int(sx0 + dx)),
+                                    SkIntToScalar(int(sy0 + dy)),
+                                    SkIntToScalar(copyW),
+                                    SkIntToScalar(copyH)),
                    kReplace_SkClipOp);
-  canvas->drawImage(kept, SkIntToScalar(aDestination.x() - aSource.x()),
-                    SkIntToScalar(aDestination.y() - aSource.y()), &paint);
+  canvas->drawImage(kept, SkIntToScalar(int(dx)), SkIntToScalar(int(dy)), &paint);
   canvas->restore();
+  // Issue the read of aScratch before a subsequent copy overwrites it.
+  canvas->flush();
   return true;
 }
 
@@ -2284,6 +2331,13 @@ DrawTargetSkia::CopyRectOnGPU(const IntRect& aSourceRect, const IntPoint& aDesti
       mCopyScratch = nullptr;
     }
     return false;
+  }
+  if (!mCopyScratch) {
+    const SkImageInfo info = mSurface->getCanvas()->imageInfo();
+    const uint64_t bytes = uint64_t(info.minRowBytes()) * info.height();
+    if (!MorphOSCachedTargetFits(mGrContext.get(), bytes)) {
+      return false;
+    }
   }
   // No snapshot is held (checked above), so this detaches nothing; it stays
   // for the day that check changes.
@@ -2378,10 +2432,18 @@ DrawTargetSkia::InitWithGrContext(GrContext* aGrContext,
 {
   MOZ_ASSERT(aGrContext, "null GrContext");
 
-  if (size_t(std::max(aSize.width, aSize.height)) > GetMaxSurfaceSize()) {
+  if (aSize.IsEmpty() || size_t(std::max(aSize.width, aSize.height)) > GetMaxSurfaceSize()) {
     return false;
   }
 
+#ifdef XP_MORPHOS
+  if (aCached) {
+    const uint64_t bytes = uint64_t(aSize.width) * aSize.height * BytesPerPixel(aFormat);
+    if (!MorphOSCachedTargetFits(aGrContext, bytes)) {
+      return false;
+    }
+  }
+#endif
   // Create a GPU rendertarget/texture using the supplied GrContext.
   // NewRenderTarget also implicitly clears the underlying texture on creation.
   mSurface =

@@ -166,27 +166,28 @@ ContentClientBasic::CreateBuffer(ContentType aType,
   }
 
   IntSize size(aRect.width, aRect.height);
-  RefPtr<DrawTarget> gpu;
+  RefPtr<DrawTarget> target;
   if (mGpuReference) {
-    gpu = mGpuReference->CreateSimilarDrawTarget(size,
+    target = mGpuReference->CreateSimilarDrawTarget(size,
       gfxPlatform::GetPlatform()->Optimal2DFormatForContent(aType));
-    // Skia quietly returns a raster target when the GPU one fails.
-    if (gpu && gpu->GetType() != DrawTargetType::HARDWARE_RASTER) {
-      gpu = nullptr;
+    if (target && target->GetType() != DrawTargetType::HARDWARE_RASTER &&
+        target->GetBackendType() != mBackend) {
+      target = nullptr;
     }
   }
 #ifdef XP_MORPHOS
-  // TEMP proof of where retained buffers live, GPU lane only.
+  // Record initial retained-buffer backend placements on the GPU lane.
   static int sLogged;
   if (gfxPlatform::MorphOSGPUAccelerationEnabled() && sLogged < 16) {
     ++sLogged;
     MorphOSTraceFile("bluefox-gpu.log", "retained-buffer: %s %dx%d reference=%d",
-                     gpu ? "gpu" : "cpu", size.width, size.height,
+                     target && target->GetType() == DrawTargetType::HARDWARE_RASTER
+                       ? "gpu" : "cpu", size.width, size.height,
                      mGpuReference != nullptr);
   }
 #endif
-  if (gpu) {
-    *aBlackDT = gpu.forget();
+  if (target) {
+    *aBlackDT = target.forget();
     return;
   }
 #ifdef XP_WIN

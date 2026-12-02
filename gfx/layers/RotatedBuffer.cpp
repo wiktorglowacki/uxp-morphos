@@ -678,7 +678,11 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
   static const bool sNoSelfCopy = [] {
     return !MorphOSEnvValueIsZero(getenv("MOZ_MORPHOS_NOSELFCOPY"));
   }();
-  const bool gpuLane = gfxPlatform::MorphOSGPUAccelerationEnabled();
+  // The pref only requests GPU acceleration; refused windows use Cairo buffers,
+  // which must keep normal self-copy/rotation instead of full scroll repaints.
+  const bool gpuLane = gfxPlatform::MorphOSGPUAccelerationEnabled() &&
+                       mDTBuffer && mDTBuffer->IsValid() &&
+                       mDTBuffer->GetType() == DrawTargetType::HARDWARE_RASTER;
   bool gpuCopy = false;
   const char* gpuCopyRefusal = nullptr;  // set only when the copy was asked for
 #ifdef USE_SKIA_GPU
@@ -729,6 +733,17 @@ RotatedContentBuffer::BeginPaint(PaintedLayer* aLayer,
     } else {
       // We won't be reusing the buffer.  Compute a new rect.
       destBufferRect = ComputeBufferRect(neededRegion.GetBounds());
+#if defined(XP_MORPHOS)
+      // Quantize small dynamic retained buffers so 1px overlay growth does not
+      // reallocate GPU FBO textures each frame.
+      if (mBufferSizePolicy != SizedToVisibleBounds &&
+          !(aFlags & PAINT_WILL_RESAMPLE) &&
+          destBufferRect.width <= 768 &&
+          destBufferRect.height > 0 && destBufferRect.height < 256) {
+        destBufferRect.width = std::min(((destBufferRect.width + 127) & ~127), 768);
+        destBufferRect.height = std::min(((destBufferRect.height + 31) & ~31), 256);
+      }
+#endif
     }
 
     if (mode == SurfaceMode::SURFACE_COMPONENT_ALPHA) {

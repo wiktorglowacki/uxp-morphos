@@ -167,6 +167,10 @@ BasicPaintedLayer::Validate(LayerManager::DrawPaintedLayerCallback aCallback,
     flags |= RotatedContentBuffer::PAINT_NO_ROTATION;
   }
 #ifdef XP_MORPHOS
+  // Gate GPU workarounds on an admitted hardware buffer; when admission
+  // refuses a window the pref stays on, and Cairo buffers must keep rotating.
+  const bool gpuBuffer = gfxPlatform::MorphOSGPUAccelerationEnabled() &&
+                         mContentClient->MorphOSBufferOnGPU();
   // Buffer rotation on a GPU retained target displays pixels rotated by the
   // scroll delta next to a repaint at the new offset; when the two disagree
   // the content lags the chrome by one or two frames (fast-scroll corruption).
@@ -176,28 +180,20 @@ BasicPaintedLayer::Validate(LayerManager::DrawPaintedLayerCallback aCallback,
     static const bool sNoRot = [] {
       return !MorphOSEnvValueIsZero(getenv("MOZ_MORPHOS_NOROT"));
     }();
-    if (sNoRot && gfxPlatform::MorphOSGPUAccelerationEnabled()) {
+    if (sNoRot && gpuBuffer) {
       flags |= RotatedContentBuffer::PAINT_NO_ROTATION;
     }
   }
-  // GPU painting used to accumulate the translucent chrome highlight: the
-  // opaque chrome buffer (a full-width layer a few dozen px tall) is not
-  // cleared on a partial repaint, so the highlight was OVER-composited again
-  // over the retained pixels. R28 forced that small chrome layer to repaint
-  // its whole visible region whenever anything in it changed, so the base is
-  // always restored under the highlight. The tall page content layer is not
-  // affected and the software path was already correct.
-  //
-  // R40 paints per rect with a scissor, which is inferred to bypass the mask
-  // that accumulated the highlight, so the block is probably dead weight now.
-  // MOZ_MORPHOS_R28=0 disables it for the X5000 chrome-band A/B; the default
-  // (and the only value exercised by a shipped build) stays on.
+  // Repaint short GPU-backed chrome layers completely on any damage so
+  // translucent toolbar highlights are never over-composited onto stale pixels
+  // when partial repaints skip clearing the opaque target. MOZ_MORPHOS_R28=0
+  // disables full-chrome invalidation for A/B testing.
   {
     static const bool sR28 = [] {
       const char* value = getenv("MOZ_MORPHOS_R28");
       return !MorphOSEnvValueIsZero(value);
     }();
-    if (sR28 && gfxPlatform::MorphOSGPUAccelerationEnabled()) {
+    if (sR28 && gpuBuffer) {
       const nsIntRegion visible = GetVisibleRegion().ToUnknownRegion();
       const IntRect bounds = visible.GetBounds();
       if (bounds.height > 0 && bounds.height < 200 &&
@@ -215,7 +211,7 @@ BasicPaintedLayer::Validate(LayerManager::DrawPaintedLayerCallback aCallback,
     static const bool sFull = [] {
       return MorphOSEnvValueIsOne(getenv("MOZ_MORPHOS_FULLREPAINT"));
     }();
-    if (sFull && gfxPlatform::MorphOSGPUAccelerationEnabled()) {
+    if (sFull && gpuBuffer) {
       mValidRegion.SetEmpty();
     }
   }
