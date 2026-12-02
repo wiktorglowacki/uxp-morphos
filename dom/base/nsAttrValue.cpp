@@ -1081,6 +1081,49 @@ nsAttrValue::Equals(const nsAString& aValue,
       return nsContentUtils::EqualsIgnoreASCIICase(
           nsDependentAtomString(static_cast<nsIAtom*>(GetPtr())),
           aValue);
+    case eIntegerBase:
+      if (Type() == eEnum) {
+        uint32_t allEnumBits = static_cast<uint32_t>(GetIntInternal());
+        int16_t val = allEnumBits >> NS_ATTRVALUE_ENUMTABLEINDEX_BITS;
+        const EnumTable* table = sEnumTableArray->
+          ElementAt(allEnumBits & NS_ATTRVALUE_ENUMTABLEINDEX_MASK);
+        while (table->tag) {
+          if (table->value == val) {
+            if (aCaseSensitive == eCaseMatters &&
+                !(allEnumBits & NS_ATTRVALUE_ENUMTABLE_VALUE_NEEDS_TO_UPPER)) {
+              return aValue.EqualsASCII(table->tag);
+            }
+            const char* p = table->tag;
+            const uint32_t len = aValue.Length();
+            uint32_t i = 0;
+            while (p[i] && i < len) {
+              char16_t c1 = static_cast<unsigned char>(p[i]);
+              char16_t c2 = aValue[i];
+              if (aCaseSensitive == eCaseMatters) {
+                if (c1 >= 'a' && c1 <= 'z') {
+                  c1 -= ('a' - 'A');
+                }
+              } else {
+                if (c1 >= 'A' && c1 <= 'Z') {
+                  c1 += ('a' - 'A');
+                }
+                if (c2 >= 'A' && c2 <= 'Z') {
+                  c2 += ('a' - 'A');
+                }
+              }
+              if (c1 != c2) {
+                return false;
+              }
+              ++i;
+            }
+            return !p[i] && i == len;
+          }
+          table++;
+        }
+        NS_NOTREACHED("couldn't find value in EnumTable");
+        return false;
+      }
+      break;
     default:
       break;
   }

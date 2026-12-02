@@ -401,7 +401,7 @@ ActiveHoverQuirkMatches(nsCSSSelector* aSelector,
 // performs comparisons on the value only, based on aAttrSelector->mFunction.
 static bool
 AttrMatchesValue(const nsAttrSelector* aAttrSelector,
-                 const nsString& aValue,
+                 const nsSubstring& aValue,
                  bool isHTML)
 {
   NS_PRECONDITION(aAttrSelector, "Must have an attribute selector");
@@ -441,6 +441,30 @@ AttrMatchesValue(const nsAttrSelector* aAttrSelector,
     default:
       NS_NOTREACHED("Shouldn't be ending up here");
       return false;
+  }
+}
+
+static bool
+AttrMatchesParsedValue(const nsAttrSelector* aAttrSelector,
+                       const nsAttrValue& aParsed,
+                       bool aIsHTML)
+{
+  if (aAttrSelector->mFunction == NS_ATTR_FUNC_EQUALS) {
+    return aParsed.Equals(
+      aAttrSelector->mValue,
+      aAttrSelector->IsValueCaseSensitive(aIsHTML) ? eCaseMatters : eIgnoreCase);
+  }
+  switch (aParsed.Type()) {
+    case nsAttrValue::eAtom:
+      return AttrMatchesValue(
+        aAttrSelector, nsDependentAtomString(aParsed.GetAtomValue()), aIsHTML);
+    case nsAttrValue::eString:
+      return AttrMatchesValue(aAttrSelector, aParsed.GetStringValue(), aIsHTML);
+    default: {
+      nsAutoString value;
+      aParsed.ToString(value);
+      return AttrMatchesValue(aAttrSelector, value, aIsHTML);
+    }
   }
 }
 
@@ -779,6 +803,59 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
                  !aTreeMatchContext.mForStyling,
                "mForStyling must be false if we're just testing for "
                "state-dependence");
+
+  bool result = true;
+  if (aSelector->mAttrList) {
+    // Test cheap local attributes before pseudo-classes (:has(), :empty,
+    // filtered :nth-child) so failing attributes skip DOM walks and bits.
+    if (!targetElement->HasAttrs()) {
+      return false;
+    }
+    nsAttrSelector* attr = aSelector->mAttrList;
+    nsIAtom* matchAttribute;
+    do {
+      bool isHTML =
+        (aTreeMatchContext.mIsHTMLDocument && targetElement->IsHTMLElement());
+      matchAttribute = isHTML ? attr->mLowercaseAttr : attr->mCasedAttr;
+      if (attr->mNameSpace == kNameSpaceID_Unknown) {
+        result = false;
+        const nsAttrName* attrName;
+        for (uint32_t i = 0; (attrName = targetElement->GetAttrNameAt(i));
+             ++i) {
+          if (attrName->LocalName() != matchAttribute) {
+            continue;
+          }
+          if (attr->mFunction == NS_ATTR_FUNC_SET) {
+            result = true;
+          } else if (const nsAttrValue* parsed =
+                       targetElement->GetParsedAttr(attrName->LocalName(),
+                                                    attrName->NamespaceID())) {
+            result = AttrMatchesParsedValue(attr, *parsed, isHTML);
+          }
+          if (result) {
+            break;
+          }
+        }
+      } else if (attr->mFunction == NS_ATTR_FUNC_EQUALS) {
+        result = targetElement->AttrValueIs(
+          attr->mNameSpace,
+          matchAttribute,
+          attr->mValue,
+          attr->IsValueCaseSensitive(isHTML) ? eCaseMatters : eIgnoreCase);
+      } else if (attr->mFunction == NS_ATTR_FUNC_SET) {
+        result = targetElement->HasAttr(attr->mNameSpace, matchAttribute);
+      } else if (const nsAttrValue* parsed =
+                   targetElement->GetParsedAttr(matchAttribute, attr->mNameSpace)) {
+        result = AttrMatchesParsedValue(attr, *parsed, isHTML);
+      } else {
+        result = false;
+      }
+      attr = attr->mNext;
+    } while (attr && result);
+    if (!result) {
+      return false;
+    }
+  }
 
   // test for pseudo class match
   for (nsPseudoClassList* pseudoClass = aSelector->mPseudoClassList;
@@ -1314,81 +1391,6 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
                                 statesToCheck)) {
         return false;
       }
-    }
-  }
-
-  bool result = true;
-  if (aSelector->mAttrList) {
-    // test for attribute match
-    if (!targetElement->HasAttrs()) {
-      // if no attributes on the content, no match
-      return false;
-    } else {
-      result = true;
-      nsAttrSelector* attr = aSelector->mAttrList;
-      nsIAtom* matchAttribute;
-
-      do {
-        bool isHTML =
-          (aTreeMatchContext.mIsHTMLDocument && targetElement->IsHTMLElement());
-        matchAttribute = isHTML ? attr->mLowercaseAttr : attr->mCasedAttr;
-        if (attr->mNameSpace == kNameSpaceID_Unknown) {
-          // Attr selector with a wildcard namespace.  We have to examine all
-          // the attributes on our content node....  This sort of selector is
-          // essentially a boolean OR, over all namespaces, of equivalent attr
-          // selectors with those namespaces.  So to evaluate whether it
-          // matches, evaluate for each namespace (the only namespaces that
-          // have a chance at matching, of course, are ones that the element
-          // actually has attributes in), short-circuiting if we ever match.
-          result = false;
-          const nsAttrName* attrName;
-          for (uint32_t i = 0; (attrName = targetElement->GetAttrNameAt(i));
-               ++i) {
-            if (attrName->LocalName() != matchAttribute) {
-              continue;
-            }
-            if (attr->mFunction == NS_ATTR_FUNC_SET) {
-              result = true;
-            } else {
-              nsAutoString value;
-#ifdef DEBUG
-              bool hasAttr =
-#endif
-                targetElement->GetAttr(
-                  attrName->NamespaceID(), attrName->LocalName(), value);
-              NS_ASSERTION(hasAttr, "GetAttrNameAt lied");
-              result = AttrMatchesValue(attr, value, isHTML);
-            }
-
-            // At this point |result| has been set by us
-            // explicitly in this loop.  If it's false, we may still match
-            // -- the content may have another attribute with the same name but
-            // in a different namespace.  But if it's true, we are done (we
-            // can short-circuit the boolean OR described above).
-            if (result) {
-              break;
-            }
-          }
-        } else if (attr->mFunction == NS_ATTR_FUNC_EQUALS) {
-          result = targetElement->AttrValueIs(
-            attr->mNameSpace,
-            matchAttribute,
-            attr->mValue,
-            attr->IsValueCaseSensitive(isHTML) ? eCaseMatters : eIgnoreCase);
-        } else if (!targetElement->HasAttr(attr->mNameSpace, matchAttribute)) {
-          result = false;
-        } else if (attr->mFunction != NS_ATTR_FUNC_SET) {
-          nsAutoString value;
-#ifdef DEBUG
-          bool hasAttr =
-#endif
-            targetElement->GetAttr(attr->mNameSpace, matchAttribute, value);
-          NS_ASSERTION(hasAttr, "HasAttr lied");
-          result = AttrMatchesValue(attr, value, isHTML);
-        }
-
-        attr = attr->mNext;
-      } while (attr && result);
     }
   }
 
