@@ -6,6 +6,7 @@
 #include "nsNativeMenuMorphOS.h"
 
 #include "MorphOSMUI.h"
+#include "mozilla/AutoRestore.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/RefPtr.h"
@@ -31,7 +32,7 @@ using namespace mozilla::widget;
 
 namespace {
 
-constexpr size_t kMaxLabelChars = 72;
+constexpr size_t kMaxLabelChars = 56;
 constexpr int kMaxMenuDepth = 6;
 constexpr char kShowInWindowMenuBarPref[] = "morphos.menubar.show_in_window";
 
@@ -111,6 +112,13 @@ static nsIAtom*
 ToolbarIdAtom()
 {
   static nsIAtom* sAtom = NS_Atomize("toolbarId").take();
+  return sAtom;
+}
+
+static nsIAtom*
+SimulatedPlacesNodeAtom()
+{
+  static nsIAtom* sAtom = NS_Atomize("simulated-places-node").take();
   return sAtom;
 }
 
@@ -485,6 +493,18 @@ SanitizeSeparators(nsTArray<MorphOSMUIMenuItem>& aItems)
   }
 }
 
+static bool
+HasEnabledMenuItem(const nsTArray<MorphOSMUIMenuItem>& aItems)
+{
+  for (size_t i = 0; i < aItems.Length(); ++i) {
+    if (aItems[i].kind != MorphOSMUIMenuItem::Kind::Separator &&
+        aItems[i].enabled) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void
 BuildMenuItemsFromPopup(nsNativeMenuBarMorphOS* aOwner,
                         nsIContent* aPopup,
@@ -547,6 +567,60 @@ BuildMenuItemsFromPopup(nsNativeMenuBarMorphOS* aOwner,
         }
         continue;
       }
+      if ((itemId.EqualsLiteral("subscribeToPageMenuitem") ||
+           itemId.EqualsLiteral("menu_bookmarkAllTabs")) &&
+          IsItemDisabled(child)) {
+        continue;
+      }
+      // Group simulated recent-bookmark siblings under an enabled submenu
+      // instead of leaving a permanently disabled section header at top level.
+      if (itemId.EqualsLiteral("menu_recentBookmarks")) {
+        nsAutoString headerRawLabel;
+        GetEffectiveAttr(child, nsGkAtoms::label, headerRawLabel);
+        nsAutoCString headerSysLabel;
+        FormatSystemMenuLabel(headerRawLabel, headerSysLabel);
+
+        MorphOSMUIMenuItem recentSub;
+        recentSub.kind = MorphOSMUIMenuItem::Kind::Submenu;
+        recentSub.label = headerSysLabel;
+        recentSub.enabled = true;
+
+        while (i + 1 < count) {
+          nsIContent* next = aPopup->GetChildAt(i + 1);
+          if (!next || !next->IsElement() ||
+              ResolveXULTag(next) != nsGkAtoms::menuitem ||
+              !next->HasAttr(kNameSpaceID_None, SimulatedPlacesNodeAtom())) {
+            break;
+          }
+          ++i;
+          if (IsItemHidden(next)) {
+            continue;
+          }
+          nsAutoString simRawLabel;
+          GetEffectiveAttr(next, nsGkAtoms::label, simRawLabel);
+          nsAutoCString simSysLabel;
+          FormatSystemMenuLabel(simRawLabel, simSysLabel);
+          if (simSysLabel.IsEmpty()) {
+            continue;
+          }
+          MorphOSMUIMenuItem simItem;
+          simItem.kind = MorphOSMUIMenuItem::Kind::Item;
+          simItem.label = simSysLabel;
+          simItem.enabled = !IsItemDisabled(next);
+          FormatShortcutFromKeyElement(next, simItem.enabled,
+                                       aUsedNativeShortcuts,
+                                       simItem.shortcut,
+                                       &simItem.commandString);
+          simItem.returnID =
+            StageMenuAction(aOwner, next, false, false, aStagedActions);
+          recentSub.children.AppendElement(simItem);
+        }
+
+        if (!headerSysLabel.IsEmpty() && !recentSub.children.IsEmpty()) {
+          aOut.AppendElement(Move(recentSub));
+        }
+        continue;
+      }
 
       nsAutoString rawLabel;
       GetEffectiveAttr(child, nsGkAtoms::label, rawLabel);
@@ -594,6 +668,11 @@ BuildMenuItemsFromPopup(nsNativeMenuBarMorphOS* aOwner,
                                 aStagedActions, aUsedNativeShortcuts,
                                 aAboutReturnID, aPreferencesReturnID);
         SanitizeSeparators(sub.children);
+      }
+      if ((itemId.EqualsLiteral("bookmarksToolbarFolderMenu") ||
+           itemId.EqualsLiteral("menu_unsortedBookmarks")) &&
+          !HasEnabledMenuItem(sub.children)) {
+        continue;
       }
       if (sub.children.IsEmpty()) {
         sub.kind = MorphOSMUIMenuItem::Kind::Item;
@@ -696,6 +775,56 @@ DispatchPopupEvent(nsIContent* aPopup, EventMessage aMessage)
   }
   WidgetMouseEvent event(true, aMessage, nullptr, WidgetMouseEvent::eReal);
   aPopup->DispatchDOMEvent(&event, nullptr, nullptr, nullptr);
+}
+
+// PlacesMenu populates folder <menupopup> elements lazily on popupshowing and
+// inserts hidden marker nodes once built, so unpopulated folders have zero
+// DOM children while already-populated folders require no repeat JS dispatch.
+static void
+PopulateBookmarkPopupTree(nsNativeMenuBarMorphOS* aBar,
+                          nsIContent* aPopup,
+                          int aDepth)
+{
+  if (!aBar || aBar->IsDestroyed() || !aPopup || aDepth >= kMaxMenuDepth) {
+    return;
+  }
+
+  nsTArray<nsCOMPtr<nsIContent>> subPopups;
+  const uint32_t count = aPopup->GetChildCount();
+  for (uint32_t i = 0; i < count; ++i) {
+    nsIContent* child = aPopup->GetChildAt(i);
+    if (!child || !child->IsElement() || IsItemHidden(child) ||
+        ResolveXULTag(child) != nsGkAtoms::menu) {
+      continue;
+    }
+    if (nsIContent* subPopup = FindMenuPopupChild(child)) {
+      subPopups.AppendElement(subPopup);
+    }
+  }
+
+  for (size_t i = 0; i < subPopups.Length() && !aBar->IsDestroyed(); ++i) {
+    nsIContent* subPopup = subPopups[i];
+    if (!subPopup->IsInComposedDoc()) {
+      continue;
+    }
+    if (subPopup->GetChildCount() == 0) {
+      DispatchPopupEvent(subPopup, eXULPopupShowing);
+      if (aBar->IsDestroyed()) {
+        return;
+      }
+      if (!subPopup->IsInComposedDoc()) {
+        continue;
+      }
+      DispatchPopupEvent(subPopup, eXULPopupHidden);
+      if (aBar->IsDestroyed()) {
+        return;
+      }
+      if (!subPopup->IsInComposedDoc()) {
+        continue;
+      }
+    }
+    PopulateBookmarkPopupTree(aBar, subPopup, aDepth + 1);
+  }
 }
 
 static bool
@@ -896,7 +1025,36 @@ nsNativeMenuBarMorphOS::RebuildNow()
     return;
   }
 
+  RefPtr<nsNativeMenuBarMorphOS> kungFuDeathGrip(this);
+  AutoRestore<bool> rebuildGuard(mInRebuild);
   mInRebuild = true;
+
+  if (mLazyPopulateDone) {
+    nsCOMPtr<nsIContent> bookmarksPopup;
+    const uint32_t barCount = mMenuBarNode->GetChildCount();
+    for (uint32_t i = 0; i < barCount; ++i) {
+      nsIContent* child = mMenuBarNode->GetChildAt(i);
+      if (!child || !child->IsElement() || IsItemHidden(child) ||
+          ResolveXULTag(child) != nsGkAtoms::menu) {
+        continue;
+      }
+      nsAutoString menuId;
+      child->GetAttr(kNameSpaceID_None, nsGkAtoms::id, menuId);
+      if (menuId.EqualsLiteral("bookmarksMenu")) {
+        bookmarksPopup = FindMenuPopupChild(child);
+        break;
+      }
+    }
+    if (bookmarksPopup) {
+      AutoRestore<bool> lazyGuard(mInLazyPopulate);
+      mInLazyPopulate = true;
+      PopulateBookmarkPopupTree(this, bookmarksPopup, 1);
+    }
+    if (mDestroyed || !mWindow || !mWindow->GetMUIWindow() ||
+        !mMenuBarNode || !MorphOSMUI::IsActive()) {
+      return;
+    }
+  }
 
   nsTArray<MenuActionEntry> stagedActions;
   nsTArray<MorphOSMUITopMenu> middleMenus;
@@ -961,7 +1119,6 @@ nsNativeMenuBarMorphOS::RebuildNow()
       sActionMap->AppendElements(Move(stagedActions));
     }
   }
-  mInRebuild = false;
 }
 
 void
@@ -971,54 +1128,65 @@ nsNativeMenuBarMorphOS::RunLazyPopulate()
     return;
   }
   mLazyPopulateDone = true;
-  mInLazyPopulate = true;
 
   RefPtr<nsNativeMenuBarMorphOS> kungFuDeathGrip(this);
-  nsTArray<nsCOMPtr<nsIContent>> popups;
+  {
+    AutoRestore<bool> lazyGuard(mInLazyPopulate);
+    mInLazyPopulate = true;
 
-  const uint32_t count = mMenuBarNode->GetChildCount();
-  for (uint32_t i = 0; i < count; ++i) {
-    nsIContent* child = mMenuBarNode->GetChildAt(i);
-    if (!child || !child->IsElement() ||
-        ResolveXULTag(child) != nsGkAtoms::menu) {
-      continue;
-    }
-    nsAutoString menuId;
-    child->GetAttr(kNameSpaceID_None, nsGkAtoms::id, menuId);
-    if (!ShouldLazyPopulateMenu(menuId)) {
-      continue;
-    }
-    if (nsIContent* popup = FindMenuPopupChild(child)) {
-      popups.AppendElement(popup);
-      // Also populate View -> Toolbars submenu so toolbar checkboxes appear.
-      if (menuId.EqualsLiteral("view-menu")) {
-        const uint32_t subCount = popup->GetChildCount();
-        for (uint32_t j = 0; j < subCount; ++j) {
-          nsIContent* sub = popup->GetChildAt(j);
-          if (!sub || !sub->IsElement()) {
-            continue;
-          }
-          nsAutoString subId;
-          sub->GetAttr(kNameSpaceID_None, nsGkAtoms::id, subId);
-          if (subId.EqualsLiteral("viewToolbarsMenu")) {
-            if (nsIContent* tbPopup = FindMenuPopupChild(sub)) {
-              popups.AppendElement(tbPopup);
+    nsTArray<nsCOMPtr<nsIContent>> popups;
+    nsCOMPtr<nsIContent> bookmarksPopup;
+
+    const uint32_t count = mMenuBarNode->GetChildCount();
+    for (uint32_t i = 0; i < count; ++i) {
+      nsIContent* child = mMenuBarNode->GetChildAt(i);
+      if (!child || !child->IsElement() ||
+          ResolveXULTag(child) != nsGkAtoms::menu) {
+        continue;
+      }
+      nsAutoString menuId;
+      child->GetAttr(kNameSpaceID_None, nsGkAtoms::id, menuId);
+      if (!ShouldLazyPopulateMenu(menuId)) {
+        continue;
+      }
+      if (nsIContent* popup = FindMenuPopupChild(child)) {
+        popups.AppendElement(popup);
+        if (menuId.EqualsLiteral("bookmarksMenu")) {
+          bookmarksPopup = popup;
+        }
+        // Also populate View -> Toolbars submenu so toolbar checkboxes appear.
+        if (menuId.EqualsLiteral("view-menu")) {
+          const uint32_t subCount = popup->GetChildCount();
+          for (uint32_t j = 0; j < subCount; ++j) {
+            nsIContent* sub = popup->GetChildAt(j);
+            if (!sub || !sub->IsElement()) {
+              continue;
+            }
+            nsAutoString subId;
+            sub->GetAttr(kNameSpaceID_None, nsGkAtoms::id, subId);
+            if (subId.EqualsLiteral("viewToolbarsMenu")) {
+              if (nsIContent* tbPopup = FindMenuPopupChild(sub)) {
+                popups.AppendElement(tbPopup);
+              }
             }
           }
         }
       }
     }
-  }
 
-  for (size_t i = 0; i < popups.Length() && !mDestroyed; ++i) {
-    DispatchPopupEvent(popups[i], eXULPopupShowing);
-    if (mDestroyed) {
-      break;
+    for (size_t i = 0; i < popups.Length() && !mDestroyed; ++i) {
+      DispatchPopupEvent(popups[i], eXULPopupShowing);
+      if (mDestroyed) {
+        break;
+      }
+      DispatchPopupEvent(popups[i], eXULPopupHidden);
     }
-    DispatchPopupEvent(popups[i], eXULPopupHidden);
+
+    if (!mDestroyed && bookmarksPopup) {
+      PopulateBookmarkPopupTree(this, bookmarksPopup, 1);
+    }
   }
 
-  mInLazyPopulate = false;
   if (!mDestroyed) {
     ScheduleRebuild();
   }
