@@ -78,8 +78,9 @@ struct nsWindow {
   bool mIsTransparent=false,mNativeSnapshotCurrent=false;uint64_t mNativeSnapshotGeneration=0;void InvalidateNativeSnapshot(){mNativeSnapshotCurrent=false;++mNativeSnapshotGeneration;}void SetTransparencyMode(int){mIsTransparent=false;}
   LayoutDeviceIntRect mBounds{12,44,900,700}, mNormalBounds{};SizeConstraints constraints;
   int mWindowType=eWindowType_toplevel, mSizeMode=nsSizeMode_Normal;
-  bool mHasFullscreenGeometry=false, mHasNormalBounds=false, mPendingMaximize=false;
+  bool mHasFullscreenGeometry=false, mHasNormalBounds=false, mPendingMaximize=false, mFullscreenBorderless=false;
   void* mAppIcon=nullptr;
+  void* mMuiWindow=nullptr;
   void UpdateSizeModeFromNative() {}
   void OverlayDetach(bool=false) { ++overlayDetaches; }
   const void* GpuOwner() const { return nullptr; }

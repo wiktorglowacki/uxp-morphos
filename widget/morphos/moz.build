@@ -23,11 +23,13 @@ LOCAL_INCLUDES += [
 ]
 
 SOURCES += [
+    'MorphOSMUI.cpp',
     'nsAppShell.cpp',
     'nsClipboard.cpp',
     'nsDeviceContextSpecMorphOS.cpp',
     'nsFilePicker.cpp',
     'nsLookAndFeel.cpp',
+    'nsNativeMenuMorphOS.cpp',
     'nsPromptServiceMorphOS.cpp',
     'nsScreenManagerMorphOS.cpp',
     'nsScreenMorphOS.cpp',

@@ -3309,6 +3309,9 @@ pref("layers.acceleration.disabled", true);
 // startup. This is the user switch; MOZ_MORPHOS_SKIA_GPU overrides it for
 // testers ("1" on, "0" off). A change needs a restart.
 pref("morphos.gpu.acceleration", true);
+// Keep the in-window XUL menu bar visible in addition to the native MorphOS
+// screen menu bar (toggled live from Preferences -> BlueFox).
+pref("morphos.menubar.show_in_window", false);
 // <video> on the cgxvideo overlay plane. MOZ_MORPHOS_OVERLAY=0/off/no
 // overrides it for testers. Read once, by the first paint: a change needs a
 // restart.

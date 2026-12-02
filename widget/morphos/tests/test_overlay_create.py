@@ -24,7 +24,7 @@ enum { VOA_SrcType = 1, VOA_UseColorKey, VOA_UseBackfill, VOA_DoubleBuffer, VOA_
 enum { SRCFMT_YCbCr420 = 4 };
 enum { VOERR_OK = 0, VOERR_INVSCRMODE = 1, VOERR_NOOVLMEMORY = 2, VOERR_INVSRCFMT = 3, VOERR_NOMEMORY = 4 };
 struct TagItem { ULONG ti_Tag; IPTR ti_Data; };
-struct Screen {}; struct Window {}; struct VLayerHandle {};
+struct Screen {}; struct Window { int Width = 1008, Height = 732, BorderLeft = 4, BorderRight = 4, BorderTop = 24, BorderBottom = 8; }; struct VLayerHandle {};
 static VLayerHandle handle; static ULONG nextError = VOERR_OK; static bool refuseSilently = false;
 static int creates = 0, attaches = 0, traces = 0;
 static VLayerHandle* CreateVLayerHandleTagList(Screen*, TagItem* tags) {
@@ -44,9 +44,10 @@ struct IntRect { int x, y, width, height; int XMost() const { return x + width; 
 static const uint32_t kOverlayKeyUnset = 0xffffffffu;
 static uint32_t sOverlayLayoutTraces = 0;
 struct nsWindow {
-  Screen* mScreen; Window* mWindow; VLayerHandle* mOverlay = nullptr; IntRect mBounds{0, 0, 1000, 700}, mOverlayDest{0, 0, 0, 0};
+  Screen* mScreen; Window* mWindow; void* mMuiWindow = nullptr; VLayerHandle* mOverlay = nullptr; IntRect mBounds{0, 0, 1000, 700}, mOverlayDest{0, 0, 0, 0};
+  int32_t mAreaLeft = 4, mAreaTop = 24;
   uint32_t mOverlaySrcWidth = 0, mOverlaySrcHeight = 0, mOverlayKey = 0; int32_t mOverlaySerial = 5;
-  bool mOverlayUnavailable = false, mOverlayAttached = false, mOverlayKeyOnNative = true; TimeStamp mOverlayCreateAfter;
+  bool mFullscreenBorderless = false, mOverlayUnavailable = false, mOverlayAttached = false, mOverlayKeyOnNative = true; TimeStamp mOverlayCreateAfter;
   bool OverlayCreate(uint32_t aSrcWidth, uint32_t aSrcHeight); bool OverlayAttach(const IntRect& aDest);
 };
 ''' + create + '\n' + attach + r'''

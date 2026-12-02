@@ -40,7 +40,7 @@ elif toolkit == 'cocoa':
         'nsIPrintDialogService.h',
     ]
 
-if toolkit in ('cocoa', 'gtk2', 'gtk3'):
+if toolkit in ('cocoa', 'gtk2', 'gtk3', 'morphos'):
     EXPORTS += ['nsINativeMenuService.h']
 
 # Don't build the DSO under the 'build' directory as windows does.

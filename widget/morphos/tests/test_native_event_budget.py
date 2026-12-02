@@ -85,10 +85,11 @@ struct nsWindow {
   }
 };
 struct nsAppShell {
-  MsgPort* mIDCMPPort=&port; unsigned mSignalMask=1;
+  MsgPort* mIDCMPPort=&port; unsigned mSignalMask=1; ULONG mMuiSignals=0;
   Flag mPaintRequested;bool mBreakQuitRequested=false;unsigned mPaintCount=0,mIdcmpCount=0;
   bool ProcessNextNativeEvent(bool);bool DrainIDCMPPort();
   bool DrainWakePort() { bool q=queuedWake;queuedWake=false;return q; }
+  bool DrainMUI(uint32_t) { return false; }
   bool screenNotify=false; // a screennotify.library message, off by default
   bool DrainScreenNotifyPort() { bool q=screenNotify;screenNotify=false;return q; }
   bool workbench=false;

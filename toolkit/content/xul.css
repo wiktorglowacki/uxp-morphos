@@ -307,7 +307,7 @@ toolbar[type="menubar"][autohide="true"][inactive="true"]:not([customizing="true
 }
 %endif
 
-%ifdef MOZ_WIDGET_GTK
+%if defined(MOZ_WIDGET_GTK) || defined(XP_MORPHOS)
 window[shellshowingmenubar="true"] menubar,
 window[shellshowingmenubar="true"]
 toolbar[type="menubar"]:not([customizing="true"]) {

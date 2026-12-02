@@ -5,6 +5,7 @@
 
 #include "nsFilePicker.h"
 
+#include "MorphOSMUI.h"
 #include "nsArrayEnumerator.h"
 #include "nsIFile.h"
 #include "nsIURI.h"
@@ -355,12 +356,15 @@ nsFilePicker::Show(int16_t* aReturn)
 
   nsAutoCString sysTitle;
   if (!mTitle.IsEmpty()) {
-    NS_MorphOSUTF8ToSystem(NS_ConvertUTF16toUTF8(mTitle), sysTitle);
+    mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(mTitle, sysTitle);
+    sysTitle.ReplaceChar("\r\n", ' ');
   }
 
   nsAutoCString sysOkLabel;
   if (!mOkButtonLabel.IsEmpty()) {
-    NS_MorphOSUTF8ToSystem(NS_ConvertUTF16toUTF8(mOkButtonLabel), sysOkLabel);
+    mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(mOkButtonLabel,
+                                                          sysOkLabel);
+    sysOkLabel.ReplaceChar("\r\n", ' ');
   }
 
   nsAutoCString initialDrawer;

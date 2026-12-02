@@ -13,6 +13,7 @@
 #include "WindowSurfaceMorphOS.h"
 
 class nsAppShell;
+class nsNativeMenuBarMorphOS;
 
 /* Overlay decision trace (nsWindow.cpp).  Every line goes to
  * PROGDIR:overlay.log when MOZ_MORPHOS_OVERLAY is set to anything but "0",
@@ -34,6 +35,7 @@ struct AppIcon;
 struct AppWindow;
 struct DiskObject;
 struct IntuiMessage;
+struct RastPort;
 struct Screen;
 struct VLayerHandle;
 struct Window;
@@ -128,6 +130,30 @@ public:
                          const nsTArray<nsCString>& aPaths);
   void PaintDirtyRegion();
 
+  // MUI wrapper callbacks and accessors (main thread only).
+  void* GetMUIWindow() const { return mMuiWindow; }
+  bool IsMUIWindow() const { return mMuiWindow != nullptr; }
+  void* GetMUIArea() const { return mMuiArea; }
+  bool IsMouseInside() const { return mMouseInside; }
+  nsNativeMenuBarMorphOS* GetNativeMenuBar() const { return mNativeMenuBar; }
+  void SetNativeMenuBar(nsNativeMenuBarMorphOS* aMenuBar);
+  void OnMUIShow(struct Window* aWindow, struct Screen* aScreen,
+                 int32_t aLeft, int32_t aTop,
+                 int32_t aWidth, int32_t aHeight);
+  void OnMUIShowNotify();
+  void OnMUIHide();
+  void OnMUIResized(int32_t aLeft, int32_t aTop,
+                    int32_t aWidth, int32_t aHeight);
+  void OnMUIChangeWindow(int32_t aLeft, int32_t aTop,
+                         int32_t aWidth, int32_t aHeight);
+  void OnMUIDraw(struct RastPort* aRastPort,
+                 int32_t aLeft, int32_t aTop,
+                 int32_t aWidth, int32_t aHeight,
+                 bool aFullObject);
+  void OnMUICloseRequest();
+  void OnMUIActivate(bool aActive);
+  static void OnMUIIconifiedChanged(bool aIconified);
+
   /* cgxvideo VLayer for one <video> (GPU-REVIEW §1-§3).  True: the frame is on
    * the hardware plane, aDest holds the device rectangle it occupies and aKey
    * the driver's own colour key, which the caller must paint into that
@@ -172,6 +198,7 @@ public:
 
   static nsWindow* FindWindow(struct Window* aNativeWindow);
   static nsWindow* FindWindowByPtr(void* aPtr);
+  static nsWindow* FindWindowByWidget(nsIWidget* aWidget);
   static void PaintDirtyWindows();
   static void CloseAllAtExit();
   static void SuspendAllForScreenClose();
@@ -231,11 +258,22 @@ private:
   void InvalidateNativeSnapshot() { mNativeSnapshotCurrent = false; ++mNativeSnapshotGeneration; }
   void BlitRegionLocked(const LayoutDeviceIntRegion& aRegion,
                         bool aNeedsUpload = true);
+  void BlitRegionToMUI(struct RastPort* aRastPort,
+                       int32_t aOffsetX, int32_t aOffsetY,
+                       int32_t aAreaWidth, int32_t aAreaHeight,
+                       const LayoutDeviceIntRegion& aRegion,
+                       bool aNeedsUpload);
   void BlitRegion(const LayoutDeviceIntRegion& aRegion);
   void Paint(const LayoutDeviceIntRegion& aRegion);
   void RegisterWindow();
   void UnregisterWindow();
   void CloseNativeWindow(struct Window* aWin);
+  struct Screen* ResolveParentScreen() const;
+  void* ResolveParentMUIWindow() const;
+  uint32_t AllocateMUIWindowID() const;
+  bool ApplyMUIFullscreenGeometry(bool aFullScreen,
+                                  int32_t* aRequestedWidth,
+                                  int32_t* aRequestedHeight);
   bool SwapFullscreenWindow(struct Window* aNewWin, bool aFullScreen,
                             int32_t* aRequestedWidth,
                             int32_t* aRequestedHeight);
@@ -257,6 +295,19 @@ private:
   struct Window* mNativeParent;
   struct Screen* mScreen;
   nsAppShell* mAppShell;
+  void* mMuiWindow;
+  void* mMuiArea;
+  nsNativeMenuBarMorphOS* mNativeMenuBar;
+  uint32_t mMuiWindowID;
+  int32_t mAreaLeft;
+  int32_t mAreaTop;
+  int32_t mAreaWidth;
+  int32_t mAreaHeight;
+  LayoutDeviceIntRegion mPendingBlitRegion;
+  bool mHasPendingBlit;
+  bool mMuiIconified;
+  bool mPendingShowNotify;
+  bool mPendingShowResized;
   nsCOMPtr<nsIWidget> mParent;
   mozilla::widget::WindowSurfaceMorphOS mSurface;
   mozilla::widget::WindowSurfaceMorphOS mAlphaSurface;

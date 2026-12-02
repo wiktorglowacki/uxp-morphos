@@ -26,9 +26,14 @@ nsScreenMorphOS::nsScreenMorphOS()
 }
 
 void
-nsScreenMorphOS::RefreshAttributes()
+nsScreenMorphOS::RefreshAttributes(struct Screen* aScreen)
 {
-  struct Screen* screen = LockPubScreen(nullptr);
+  bool locked = false;
+  struct Screen* screen = aScreen;
+  if (!screen) {
+    screen = LockPubScreen(nullptr);
+    locked = (screen != nullptr);
+  }
   if (!screen) {
     // Headless (xpcshell), or the public screen is between close and reopen
     // (a mode change in flight): keep the last known values.
@@ -58,7 +63,9 @@ nsScreenMorphOS::RefreshAttributes()
   mPixelDepth = GetBitMapAttr(screen->RastPort.BitMap, BMA_DEPTH);
   mId = 1;
 
-  UnlockPubScreen(nullptr, screen);
+  if (locked) {
+    UnlockPubScreen(nullptr, screen);
+  }
 }
 
 nsScreenMorphOS::~nsScreenMorphOS()

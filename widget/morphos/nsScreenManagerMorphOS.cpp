@@ -25,14 +25,14 @@ nsScreenManagerMorphOS::~nsScreenManagerMorphOS()
 }
 
 /* static */ nsresult
-nsScreenManagerMorphOS::RefreshScreens()
+nsScreenManagerMorphOS::RefreshScreens(struct Screen* aScreen)
 {
   // Called from the app shell's native event drain: never create the service
   // here (that re-enters the service manager during startup).  If it was never
   // created there is nothing cached to refresh.
   if (sInstance && sInstance->mScreen) {
     static_cast<nsScreenMorphOS*>(sInstance->mScreen.get())
-      ->RefreshAttributes();
+      ->RefreshAttributes(aScreen);
   }
   return NS_OK;
 }

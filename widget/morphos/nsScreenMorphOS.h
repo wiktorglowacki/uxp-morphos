@@ -9,6 +9,8 @@
 #include "nsBaseScreen.h"
 #include "nsRect.h"
 
+struct Screen;
+
 /**
  * The single MorphOS public screen the browser runs on.  The geometry and
  * depth are copied out of the locked screen at construction time and re-read
@@ -34,7 +36,7 @@ public:
    * looks like.  If the screen cannot be locked the last known values are
    * kept.
    */
-  void RefreshAttributes();
+  void RefreshAttributes(struct Screen* aScreen = nullptr);
 
 private:
   virtual ~nsScreenMorphOS();

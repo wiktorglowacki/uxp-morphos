@@ -21,10 +21,13 @@
 #include "mozilla/TextEvents.h"
 #include "mozilla/gfx/2D.h"
 #include "Layers.h"
+#include "MorphOSMUI.h"
 #include "nsAppShell.h"
 #include "nsDragServiceMorphOS.h"
 #include "nsGkAtoms.h"
 #include "nsIDragService.h"
+#include "nsNativeMenuMorphOS.h"
+#include "nsScreenManagerMorphOS.h"
 #include "nsServiceManagerUtils.h"
 #include "mozilla/Unused.h"
 #include "nsDebug.h"
@@ -661,6 +664,18 @@ nsWindow::nsWindow()
   , mNativeParent(nullptr)
   , mScreen(nullptr)
   , mAppShell(nullptr)
+  , mMuiWindow(nullptr)
+  , mMuiArea(nullptr)
+  , mNativeMenuBar(nullptr)
+  , mMuiWindowID(0)
+  , mAreaLeft(0)
+  , mAreaTop(0)
+  , mAreaWidth(0)
+  , mAreaHeight(0)
+  , mHasPendingBlit(false)
+  , mMuiIconified(false)
+  , mPendingShowNotify(false)
+  , mPendingShowResized(false)
   , mLastMousePoint(0, 0)
   , mLastClickPoint(0, 0)
   , mLastClickSeconds(0)
@@ -783,6 +798,34 @@ nsWindow::FindWindowByPtr(void* aPtr)
   return nullptr;
 }
 
+/* static */ nsWindow*
+nsWindow::FindWindowByWidget(nsIWidget* aWidget)
+{
+  if (!aWidget) {
+    return nullptr;
+  }
+  for (nsWindow* window = sWindowList; window; window = window->mNextWindow) {
+    if (static_cast<nsIWidget*>(window) == aWidget) {
+      return window;
+    }
+  }
+  return nullptr;
+}
+
+void
+nsWindow::SetNativeMenuBar(nsNativeMenuBarMorphOS* aMenuBar)
+{
+  if (mNativeMenuBar == aMenuBar) {
+    return;
+  }
+  if (mNativeMenuBar) {
+    mNativeMenuBar->Destroy();
+    NS_RELEASE(mNativeMenuBar);
+  }
+  mNativeMenuBar = aMenuBar;
+  NS_IF_ADDREF(mNativeMenuBar);
+}
+
 // High-frequency paint tracing is available for diagnosis, but formatting each
 // event needlessly fills the bounded startup trace during normal browsing.
 static bool
@@ -828,6 +871,79 @@ nsWindow::PaintDirtyRegion()
   mDirtyRegion.SetEmpty();
 
   Paint(region);
+}
+
+struct Screen*
+nsWindow::ResolveParentScreen() const
+{
+  for (nsIWidget* p = mParent; p; p = p->GetParent()) {
+    struct Window* nativeWin =
+      static_cast<struct Window*>(p->GetNativeData(NS_NATIVE_WINDOW));
+    struct Screen* scr =
+      static_cast<struct Screen*>(p->GetNativeData(NS_NATIVE_DISPLAY));
+    if (nativeWin && scr) {
+      return scr;
+    }
+  }
+  if (mNativeParent && mNativeParent->WScreen) {
+    return mNativeParent->WScreen;
+  }
+  for (nsWindow* win = sWindowList; win; win = win->mNextWindow) {
+    if (!win->mIsDestroyed && win->mWindowType == eWindowType_toplevel &&
+        win->mWindow && win->mScreen) {
+      return win->mScreen;
+    }
+  }
+  return nullptr;
+}
+
+void*
+nsWindow::ResolveParentMUIWindow() const
+{
+  for (nsIWidget* p = mParent; p; p = p->GetParent()) {
+    struct Window* nativeWin =
+      static_cast<struct Window*>(p->GetNativeData(NS_NATIVE_WINDOW));
+    if (nativeWin) {
+      if (nsWindow* win = FindWindow(nativeWin)) {
+        if (win->mMuiWindow && MorphOSMUI::IsWindowOpen(win->mMuiWindow)) {
+          return win->mMuiWindow;
+        }
+      }
+    }
+  }
+  return MorphOSMUI::GetActiveOrPrimaryWindow();
+}
+
+uint32_t
+nsWindow::AllocateMUIWindowID() const
+{
+  if (mWindowType != eWindowType_toplevel) {
+    return 0;
+  }
+  static const uint32_t kIds[] = {
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('M') << 8) | uint32_t('N'),
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('W') << 8) | uint32_t('2'),
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('W') << 8) | uint32_t('3'),
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('W') << 8) | uint32_t('4'),
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('W') << 8) | uint32_t('5'),
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('W') << 8) | uint32_t('6'),
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('W') << 8) | uint32_t('7'),
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('W') << 8) | uint32_t('8'),
+    (uint32_t('B') << 24) | (uint32_t('F') << 16) | (uint32_t('W') << 8) | uint32_t('9'),
+  };
+  for (uint32_t candidate : kIds) {
+    bool inUse = false;
+    for (nsWindow* win = sWindowList; win; win = win->mNextWindow) {
+      if (!win->mIsDestroyed && win->mMuiWindow && win->mMuiWindowID == candidate) {
+        inUse = true;
+        break;
+      }
+    }
+    if (!inUse) {
+      return candidate;
+    }
+  }
+  return 0;
 }
 
 nsresult
@@ -894,6 +1010,68 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
     return NS_ERROR_FAILURE;
   }
 
+  // Top-level and dialog windows use native MUI (Window.mui + BlueFoxArea)
+  // when MUI is active; popups stay lightweight borderless Intuition windows.
+  if ((mWindowType == eWindowType_toplevel || mWindowType == eWindowType_dialog) &&
+      MorphOSMUI::IsActive()) {
+    if (mTitle.IsEmpty()) {
+      mTitle.AssignLiteral("BlueFox");
+    }
+    MorphOSMUIWindowConfig cfg;
+    cfg.owner = this;
+    cfg.title = mTitle.get();
+    cfg.windowID = AllocateMUIWindowID();
+    cfg.refWindow = (mWindowType == eWindowType_dialog)
+      ? ResolveParentMUIWindow() : nullptr;
+    cfg.width = std::max<int32_t>(mBounds.width, 1);
+    cfg.height = std::max<int32_t>(mBounds.height, 1);
+    cfg.minWidth = std::min<int32_t>(160, cfg.width);
+    cfg.minHeight = std::min<int32_t>(120, cfg.height);
+    cfg.hasInitialPos = (mBounds.x > 0 || mBounds.y > 0);
+    cfg.left = std::max<int32_t>(0, mBounds.x);
+    cfg.top = std::max<int32_t>(0, mBounds.y);
+    cfg.appWindow = (mWindowType == eWindowType_toplevel);
+    cfg.disableCloseKey = (mWindowType == eWindowType_toplevel);
+
+    if (mBorderStyle == eBorderStyle_default || mBorderStyle == eBorderStyle_all) {
+      cfg.closeGadget = true;
+      cfg.depthGadget = true;
+      cfg.dragBar = true;
+      cfg.sizeGadget = true;
+    } else {
+      cfg.dragBar = (mBorderStyle & eBorderStyle_title) != 0;
+      cfg.closeGadget = (mBorderStyle & eBorderStyle_close) != 0;
+      cfg.sizeGadget = (mBorderStyle & eBorderStyle_resizeh) != 0;
+      cfg.depthGadget =
+        ((mBorderStyle & eBorderStyle_border) != 0) || cfg.sizeGadget;
+    }
+
+    if (MorphOSMUI::CreateWindow(cfg, &mMuiWindow, &mMuiArea)) {
+      mMuiWindowID = cfg.windowID;
+      RegisterWindow();
+      MorphOSMUI::SetWindowOpen(mMuiWindow, true);
+      if (mWindow || MorphOSMUI::IsIconified()) {
+        if (mWindowType == eWindowType_toplevel) {
+          mNormalBounds = mBounds;
+          mHasNormalBounds = true;
+        }
+        MorphOSTrace("window-create: mui win=%p native=%p %dx%d",
+                     mMuiWindow, (void*)mWindow,
+                     (int)mBounds.width, (int)mBounds.height);
+        return NS_OK;
+      }
+      // MUI failed to open the Intuition window; clean up and fall back.
+      MorphOSTrace("window-create: MUI Window open failed, falling back");
+      UnregisterWindow();
+      void* muiWin = mMuiWindow;
+      void* muiArea = mMuiArea;
+      mMuiWindow = nullptr;
+      mMuiArea = nullptr;
+      mMuiWindowID = 0;
+      MorphOSMUI::DestroyWindow(muiWin, muiArea);
+    }
+  }
+
   if (sScreenSuspended) {
     // Defer native window open until screennotify reports screen reopen so we
     // never call LockPubScreen/OpenWindowTags while Ambient is closing it.
@@ -915,7 +1093,13 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
     return NS_OK;
   }
 
-  struct Screen* screen = LockPubScreen(nullptr);
+  bool isPopup = (mWindowType == eWindowType_popup);
+  bool lockedPubScreen = false;
+  struct Screen* screen = isPopup ? ResolveParentScreen() : nullptr;
+  if (!screen) {
+    screen = LockPubScreen(nullptr);
+    lockedPubScreen = (screen != nullptr);
+  }
   if (!screen) {
     return NS_ERROR_FAILURE;
   }
@@ -928,7 +1112,9 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
     ReallocateSurface();
     MorphOSTrace("window-create: invisible, no native window, surface=%d",
                  (int)mSurface.IsValid());
-    UnlockPubScreen(nullptr, screen);
+    if (lockedPubScreen) {
+      UnlockPubScreen(nullptr, screen);
+    }
     RegisterWindow();
     return NS_OK;
   }
@@ -938,7 +1124,6 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
    * (OpenWindowTags returns NULL and Gecko never retries -- no tooltip or
    * autocomplete popup can exist), so open it at 1x1 (resized right after by
    * nsView).  A 1x1 window is accepted (verified with a native probe). */
-  bool isPopup = (mWindowType == eWindowType_popup);
   int32_t openWidth = std::max<int32_t>(mBounds.width, 1);
   int32_t openHeight = std::max<int32_t>(mBounds.height, 1);
   ULONG windowFlags = NativeFlagsForBorderStyle(mBorderStyle, mWindowType);
@@ -979,6 +1164,7 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
 
   mWindow = OpenWindowTags(
     nullptr,
+    WA_PubScreen, reinterpret_cast<ULONG>(screen),
     WA_Left, openLeft,
     WA_Top, openTop,
     WA_InnerWidth, openWidth,
@@ -1013,7 +1199,9 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
     MorphOSInputTrace("popup-create: FAILED type=%d %dx%d+%d+%d",
                       (int)mWindowType, (int)openWidth, (int)openHeight,
                       (int)mBounds.x, (int)mBounds.y);
-    UnlockPubScreen(nullptr, screen);
+    if (lockedPubScreen) {
+      UnlockPubScreen(nullptr, screen);
+    }
     mScreen = nullptr;
     return NS_ERROR_FAILURE;
   }
@@ -1050,7 +1238,9 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
   }
   MorphOSTrace("window-create: surface valid=%d", (int)mSurface.IsValid());
 
-  UnlockPubScreen(nullptr, screen);
+  if (lockedPubScreen) {
+    UnlockPubScreen(nullptr, screen);
+  }
 
   RegisterWindow();
   RegisterAppWindow();
@@ -1108,7 +1298,14 @@ nsWindow::Destroy()
   mLayerManager = nullptr;
 
   struct Window* win = mWindow;
+  void* muiWin = mMuiWindow;
+  void* muiArea = mMuiArea;
+  const bool hadBorderlessFS = mFullscreenBorderless;
   UnregisterWindow();
+  if (mNativeMenuBar) {
+    mNativeMenuBar->Destroy();
+    NS_RELEASE(mNativeMenuBar);
+  }
   RemoveAppIconResources();
   UnregisterAppWindow();
 
@@ -1117,9 +1314,20 @@ nsWindow::Destroy()
   // CloseWindow frees the window the layer was attached to.
   OverlayDetach(true);
 
-  if (win) {
-    mWindow = nullptr;
-    mFullscreenBorderless = false;
+  mWindow = nullptr;
+  mFullscreenBorderless = false;
+  mMuiWindow = nullptr;
+  mMuiArea = nullptr;
+  mMuiWindowID = 0;
+  mHasPendingBlit = false;
+  mPendingBlitRegion.SetEmpty();
+
+  if (muiWin) {
+    if (hadBorderlessFS && win) {
+      CloseNativeWindow(win);
+    }
+    MorphOSMUI::DestroyWindow(muiWin, muiArea);
+  } else if (win) {
     CloseNativeWindow(win);
   }
 
@@ -1137,21 +1345,38 @@ nsWindow::Destroy()
 /* static */ void
 nsWindow::CloseAllAtExit()
 {
-  // Release native Intuition, Workbench, overlay, and surface resources only;
-  // XPCOM may already be torn down during atexit(), so skip OnDestroy().
+  // Release native Intuition, MUI, Workbench, overlay, and surface resources
+  // only; XPCOM may already be torn down during atexit(), so skip OnDestroy().
   while (sWindowList) {
     nsWindow* window = sWindowList;
     window->UnregisterWindow();
+    if (window->mNativeMenuBar) {
+      window->mNativeMenuBar->DetachForExit();
+      window->mNativeMenuBar = nullptr;
+    }
     window->mIsDestroyed = true;
     window->mCreated = false;
     window->InvalidateNativeSnapshot();
     window->RemoveAppIconResources();
     window->UnregisterAppWindow();
     window->OverlayDetach(true);
-    if (window->mWindow) {
-      struct Window* win = window->mWindow;
-      window->mWindow = nullptr;
-      window->mFullscreenBorderless = false;
+    struct Window* win = window->mWindow;
+    void* muiWin = window->mMuiWindow;
+    void* muiArea = window->mMuiArea;
+    const bool hadBorderlessFS = window->mFullscreenBorderless;
+    window->mWindow = nullptr;
+    window->mFullscreenBorderless = false;
+    window->mMuiWindow = nullptr;
+    window->mMuiArea = nullptr;
+    window->mMuiWindowID = 0;
+    window->mHasPendingBlit = false;
+    window->mPendingBlitRegion.SetEmpty();
+    if (muiWin) {
+      if (hadBorderlessFS && win) {
+        window->CloseNativeWindow(win);
+      }
+      MorphOSMUI::DestroyWindow(muiWin, muiArea);
+    } else if (win) {
       window->CloseNativeWindow(win);
     }
     window->mSurface.Free();
@@ -1173,6 +1398,11 @@ nsWindow::SuspendAllForScreenClose()
   sScreenSuspended = true;
   for (nsWindow* window = sWindowList; window; window = window->mNextWindow) {
     if (window->mIsDestroyed || window->mSuspendedForScreenClose) {
+      continue;
+    }
+    // MUI manages screen close/reopen for its own windows via
+    // MUIA_Application_UseScreenNotify (MUIM_Hide / MUIM_Show).
+    if (window->mMuiWindow && !window->mFullscreenBorderless) {
       continue;
     }
     if (!window->mWindow && !window->mScreen) {
@@ -1302,6 +1532,21 @@ nsWindow::ResumeAllAfterScreenOpen()
       if (newWin) {
         window->mFullscreenBorderless = true;
       }
+    }
+
+    if (!newWin && window->mMuiWindow) {
+      // Never open a raw framed Intuition window on a MUI-backed widget:
+      // Destroy() only closes mWindow when mFullscreenBorderless is true.
+      window->mSuspendedForScreenClose = false;
+      window->mFullscreenBorderless = false;
+      window->mHasFullscreenGeometry = false;
+      if (window->mSizeMode == nsSizeMode_Fullscreen) {
+        window->mSizeMode = window->mSizeModeBeforeFullscreen;
+      }
+      if (window->mIsShown) {
+        MorphOSMUI::SetWindowOpen(window->mMuiWindow, true);
+      }
+      continue;
     }
 
     if (!newWin) {
@@ -1576,6 +1821,24 @@ nsWindow::GetTransparencyMode()
 NS_IMETHODIMP
 nsWindow::Show(bool aState)
 {
+  if (mMuiWindow && !mFullscreenBorderless) {
+    if (aState && MorphOSMUI::IsIconified()) {
+      MorphOSMUI::SetIconified(false);
+    }
+    if (aState == mIsShown) {
+      if (aState && !mIsDestroyed && mBounds.width > 0 && mBounds.height > 0) {
+        Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+      }
+      return NS_OK;
+    }
+    mIsShown = aState;
+    MorphOSMUI::SetWindowOpen(mMuiWindow, aState);
+    if (aState && !mIsDestroyed && mBounds.width > 0 && mBounds.height > 0) {
+      Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+    }
+    return NS_OK;
+  }
+
   bool uniconified = false;
   if (aState && mAppIcon) {
     RemoveAppIconResources();
@@ -1674,10 +1937,20 @@ nsWindow::ClampFramedPosition(bool aAllowSlop, int32_t aWidth, int32_t aHeight,
     return;
   }
 
-  const int32_t borderL = mWindow ? mWindow->BorderLeft : 0;
-  const int32_t borderT = mWindow ? mWindow->BorderTop : 0;
-  const int32_t borderR = mWindow ? mWindow->BorderRight : 0;
-  const int32_t borderB = mWindow ? mWindow->BorderBottom : 0;
+  int32_t borderL = mWindow ? mWindow->BorderLeft : 0;
+  int32_t borderT = mWindow ? mWindow->BorderTop : 0;
+  int32_t borderR = mWindow ? mWindow->BorderRight : 0;
+  int32_t borderB = mWindow ? mWindow->BorderBottom : 0;
+  if (mWindow && mMuiWindow && !mFullscreenBorderless) {
+    borderL = mAreaLeft;
+    borderT = mAreaTop;
+    const int32_t frameW = std::max<int32_t>(
+      mWindow->Width - mAreaWidth, mWindow->BorderLeft + mWindow->BorderRight);
+    const int32_t frameH = std::max<int32_t>(
+      mWindow->Height - mAreaHeight, mWindow->BorderTop + mWindow->BorderBottom);
+    borderR = std::max<int32_t>(0, frameW - borderL);
+    borderB = std::max<int32_t>(0, frameH - borderT);
+  }
   const int32_t barH = ScreenTitlebarHeight(mScreen);
   const int32_t screenW = mScreen->Width;
   const int32_t screenH = mScreen->Height;
@@ -1725,22 +1998,34 @@ nsWindow::Move(double aX, double aY)
   mBounds.y = y;
 
   if (mWindow) {
-    const int32_t outerW =
-      mBounds.width + mWindow->BorderLeft + mWindow->BorderRight;
-    const int32_t outerH =
-      mBounds.height + mWindow->BorderTop + mWindow->BorderBottom;
-    if (IsFramedNonFullscreen() && outerW > 0 && outerH > 0) {
-      // Atomic box update avoids stale-size clamping when Move follows an
-      // asynchronous SizeWindow (e.g. XUL dialog SizeShellTo + Center).
-      ChangeWindowBox(mWindow, x - mWindow->BorderLeft, y - mWindow->BorderTop,
-                      outerW, outerH);
+    if (mMuiWindow && !mFullscreenBorderless) {
+      const int32_t frameW = std::max<int32_t>(
+        mWindow->Width - mAreaWidth,
+        mWindow->BorderLeft + mWindow->BorderRight);
+      const int32_t frameH = std::max<int32_t>(
+        mWindow->Height - mAreaHeight,
+        mWindow->BorderTop + mWindow->BorderBottom);
+      ChangeWindowBox(mWindow, x - mAreaLeft, y - mAreaTop,
+                      std::max<int32_t>(mBounds.width, 1) + frameW,
+                      std::max<int32_t>(mBounds.height, 1) + frameH);
     } else {
-      MoveWindow(mWindow, x - current.x, y - current.y);
+      const int32_t outerW =
+        mBounds.width + mWindow->BorderLeft + mWindow->BorderRight;
+      const int32_t outerH =
+        mBounds.height + mWindow->BorderTop + mWindow->BorderBottom;
+      if (IsFramedNonFullscreen() && outerW > 0 && outerH > 0) {
+        // Atomic box update avoids stale-size clamping when Move follows an
+        // asynchronous SizeWindow (e.g. XUL dialog SizeShellTo + Center).
+        ChangeWindowBox(mWindow, x - mWindow->BorderLeft, y - mWindow->BorderTop,
+                        outerW, outerH);
+      } else {
+        MoveWindow(mWindow, x - current.x, y - current.y);
+      }
     }
   }
 
   if (mWindowType == eWindowType_toplevel && mSizeMode == nsSizeMode_Normal &&
-      !mHasFullscreenGeometry && !mAppIcon) {
+      !mHasFullscreenGeometry && !mAppIcon && !mMuiIconified) {
     mNormalBounds = mBounds;
     mHasNormalBounds = true;
   }
@@ -1797,19 +2082,41 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
   mBounds.SetRect(x, y, width, height);
 
   if (mWindow) {
-    const int32_t outerW =
-      std::max<int32_t>(width, 1) + mWindow->BorderLeft + mWindow->BorderRight;
-    const int32_t outerH =
-      std::max<int32_t>(height, 1) + mWindow->BorderTop + mWindow->BorderBottom;
-    if ((posChanged && sizeChanged) ||
-        (IsFramedNonFullscreen() && (posChanged || sizeChanged))) {
-      ChangeWindowBox(mWindow, x - mWindow->BorderLeft, y - mWindow->BorderTop,
-                      outerW, outerH);
-    } else if (posChanged) {
-      MoveWindow(mWindow, x - current.x, y - current.y);
-    } else if (sizeChanged) {
-      SizeWindow(mWindow, width - oldWidth, height - oldHeight);
+    if (mMuiWindow && !mFullscreenBorderless) {
+      const int32_t frameW = std::max<int32_t>(
+        mWindow->Width - mAreaWidth,
+        mWindow->BorderLeft + mWindow->BorderRight);
+      const int32_t frameH = std::max<int32_t>(
+        mWindow->Height - mAreaHeight,
+        mWindow->BorderTop + mWindow->BorderBottom);
+      ChangeWindowBox(mWindow, x - mAreaLeft, y - mAreaTop,
+                      std::max<int32_t>(width, 1) + frameW,
+                      std::max<int32_t>(height, 1) + frameH);
+    } else {
+      const int32_t outerW =
+        std::max<int32_t>(width, 1) + mWindow->BorderLeft + mWindow->BorderRight;
+      const int32_t outerH =
+        std::max<int32_t>(height, 1) + mWindow->BorderTop + mWindow->BorderBottom;
+      if ((posChanged && sizeChanged) ||
+          (IsFramedNonFullscreen() && (posChanged || sizeChanged))) {
+        ChangeWindowBox(mWindow, x - mWindow->BorderLeft, y - mWindow->BorderTop,
+                        outerW, outerH);
+      } else if (posChanged) {
+        MoveWindow(mWindow, x - current.x, y - current.y);
+      } else if (sizeChanged) {
+        SizeWindow(mWindow, width - oldWidth, height - oldHeight);
+      }
     }
+  } else if (mMuiArea && !mFullscreenBorderless && sizeChanged &&
+             width > 0 && height > 0) {
+    SizeConstraints constraints = GetSizeConstraints();
+    const int32_t minW = constraints.mMinSize.width > 0
+      ? std::min<int32_t>(constraints.mMinSize.width, width)
+      : std::min<int32_t>(160, width);
+    const int32_t minH = constraints.mMinSize.height > 0
+      ? std::min<int32_t>(constraints.mMinSize.height, height)
+      : std::min<int32_t>(120, height);
+    MorphOSMUI::SetAreaConstraints(mMuiArea, minW, minH, width, height);
   }
 
   if (mWindowType == eWindowType_popup) {
@@ -1819,7 +2126,7 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
   }
 
   if (mWindowType == eWindowType_toplevel && mSizeMode == nsSizeMode_Normal &&
-      !mHasFullscreenGeometry && !mAppIcon) {
+      !mHasFullscreenGeometry && !mAppIcon && !mMuiIconified) {
     mNormalBounds = mBounds;
     mHasNormalBounds = true;
   }
@@ -1845,7 +2152,7 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
 void
 nsWindow::SetSizeMode(nsSizeMode aMode)
 {
-  if (mIsDestroyed || !mWindow || !mScreen ||
+  if (mIsDestroyed || (!mWindow && !mMuiWindow) ||
       mWindowType == eWindowType_popup ||
       mWindowType == eWindowType_invisible) {
     nsBaseWidget::SetSizeMode(aMode);
@@ -1856,6 +2163,16 @@ nsWindow::SetSizeMode(nsSizeMode aMode)
   }
 
   if (aMode == nsSizeMode_Minimized) {
+    if (mMuiWindow) {
+      if (mSizeMode == nsSizeMode_Minimized && MorphOSMUI::IsIconified()) {
+        return;
+      }
+      IconifyWindow();
+      if (MorphOSMUI::IsIconified()) {
+        nsBaseWidget::SetSizeMode(nsSizeMode_Minimized);
+      }
+      return;
+    }
     if (!mAppIcon) {
       IconifyWindow();
     }
@@ -1866,11 +2183,21 @@ nsWindow::SetSizeMode(nsSizeMode aMode)
   }
 
   // Restore from iconify before applying Normal or Maximized.
-  if (mAppIcon) {
+  if (mMuiWindow && (mMuiIconified || MorphOSMUI::IsIconified())) {
     UniconifyWindow();
     if (mIsDestroyed || !mWindow) {
       return;
     }
+  } else if (mAppIcon) {
+    UniconifyWindow();
+    if (mIsDestroyed || !mWindow) {
+      return;
+    }
+  }
+
+  if (!mWindow || !mScreen) {
+    nsBaseWidget::SetSizeMode(aMode);
+    return;
   }
 
   if (aMode == nsSizeMode_Maximized) {
@@ -1881,12 +2208,19 @@ nsWindow::SetSizeMode(nsSizeMode aMode)
     mHasNormalBounds = true;
 
     const int32_t barH = ScreenTitlebarHeight(mScreen);
-    const int32_t left = mWindow->BorderLeft;
-    const int32_t top = barH + mWindow->BorderTop;
-    const int32_t width = std::max<int32_t>(
-      mScreen->Width - mWindow->BorderLeft - mWindow->BorderRight, 1);
-    const int32_t height = std::max<int32_t>(
-      mScreen->Height - barH - mWindow->BorderTop - mWindow->BorderBottom, 1);
+    const LayoutDeviceIntPoint offset = ClientOffset();
+    const int32_t frameW = (mMuiWindow && !mFullscreenBorderless)
+      ? std::max<int32_t>(mWindow->Width - mAreaWidth,
+                          mWindow->BorderLeft + mWindow->BorderRight)
+      : (mWindow->BorderLeft + mWindow->BorderRight);
+    const int32_t frameH = (mMuiWindow && !mFullscreenBorderless)
+      ? std::max<int32_t>(mWindow->Height - mAreaHeight,
+                          mWindow->BorderTop + mWindow->BorderBottom)
+      : (mWindow->BorderTop + mWindow->BorderBottom);
+    const int32_t left = offset.x;
+    const int32_t top = barH + offset.y;
+    const int32_t width = std::max<int32_t>(mScreen->Width - frameW, 1);
+    const int32_t height = std::max<int32_t>(mScreen->Height - barH - frameH, 1);
 
     nsBaseWidget::SetSizeMode(nsSizeMode_Maximized);
     mPendingMaximize = false;
@@ -1897,9 +2231,8 @@ nsWindow::SetSizeMode(nsSizeMode aMode)
     if (!mIsDestroyed && mWindow && mScreen) {
       const int32_t workH = std::max<int32_t>(mScreen->Height - barH, 1);
       const bool targetAtWorkArea =
-        (mBounds.width + mWindow->BorderLeft + mWindow->BorderRight >=
-         mScreen->Width) &&
-        (mBounds.height + mWindow->BorderTop + mWindow->BorderBottom >= workH);
+        (mBounds.width + frameW >= mScreen->Width) &&
+        (mBounds.height + frameH >= workH);
       const bool nativeAtWorkArea =
         mWindow->LeftEdge <= 0 && mWindow->TopEdge <= barH &&
         mWindow->Width >= mScreen->Width && mWindow->Height >= workH;
@@ -1937,7 +2270,7 @@ nsWindow::UpdateSizeModeFromNative()
   if (mIsDestroyed || !mWindow || !mScreen ||
       mWindowType != eWindowType_toplevel || mHasFullscreenGeometry ||
       mSizeMode == nsSizeMode_Fullscreen || mSizeMode == nsSizeMode_Minimized ||
-      mAppIcon) {
+      mAppIcon || mMuiIconified) {
     return;
   }
 
@@ -1993,6 +2326,18 @@ nsWindow::RemoveAppIconResources()
 void
 nsWindow::IconifyWindow()
 {
+  if (mMuiWindow) {
+    if (mIsDestroyed || mFullscreenBorderless || mHasFullscreenGeometry ||
+        mSizeMode == nsSizeMode_Fullscreen ||
+        mWindowType != eWindowType_toplevel) {
+      return;
+    }
+    if (!MorphOSMUI::IsIconified()) {
+      MorphOSMUI::SetIconified(true);
+    }
+    return;
+  }
+
   if (mIsDestroyed || !mWindow || mAppIcon || mFullscreenBorderless ||
       mHasFullscreenGeometry || mSizeMode == nsSizeMode_Fullscreen ||
       mWindowType != eWindowType_toplevel || !WorkbenchBase || !IconBase ||
@@ -2044,6 +2389,13 @@ nsWindow::IconifyWindow()
 void
 nsWindow::UniconifyWindow()
 {
+  if (mMuiWindow) {
+    if (!mIsDestroyed && MorphOSMUI::IsIconified()) {
+      MorphOSMUI::SetIconified(false);
+    }
+    return;
+  }
+
   if (mIsDestroyed) {
     RemoveAppIconResources();
     return;
@@ -2297,6 +2649,229 @@ nsWindow::SwapFullscreenWindow(struct Window* aNewWin, bool aFullScreen,
   return true;
 }
 
+bool
+nsWindow::ApplyMUIFullscreenGeometry(bool aFullScreen,
+                                     int32_t* aRequestedWidth,
+                                     int32_t* aRequestedHeight)
+{
+  if (!mMuiWindow || !mScreen || !mAppShell || !mAppShell->GetMsgPort()) {
+    return false;
+  }
+
+  if (aFullScreen) {
+    if (!mIsShown || !mWindow) {
+      return false;
+    }
+
+    // Open the borderless Intuition window on mScreen FIRST so a dedicated
+    // MUI public screen keeps visitor count >= 1 across the transition.
+    const ULONG fsFlags =
+      WFLG_BORDERLESS | WFLG_SIMPLE_REFRESH | WFLG_REPORTMOUSE | WFLG_RMBTRAP;
+    struct Window* newWin = OpenWindowTags(
+      nullptr,
+      WA_PubScreen, reinterpret_cast<ULONG>(mScreen),
+      WA_Left, 0,
+      WA_Top, 0,
+      WA_Width, mScreen->Width,
+      WA_Height, mScreen->Height,
+      WA_MinWidth, 1,
+      WA_MinHeight, 1,
+      WA_MaxWidth, 0xffff,
+      WA_MaxHeight, 0xffff,
+      WA_Title, static_cast<ULONG>(0),
+      WA_SkinInfo, static_cast<ULONG>(0),
+      WA_UserPort, reinterpret_cast<ULONG>(mAppShell->GetMsgPort()),
+      WA_IDCMP, kIDCMPFlags,
+      WA_Flags, fsFlags,
+      WA_HasAlpha, FALSE,
+      WA_Activate, FALSE,
+      TAG_DONE);
+    if (!newWin) {
+      return false;
+    }
+
+    const int32_t newW = std::max<int32_t>(
+      newWin->Width - newWin->BorderLeft - newWin->BorderRight, 0);
+    const int32_t newH = std::max<int32_t>(
+      newWin->Height - newWin->BorderTop - newWin->BorderBottom, 0);
+    if (aRequestedWidth) {
+      *aRequestedWidth = newW;
+    }
+    if (aRequestedHeight) {
+      *aRequestedHeight = newH;
+    }
+    if (newW <= 0 || newH <= 0) {
+      CloseNativeWindow(newWin);
+      return false;
+    }
+
+    WindowSurfaceMorphOS prepared;
+    const bool needAlloc = !mSurface.IsValid() ||
+      mSurface.Width() != newW || mSurface.Height() != newH;
+    if (needAlloc) {
+      mSurface.TrimGpuCache();
+    }
+    if (needAlloc && !prepared.Allocate(mScreen, newW, newH, GpuOwner(),
+                                        AllowVramSurface())) {
+      CloseNativeWindow(newWin);
+      return false;
+    }
+
+    const LayoutDeviceIntRect oldBounds = mBounds;
+    OverlayDetach(true);
+
+    // Mark borderless fullscreen BEFORE closing mMuiWindow so OnMUIHide()
+    // leaves our live fullscreen window and surface untouched.
+    mFullscreenBorderless = true;
+    mWindow = newWin;
+    mBounds.SetRect(newWin->LeftEdge + newWin->BorderLeft,
+                    newWin->TopEdge + newWin->BorderTop,
+                    newW, newH);
+    const bool surfOk = ReallocateSurface(needAlloc ? &prepared : nullptr);
+    if (!surfOk || !mSurface.IsValid() ||
+        mSurface.Width() != newW || mSurface.Height() != newH) {
+      mFullscreenBorderless = false;
+      mWindow = MorphOSMUI::GetIntuitionWindow(mMuiWindow);
+      CloseNativeWindow(newWin);
+      mBounds = oldBounds;
+      ReallocateSurface();
+      return false;
+    }
+
+    MorphOSMUI::SetWindowOpen(mMuiWindow, false);
+
+    InvalidateNativeSnapshot();
+    mDirtyRegion.SetEmpty();
+    mHasPendingBlit = false;
+    mPendingBlitRegion.SetEmpty();
+    UpdateNativeSizeConstraints();
+    ApplyNativeCursor(true);
+    WindowToFront(mWindow);
+    ActivateWindow(mWindow);
+
+    if (mWidgetListener &&
+        (oldBounds.x != mBounds.x || oldBounds.y != mBounds.y)) {
+      mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
+    }
+    if (!mIsDestroyed) {
+      NotifyWindowResized(mBounds.width, mBounds.height);
+    }
+    if (!mIsDestroyed) {
+      Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+    }
+    return true;
+  }
+
+  // Exiting fullscreen: open mMuiWindow FIRST while mFullscreenBorderless is
+  // still true (keeping the screen visitor count >= 1 and preventing OnMUIShow
+  // from racing with the swap), then swap back and close the borderless window.
+  if (!mFullscreenBorderless || !mWindow) {
+    return false;
+  }
+
+  struct Window* borderlessWin = mWindow;
+  struct Screen* oldScreen = mScreen;
+  const LayoutDeviceIntRect oldBounds = mBounds;
+
+  MorphOSMUI::SetWindowOpen(mMuiWindow, true);
+  struct Window* muiNativeWin = MorphOSMUI::GetIntuitionWindow(mMuiWindow);
+  if (!muiNativeWin) {
+    MorphOSMUI::SetWindowOpen(mMuiWindow, false);
+    return false;
+  }
+
+  int32_t areaL = muiNativeWin->BorderLeft;
+  int32_t areaT = muiNativeWin->BorderTop;
+  int32_t areaW = std::max<int32_t>(
+    muiNativeWin->Width - muiNativeWin->BorderLeft - muiNativeWin->BorderRight, 0);
+  int32_t areaH = std::max<int32_t>(
+    muiNativeWin->Height - muiNativeWin->BorderTop - muiNativeWin->BorderBottom, 0);
+  MorphOSMUI::GetAreaRect(mMuiArea, &areaL, &areaT, &areaW, &areaH);
+  areaW = std::max<int32_t>(areaW, 0);
+  areaH = std::max<int32_t>(areaH, 0);
+
+  if (aRequestedWidth) {
+    *aRequestedWidth = areaW;
+  }
+  if (aRequestedHeight) {
+    *aRequestedHeight = areaH;
+  }
+  if (areaW <= 0 || areaH <= 0) {
+    MorphOSMUI::SetWindowOpen(mMuiWindow, false);
+    return false;
+  }
+
+  struct Screen* muiScreen = muiNativeWin->WScreen ? muiNativeWin->WScreen : oldScreen;
+  WindowSurfaceMorphOS prepared;
+  const bool needAlloc = !mSurface.IsValid() ||
+    mSurface.Width() != areaW || mSurface.Height() != areaH ||
+    muiScreen != oldScreen;
+  if (needAlloc) {
+    mSurface.TrimGpuCache();
+  }
+  if (needAlloc && !prepared.Allocate(muiScreen, areaW, areaH, GpuOwner(),
+                                      AllowVramSurface())) {
+    MorphOSMUI::SetWindowOpen(mMuiWindow, false);
+    return false;
+  }
+
+  OverlayDetach(true);
+
+  mFullscreenBorderless = false;
+  mWindow = muiNativeWin;
+  mScreen = muiScreen;
+  mAreaLeft = areaL;
+  mAreaTop = areaT;
+  mAreaWidth = areaW;
+  mAreaHeight = areaH;
+  mBounds.SetRect(mWindow->LeftEdge + mAreaLeft,
+                  mWindow->TopEdge + mAreaTop,
+                  mAreaWidth, mAreaHeight);
+  const bool surfOk = ReallocateSurface(needAlloc ? &prepared : nullptr);
+  if (!surfOk || !mSurface.IsValid() ||
+      mSurface.Width() != areaW || mSurface.Height() != areaH) {
+    mFullscreenBorderless = true;
+    mWindow = borderlessWin;
+    mScreen = oldScreen;
+    mBounds = oldBounds;
+    MorphOSMUI::SetWindowOpen(mMuiWindow, false);
+    ReallocateSurface();
+    return false;
+  }
+
+  CloseNativeWindow(borderlessWin);
+
+  if (muiScreen && muiScreen != oldScreen) {
+    nsScreenManagerMorphOS::RefreshScreens(muiScreen);
+    mOverlayProbed = false;
+    mOverlayUnavailable = false;
+  }
+
+  InvalidateNativeSnapshot();
+  mDirtyRegion.SetEmpty();
+  mHasPendingBlit = false;
+  mPendingBlitRegion.SetEmpty();
+  ApplyNativeCursor(true);
+  if (mIsShown) {
+    WindowToFront(mWindow);
+    ActivateWindow(mWindow);
+  } else {
+    MorphOSMUI::SetWindowOpen(mMuiWindow, false);
+  }
+
+  if (mWidgetListener &&
+      (oldBounds.x != mBounds.x || oldBounds.y != mBounds.y)) {
+    mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
+  }
+  if (!mIsDestroyed) {
+    NotifyWindowResized(mBounds.width, mBounds.height);
+  }
+  if (!mIsDestroyed) {
+    Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+  }
+  return true;
+}
+
 // Desktop fullscreen on the screen the window already lives on: reopen a
 // borderless Intuition window covering (0,0,Screen->Width,Screen->Height)
 // so fullscreen playback is edge-to-edge without screen titlebar or borders,
@@ -2331,7 +2906,11 @@ nsWindow::ApplyFullscreenGeometry(bool aFullScreen)
     mOriginalClientW = std::max<int32_t>(mBounds.width, 1);
     mOriginalClientH = std::max<int32_t>(mBounds.height, 1);
 
-    if (canReopenBase && mIsShown) {
+    if (mMuiWindow && canReopenBase && mIsShown) {
+      handledByReopen = true;
+      backBuffer = ApplyMUIFullscreenGeometry(true, &requestedWidth,
+                                              &requestedHeight);
+    } else if (canReopenBase && mIsShown) {
       const ULONG fsFlags =
         WFLG_BORDERLESS | WFLG_SIMPLE_REFRESH | WFLG_REPORTMOUSE | WFLG_RMBTRAP;
       struct Window* newWin = OpenWindowTags(
@@ -2365,19 +2944,30 @@ nsWindow::ApplyFullscreenGeometry(bool aFullScreen)
 
     if (!handledByReopen) {
       int32_t bar = ScreenTitlebarHeight(mScreen);
-      int32_t left = mWindow->BorderLeft;
-      int32_t top = bar + mWindow->BorderTop;
-      int32_t width = std::max<int32_t>(
-        mScreen->Width - mWindow->BorderLeft - mWindow->BorderRight, 0);
-      int32_t height = std::max<int32_t>(
-        mScreen->Height - bar - mWindow->BorderTop - mWindow->BorderBottom, 0);
+      const LayoutDeviceIntPoint offset = ClientOffset();
+      const int32_t frameW = (mMuiWindow && !mFullscreenBorderless)
+        ? std::max<int32_t>(mWindow->Width - mAreaWidth,
+                            mWindow->BorderLeft + mWindow->BorderRight)
+        : (mWindow->BorderLeft + mWindow->BorderRight);
+      const int32_t frameH = (mMuiWindow && !mFullscreenBorderless)
+        ? std::max<int32_t>(mWindow->Height - mAreaHeight,
+                            mWindow->BorderTop + mWindow->BorderBottom)
+        : (mWindow->BorderTop + mWindow->BorderBottom);
+      int32_t left = offset.x;
+      int32_t top = bar + offset.y;
+      int32_t width = std::max<int32_t>(mScreen->Width - frameW, 0);
+      int32_t height = std::max<int32_t>(mScreen->Height - bar - frameH, 0);
       requestedWidth = width;
       requestedHeight = height;
       rv = Resize(left, top, width, height, true);
     }
   } else {
-    if (canReopenBase && mFullscreenBorderless &&
-        mOriginalClientW > 0 && mOriginalClientH > 0) {
+    if (mMuiWindow && canReopenBase && mFullscreenBorderless) {
+      handledByReopen = true;
+      backBuffer = ApplyMUIFullscreenGeometry(false, &requestedWidth,
+                                              &requestedHeight);
+    } else if (canReopenBase && mFullscreenBorderless &&
+               mOriginalClientW > 0 && mOriginalClientH > 0) {
       const ULONG framedFlags =
         NativeFlagsForBorderStyle(mBorderStyle, mWindowType) & ~WFLG_ACTIVATE;
       const int32_t barH = ScreenTitlebarHeight(mScreen);
@@ -2484,6 +3074,17 @@ void
 nsWindow::SetSizeConstraints(const SizeConstraints& aConstraints)
 {
   nsBaseWidget::SetSizeConstraints(aConstraints);
+  if (mMuiArea && !mFullscreenBorderless) {
+    const int32_t defW = std::max<int32_t>(mBounds.width, 1);
+    const int32_t defH = std::max<int32_t>(mBounds.height, 1);
+    const int32_t minW = aConstraints.mMinSize.width > 0
+      ? std::min<int32_t>(aConstraints.mMinSize.width, defW)
+      : std::min<int32_t>(160, defW);
+    const int32_t minH = aConstraints.mMinSize.height > 0
+      ? std::min<int32_t>(aConstraints.mMinSize.height, defH)
+      : std::min<int32_t>(120, defH);
+    MorphOSMUI::SetAreaConstraints(mMuiArea, minW, minH, defW, defH);
+  }
   UpdateNativeSizeConstraints();
 }
 
@@ -2523,7 +3124,7 @@ nsWindow::ApplyNativeCursor(bool aForce)
 void
 nsWindow::UpdateNativeSizeConstraints()
 {
-  if (!mWindow) {
+  if (!mWindow || (mMuiWindow && !mFullscreenBorderless)) {
     return;
   }
 
@@ -2545,6 +3146,9 @@ nsWindow::Enable(bool aState)
 {
   RefPtr<nsWindow> kungFuDeathGrip(this);
   mEnabled = aState;
+  if (mMuiWindow && !mFullscreenBorderless) {
+    MorphOSMUI::SetWindowSleep(mMuiWindow, !aState);
+  }
   if (!aState) {
     mClickCount = 0;
     mPrev1DownCode = mPrev1DownQual = mPrev2DownCode = mPrev2DownQual = 0;
@@ -2562,9 +3166,17 @@ nsWindow::IsEnabled() const
 NS_IMETHODIMP
 nsWindow::SetFocus(bool aRaise)
 {
-  if (aRaise && mEnabled && !mIsDestroyed && mWindow &&
+  if (aRaise && mEnabled && !mIsDestroyed &&
       mWindowType != eWindowType_invisible) {
-    ActivateWindow(mWindow);
+    if (mMuiWindow && MorphOSMUI::IsIconified()) {
+      MorphOSMUI::SetIconified(false);
+    }
+    if (mWindow) {
+      if (mMuiWindow) {
+        WindowToFront(mWindow);
+      }
+      ActivateWindow(mWindow);
+    }
   }
   return NS_OK;
 }
@@ -2650,20 +3262,23 @@ nsWindow::Invalidate(const LayoutDeviceIntRect& aRect)
 NS_IMETHODIMP
 nsWindow::SetTitle(const nsAString& aTitle)
 {
-  // Intuition draws titles in the system charset, not UTF-8 ('?' for what
-  // that charset cannot show).  WA_Title at OpenWindow uses mTitle too.
+  // Intuition/MUI draw titles in the system charset, not UTF-8; normalize
+  // Unicode punctuation and strip control chars/newlines before adopting.
   nsAutoCString system;
-  NS_MorphOSUTF8ToSystem(NS_ConvertUTF16toUTF8(aTitle), system);
+  mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(aTitle, system);
+  system.ReplaceChar("\r\n", ' ');
   char* title = ToNewCString(system);
 
-  if (mWindow && !mFullscreenBorderless) {
+  if (mMuiWindow) {
+    MorphOSMUI::SetWindowTitle(mMuiWindow, title);
+  } else if (mWindow && !mFullscreenBorderless) {
     // Intuition does not copy the title: it keeps reading the old mTitle
     // until this call, and the new buffer until the next SetTitle().
     // Skip while borderless fullscreen (WA_Title is 0) so Intuition never
     // tries to draw a titlebar; mTitle is still updated for framed restore.
     SetWindowTitles(mWindow, reinterpret_cast<CONST_STRPTR>(title), nullptr);
   }
-  // Only now release the old buffer; Adopt keeps the pointer Intuition has.
+  // Only now release the old buffer; Adopt keeps the pointer MUI/Intuition has.
   mTitle.Adopt(title);
 
   return NS_OK;
@@ -2856,6 +3471,9 @@ nsWindow::ClientOffset() const
 {
   if (!mWindow) {
     return LayoutDeviceIntPoint(0, 0);
+  }
+  if (mMuiArea && !mFullscreenBorderless) {
+    return LayoutDeviceIntPoint(mAreaLeft, mAreaTop);
   }
   return LayoutDeviceIntPoint(mWindow->BorderLeft, mWindow->BorderTop);
 }
@@ -3526,6 +4144,20 @@ nsWindow::OverlayAttach(const IntRect& aDest)
 {
   const int32_t clientWidth = mBounds.width;
   const int32_t clientHeight = mBounds.height;
+  int32_t leftIndent = aDest.x;
+  int32_t topIndent = aDest.y;
+  int32_t rightIndent = clientWidth - 1 - aDest.XMost();
+  int32_t bottomIndent = clientHeight - 1 - aDest.YMost();
+  if (mMuiWindow && !mFullscreenBorderless && mWindow) {
+    // cgxvideo indents are relative to Intuition's inner border edges, while
+    // aDest is relative to BlueFoxArea's (mAreaLeft, mAreaTop).
+    leftIndent = (mAreaLeft - mWindow->BorderLeft) + aDest.x;
+    topIndent = (mAreaTop - mWindow->BorderTop) + aDest.y;
+    rightIndent = (mWindow->Width - mWindow->BorderRight) - 1 -
+                  (mAreaLeft + aDest.XMost());
+    bottomIndent = (mWindow->Height - mWindow->BorderBottom) - 1 -
+                   (mAreaTop + aDest.YMost());
+  }
   // The indents are ULONG.  A destination ending at the client edge gives -1
   // here, which would wrap to 4G and move the plane off screen; 0 is the
   // closest the tag can express.
@@ -3533,12 +4165,12 @@ nsWindow::OverlayAttach(const IntRect& aDest)
     return static_cast<IPTR>(aPixels > 0 ? aPixels : 0);
   };
   struct TagItem tags[] = {
-    {VOA_LeftIndent, indent(aDest.x)},
-    {VOA_TopIndent, indent(aDest.y)},
+    {VOA_LeftIndent, indent(leftIndent)},
+    {VOA_TopIndent, indent(topIndent)},
     // OWB and SDL both subtract one from the right and bottom indents; without
     // it the last column and row of the destination stay key colour.
-    {VOA_RightIndent, indent(clientWidth - 1 - aDest.XMost())},
-    {VOA_BottomIndent, indent(clientHeight - 1 - aDest.YMost())},
+    {VOA_RightIndent, indent(rightIndent)},
+    {VOA_BottomIndent, indent(bottomIndent)},
     {VOA_ColorKeyFill, FALSE},
     {TAG_DONE, 0}
   };
@@ -4644,9 +5276,121 @@ nsWindow::BlitRegionLocked(const LayoutDeviceIntRegion& aRegion,
 }
 
 void
+nsWindow::BlitRegionToMUI(struct RastPort* aRastPort,
+                          int32_t aOffsetX, int32_t aOffsetY,
+                          int32_t aAreaWidth, int32_t aAreaHeight,
+                          const LayoutDeviceIntRegion& aRegion,
+                          bool aNeedsUpload)
+{
+  if (!mWindow || !aRastPort || !mSurface.IsValid() ||
+      aAreaWidth <= 0 || aAreaHeight <= 0) {
+    return;
+  }
+
+  AutoPaintWall present(sPresentWall);
+
+  const bool needsUpload = aNeedsUpload || !mNativeSnapshotCurrent ||
+    mSurface.IsLocked();
+  bool uploadedFullImage = false;
+  bool failed = false;
+  if (needsUpload) {
+    InvalidateNativeSnapshot();
+  }
+  const uint64_t snapshotGeneration = mNativeSnapshotGeneration;
+
+  const bool excludeKey = needsUpload && mOverlayAttached &&
+    mOverlayKeyOnNative && OverlayExcludeKey() && mOverlayExcludeKey;
+  const LayoutDeviceIntRect keyRect =
+    LayoutDeviceIntRect::FromUnknownRect(mOverlayDest);
+  LayoutDeviceIntRegion upload;
+  if (excludeKey) {
+    upload = aRegion;
+    upload.Sub(upload, keyRect);
+  }
+  const LayoutDeviceIntRegion& uploadRegion = excludeKey ? upload : aRegion;
+
+  const int32_t maxW = std::min<int32_t>(aAreaWidth, mSurface.Width());
+  const int32_t maxH = std::min<int32_t>(aAreaHeight, mSurface.Height());
+  const LayoutDeviceIntRect clipBounds(0, 0, maxW, maxH);
+
+  if (needsUpload) {
+    if (mNativeSnapshotGeneration != snapshotGeneration) {
+      InvalidateNativeSnapshot();
+      mOverlayLive = false;
+      return;
+    }
+    AutoTArray<IntRect, 8> dirtyRects;
+    for (auto iter = uploadRegion.RectIter(); !iter.Done(); iter.Next()) {
+      const LayoutDeviceIntRect rect = iter.Get().Intersect(clipBounds);
+      if (rect.IsEmpty()) {
+        continue;
+      }
+      if (PaintWallEnabled()) {
+        PaintWallDamage(rect.width, rect.height);
+      }
+      dirtyRects.AppendElement(rect.ToUnknownRect());
+      if (rect.x == 0 && rect.y == 0 && rect.width == mSurface.Width() &&
+          rect.height == mSurface.Height()) {
+        uploadedFullImage = true;
+      }
+    }
+    if (!dirtyRects.IsEmpty()) {
+      bool uploaded;
+      {
+        AutoPaintWall uploadWall(sUploadWall);
+        uploaded = mSurface.UploadRects(dirtyRects.Elements(),
+                                        dirtyRects.Length());
+      }
+      if (!uploaded) {
+        failed = true;
+        MorphOSTrace("blit-mui: dirty upload failed");
+      }
+    }
+  }
+
+  const LayoutDeviceIntRegion& blitRegion = excludeKey ? uploadRegion : aRegion;
+  for (auto iter = blitRegion.RectIter(); !failed && !iter.Done(); iter.Next()) {
+    if (mNativeSnapshotGeneration != snapshotGeneration) {
+      InvalidateNativeSnapshot();
+      mOverlayLive = false;
+      return;
+    }
+    const LayoutDeviceIntRect rect = iter.Get().Intersect(clipBounds);
+    if (rect.IsEmpty()) {
+      continue;
+    }
+    struct BitMap* bitmap = mSurface.BitMap();
+    {
+      AutoPaintWall blit(sBlitWall);
+      BltBitMapRastPort(bitmap, rect.x, rect.y, aRastPort,
+                        aOffsetX + rect.x, aOffsetY + rect.y,
+                        rect.width, rect.height, 0xC0);
+    }
+  }
+
+  if (needsUpload) {
+    mNativeSnapshotCurrent = !mOverlayAttached && uploadedFullImage && !failed &&
+      mNativeSnapshotGeneration == snapshotGeneration;
+  }
+  if (failed) {
+    mOverlayKeyOnNative = false;
+    mOverlayLive = false;
+  } else if (needsUpload && mOverlayAttached && aRegion.Contains(keyRect)) {
+    mOverlayKeyOnNative = true;
+  }
+}
+
+void
 nsWindow::BlitRegion(const LayoutDeviceIntRegion& aRegion)
 {
   if (!mWindow || aRegion.IsEmpty() || !mSurface.IsValid()) {
+    return;
+  }
+
+  if (mMuiArea && !mFullscreenBorderless) {
+    mPendingBlitRegion.Or(mPendingBlitRegion, aRegion);
+    mHasPendingBlit = true;
+    MorphOSMUI::RedrawArea(mMuiArea, false);
     return;
   }
 
@@ -4655,6 +5399,373 @@ nsWindow::BlitRegion(const LayoutDeviceIntRegion& aRegion)
    * would make an ordinary frame's blit silently disappear.  The refresh
    * handler calls BlitRegionLocked() itself, inside its own pair. */
   BlitRegionLocked(aRegion);
+}
+
+void
+nsWindow::OnMUIShow(struct Window* aWindow, struct Screen* aScreen,
+                    int32_t aLeft, int32_t aTop,
+                    int32_t aWidth, int32_t aHeight)
+{
+  if (mIsDestroyed || mFullscreenBorderless) {
+    return;
+  }
+
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+  const bool screenChanged = (mScreen != aScreen);
+  const int32_t oldW = mBounds.width;
+  const int32_t oldH = mBounds.height;
+
+  mWindow = aWindow;
+  mScreen = aScreen;
+  mIsShown = true;
+  mAreaLeft = aLeft;
+  mAreaTop = aTop;
+  mAreaWidth = std::max<int32_t>(aWidth, 0);
+  mAreaHeight = std::max<int32_t>(aHeight, 0);
+
+  if (mWindow) {
+    mBounds.SetRect(mWindow->LeftEdge + mAreaLeft,
+                    mWindow->TopEdge + mAreaTop,
+                    mAreaWidth, mAreaHeight);
+  }
+
+  if (screenChanged || !mSurface.IsValid()) {
+    mOverlayProbed = false;
+    mOverlayUnavailable = false;
+  }
+
+  if (aScreen) {
+    nsScreenManagerMorphOS::RefreshScreens(aScreen);
+  }
+
+  if (screenChanged) {
+    InvalidateNativeSnapshot();
+    OverlayDetach(true);
+    if (mLayerManager) {
+      mLayerManager->Destroy();
+      mLayerManager = nullptr;
+    }
+    mSurface.Free();
+    mAlphaSurface.Free();
+  }
+
+  ReallocateSurface();
+  ApplyNativeCursor(true);
+
+  if (mBounds.width != oldW || mBounds.height != oldH) {
+    mDirtyRegion.SetEmpty();
+    mPendingShowResized = true;
+  }
+  mPendingShowNotify = true;
+}
+
+void
+nsWindow::OnMUIShowNotify()
+{
+  if (mIsDestroyed || mFullscreenBorderless || !mWindow || !mPendingShowNotify) {
+    mPendingShowNotify = false;
+    mPendingShowResized = false;
+    return;
+  }
+
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+  const bool resized = mPendingShowResized;
+  mPendingShowNotify = false;
+  mPendingShowResized = false;
+  mIsShown = true;
+
+  // Ensure Gecko leaves minimized state before repainting so tabbrowser
+  // reactivates docShellIsActive before the full-window Invalidate() runs.
+  if (mMuiIconified || mSizeMode == nsSizeMode_Minimized) {
+    mMuiIconified = false;
+    mSizeMode = (mSizeModeBeforeMinimize == nsSizeMode_Maximized)
+      ? nsSizeMode_Maximized : nsSizeMode_Normal;
+    if (!mIsDestroyed && mWidgetListener) {
+      mWidgetListener->SizeModeChanged(mSizeMode);
+    }
+  }
+
+  if (!mIsDestroyed && !mSurface.IsValid()) {
+    ReallocateSurface();
+  }
+  if (!mIsDestroyed && resized) {
+    NotifyWindowResized(mBounds.width, mBounds.height);
+  }
+  if (!mIsDestroyed && mBounds.width > 0 && mBounds.height > 0) {
+    Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+  }
+}
+
+void
+nsWindow::OnMUIHide()
+{
+  // Fullscreen borderless swap hides mMuiWindow after setting
+  // mFullscreenBorderless; leave the live fullscreen window/surface intact.
+  if (mFullscreenBorderless) {
+    return;
+  }
+
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+
+  // Roll up non-MUI Intuition popups while mWindow/mScreen are still valid so
+  // no visitor popups strand an Ambient/public screen close or Jump-to-Screen.
+  if (!mIsDestroyed) {
+    UpdateMouseInside(false, mLastMousePoint);
+    CheckForRollup(LayoutDeviceIntPoint(0, 0), true);
+  }
+
+  InvalidateNativeSnapshot();
+  OverlayDetach(true);
+  if (mLayerManager) {
+    mLayerManager->Destroy();
+    mLayerManager = nullptr;
+  }
+  mOverlayProbed = false;
+  mOverlayUnavailable = false;
+  mSurface.Free();
+  mAlphaSurface.Free();
+  mDirtyRegion.SetEmpty();
+  mPendingBlitRegion.SetEmpty();
+  mHasPendingBlit = false;
+  mPendingShowNotify = false;
+  mPendingShowResized = false;
+  mWindow = nullptr;
+  mScreen = nullptr;
+}
+
+void
+nsWindow::OnMUIResized(int32_t aLeft, int32_t aTop,
+                       int32_t aWidth, int32_t aHeight)
+{
+  if (mIsDestroyed || !mWindow || mFullscreenBorderless) {
+    return;
+  }
+
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+  mAreaLeft = aLeft;
+  mAreaTop = aTop;
+  mAreaWidth = std::max<int32_t>(aWidth, 0);
+  mAreaHeight = std::max<int32_t>(aHeight, 0);
+
+  mPendingMaximize = false;
+  UpdateSizeModeFromNative();
+
+  const int32_t x = mWindow->LeftEdge + mAreaLeft;
+  const int32_t y = mWindow->TopEdge + mAreaTop;
+  const bool sizeChanged = (mAreaWidth != mBounds.width ||
+                            mAreaHeight != mBounds.height);
+  const bool posChanged = (x != mBounds.x || y != mBounds.y);
+
+  mBounds.SetRect(x, y, mAreaWidth, mAreaHeight);
+  if (mWindowType == eWindowType_toplevel && mSizeMode == nsSizeMode_Normal &&
+      !mHasFullscreenGeometry && !mMuiIconified) {
+    mNormalBounds = mBounds;
+    mHasNormalBounds = true;
+  }
+
+  if (posChanged && mWidgetListener) {
+    mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
+  }
+
+  if (sizeChanged && !mIsDestroyed) {
+    ReallocateSurface();
+    mDirtyRegion.SetEmpty();
+    NotifyWindowResized(mAreaWidth, mAreaHeight);
+    if (!mIsDestroyed && mAreaWidth > 0 && mAreaHeight > 0) {
+      Invalidate(LayoutDeviceIntRect(0, 0, mAreaWidth, mAreaHeight));
+    }
+  }
+}
+
+void
+nsWindow::OnMUIChangeWindow(int32_t aLeft, int32_t aTop,
+                            int32_t aWidth, int32_t aHeight)
+{
+  if (mIsDestroyed || !mWindow || mFullscreenBorderless) {
+    return;
+  }
+
+  if (aWidth != mBounds.width || aHeight != mBounds.height ||
+      aLeft != mAreaLeft || aTop != mAreaTop) {
+    OnMUIResized(aLeft, aTop, aWidth, aHeight);
+    return;
+  }
+
+  UpdateSizeModeFromNative();
+  const int32_t x = mWindow->LeftEdge + mAreaLeft;
+  const int32_t y = mWindow->TopEdge + mAreaTop;
+  if (!mIsDestroyed && (x != mBounds.x || y != mBounds.y)) {
+    mBounds.x = x;
+    mBounds.y = y;
+    if (mWindowType == eWindowType_toplevel && mSizeMode == nsSizeMode_Normal &&
+        !mHasFullscreenGeometry && !mMuiIconified) {
+      mNormalBounds = mBounds;
+      mHasNormalBounds = true;
+    }
+    if (mWidgetListener) {
+      mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
+    }
+  }
+}
+
+void
+nsWindow::OnMUIDraw(struct RastPort* aRastPort,
+                    int32_t aLeft, int32_t aTop,
+                    int32_t aWidth, int32_t aHeight,
+                    bool aFullObject)
+{
+  if (mIsDestroyed || !mWindow || mFullscreenBorderless ||
+      !mSurface.IsValid() || !aRastPort) {
+    mHasPendingBlit = false;
+    mPendingBlitRegion.SetEmpty();
+    return;
+  }
+
+  LayoutDeviceIntRegion region;
+  bool needsUpload = false;
+  if (!aFullObject && mHasPendingBlit) {
+    region = mPendingBlitRegion;
+    mPendingBlitRegion.SetEmpty();
+    mHasPendingBlit = false;
+    needsUpload = true;
+  } else {
+    mPendingBlitRegion.SetEmpty();
+    mHasPendingBlit = false;
+    region = LayoutDeviceIntRegion(
+      LayoutDeviceIntRect(0, 0, mSurface.Width(), mSurface.Height()));
+    needsUpload = !mNativeSnapshotCurrent;
+  }
+
+  if (region.IsEmpty()) {
+    return;
+  }
+
+  BlitRegionToMUI(aRastPort, aLeft, aTop, aWidth, aHeight, region, needsUpload);
+}
+
+void
+nsWindow::OnMUICloseRequest()
+{
+  if (mIsDestroyed || !mEnabled || mWindowType == eWindowType_invisible) {
+    return;
+  }
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+  if (mWidgetListener) {
+    mWidgetListener->RequestWindowClose(this);
+  }
+}
+
+void
+nsWindow::OnMUIActivate(bool aActive)
+{
+  if (mIsDestroyed || mFullscreenBorderless) {
+    return;
+  }
+
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+  if (!mEnabled) {
+    if (aActive) {
+      for (nsWindow* window = sWindowList; window; window = window->mNextWindow) {
+        if (!window->mIsModal || !window->mEnabled || !window->mWindow ||
+            !window->mIsShown || window->mIsDestroyed) {
+          continue;
+        }
+        for (nsIWidget* parent = window->GetParent(); parent;
+             parent = parent->GetParent()) {
+          if (parent == this) {
+            WindowToFront(window->mWindow);
+            ActivateWindow(window->mWindow);
+            return;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (aActive) {
+    if (mWidgetListener) {
+      mWidgetListener->WindowActivated();
+    }
+    if (!mIsDestroyed && mEnabled) {
+      CheckPointerInside();
+    }
+  } else {
+    UpdateMouseInside(false, mLastMousePoint);
+    if (!mIsDestroyed && mWindow) {
+      CheckForRollup(LayoutDeviceIntPoint(0, 0), true);
+    }
+    if (!mIsDestroyed && mWidgetListener) {
+      mWidgetListener->WindowDeactivated();
+    }
+  }
+}
+
+/* static */ void
+nsWindow::OnMUIIconifiedChanged(bool aIconified)
+{
+  AutoTArray<RefPtr<nsWindow>, 4> windows;
+  for (nsWindow* win = sWindowList; win; win = win->mNextWindow) {
+    if (!win->mIsDestroyed && win->mMuiWindow &&
+        win->mWindowType == eWindowType_toplevel) {
+      windows.AppendElement(win);
+    }
+  }
+
+  for (size_t i = 0; i < windows.Length(); ++i) {
+    RefPtr<nsWindow> win = windows[i];
+    if (win->mIsDestroyed) {
+      continue;
+    }
+    if (aIconified) {
+      if (win->mMuiIconified && win->mSizeMode == nsSizeMode_Minimized) {
+        continue;
+      }
+      if (win->mFullscreenBorderless) {
+        win->MakeFullScreen(false);
+        if (win->mIsDestroyed) {
+          continue;
+        }
+      }
+      if (win->mSizeMode != nsSizeMode_Minimized) {
+        win->mSizeModeBeforeMinimize = win->mSizeMode;
+      }
+      win->mSizeMode = nsSizeMode_Minimized;
+      win->mMuiIconified = true;
+      win->UpdateMouseInside(false, win->mLastMousePoint);
+      win->CheckForRollup(LayoutDeviceIntPoint(0, 0), true);
+      if (!win->mIsDestroyed && win->mWidgetListener) {
+        win->mWidgetListener->SizeModeChanged(nsSizeMode_Minimized);
+      }
+    } else {
+      const bool wasMinimized =
+        win->mMuiIconified || (win->mSizeMode == nsSizeMode_Minimized);
+      win->mIsShown = true;
+      win->mMuiIconified = false;
+      if (wasMinimized) {
+        win->mSizeMode = (win->mSizeModeBeforeMinimize == nsSizeMode_Maximized)
+          ? nsSizeMode_Maximized : nsSizeMode_Normal;
+      }
+      if (!win->mSurface.IsValid() && win->mWindow && win->mScreen) {
+        win->ReallocateSurface();
+      }
+      if (win->mWindow) {
+        if (win->mWindow->WScreen) {
+          ScreenToFront(win->mWindow->WScreen);
+        }
+        WindowToFront(win->mWindow);
+        ActivateWindow(win->mWindow);
+      }
+      if (wasMinimized && !win->mIsDestroyed && win->mWidgetListener) {
+        win->mWidgetListener->SizeModeChanged(win->mSizeMode);
+      }
+      if (!win->mIsDestroyed && win->mBounds.width > 0 &&
+          win->mBounds.height > 0) {
+        win->Invalidate(
+          LayoutDeviceIntRect(0, 0, win->mBounds.width, win->mBounds.height));
+      }
+    }
+  }
 }
 
 void

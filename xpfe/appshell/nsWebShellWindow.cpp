@@ -73,7 +73,12 @@
 
 #include "nsPIWindowRoot.h"
 
-#if defined(XP_MACOSX) || defined(MOZ_WIDGET_GTK)
+#if defined(XP_MACOSX) || defined(MOZ_WIDGET_GTK) || defined(XP_MORPHOS)
+#include "nsCycleCollectionParticipant.h"
+#include "nsGkAtoms.h"
+#include "nsIDOMEvent.h"
+#include "nsIDOMEventListener.h"
+#include "nsIDOMEventTarget.h"
 #include "nsINativeMenuService.h"
 #define USE_NATIVE_MENUS
 #endif
@@ -489,28 +494,142 @@ nsWebShellWindow::WindowDeactivated()
 }
 
 #ifdef USE_NATIVE_MENUS
-static void LoadNativeMenus(nsIDOMDocument *aDOMDoc, nsIWidget *aParentWindow)
+static void LoadNativeMenus(nsIDOMDocument *aDOMDoc,
+                            nsIWidget *aParentWindow,
+                            bool aAllowDefer = true);
+
+namespace {
+
+// XUL chrome documents (notably browser.xul) may fire STATE_TRANSFERRING and
+// even STATE_STOP before XUL prototype walking / overlay merging inserts
+// <menubar id="main-menubar">. Attach a one-shot DOMContentLoaded/load
+// listener when <menubar> is not yet present so native menus attach reliably
+// regardless of CPU speed.
+class DeferredNativeMenuLoader final : public nsIDOMEventListener
+{
+public:
+  DeferredNativeMenuLoader(nsIDOMDocument* aDOMDoc, nsIWidget* aParentWindow)
+    : mDOMDoc(aDOMDoc)
+    , mParentWindow(aParentWindow)
+    , mFired(false)
+  {}
+
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTION_CLASS(DeferredNativeMenuLoader)
+
+  NS_IMETHOD HandleEvent(nsIDOMEvent* aEvent) override
+  {
+    RefPtr<DeferredNativeMenuLoader> kungFuDeathGrip(this);
+    if (mFired) {
+      return NS_OK;
+    }
+    mFired = true;
+
+    nsAutoString eventType;
+    if (aEvent) {
+      aEvent->GetType(eventType);
+    }
+
+    nsCOMPtr<nsIDOMDocument> domDoc = mDOMDoc;
+    nsCOMPtr<nsIWidget> parentWindow = mParentWindow;
+    Detach();
+    if (!eventType.EqualsLiteral("unload") && domDoc && parentWindow) {
+      LoadNativeMenus(domDoc, parentWindow, false);
+    }
+    return NS_OK;
+  }
+
+  void Attach()
+  {
+    if (nsCOMPtr<nsIDOMEventTarget> docTarget = do_QueryInterface(mDOMDoc)) {
+      docTarget->AddEventListener(NS_LITERAL_STRING("DOMContentLoaded"),
+                                  this, false);
+    }
+    if (nsCOMPtr<nsIDocument> doc = do_QueryInterface(mDOMDoc)) {
+      if (nsCOMPtr<nsIDOMEventTarget> winTarget =
+            do_QueryInterface(doc->GetWindow())) {
+        mWindowTarget = winTarget;
+        winTarget->AddEventListener(NS_LITERAL_STRING("load"), this, false);
+        winTarget->AddEventListener(NS_LITERAL_STRING("unload"), this, false);
+      }
+    }
+  }
+
+  void Detach()
+  {
+    if (nsCOMPtr<nsIDOMEventTarget> docTarget = do_QueryInterface(mDOMDoc)) {
+      docTarget->RemoveEventListener(NS_LITERAL_STRING("DOMContentLoaded"),
+                                     this, false);
+    }
+    if (mWindowTarget) {
+      mWindowTarget->RemoveEventListener(NS_LITERAL_STRING("load"),
+                                         this, false);
+      mWindowTarget->RemoveEventListener(NS_LITERAL_STRING("unload"),
+                                         this, false);
+    }
+    mDOMDoc = nullptr;
+    mWindowTarget = nullptr;
+    mParentWindow = nullptr;
+  }
+
+private:
+  ~DeferredNativeMenuLoader() = default;
+
+  nsCOMPtr<nsIDOMDocument> mDOMDoc;
+  nsCOMPtr<nsIDOMEventTarget> mWindowTarget;
+  nsCOMPtr<nsIWidget> mParentWindow;
+  bool mFired;
+};
+
+NS_IMPL_CYCLE_COLLECTION(DeferredNativeMenuLoader, mDOMDoc, mWindowTarget)
+NS_IMPL_CYCLE_COLLECTING_ADDREF(DeferredNativeMenuLoader)
+NS_IMPL_CYCLE_COLLECTING_RELEASE(DeferredNativeMenuLoader)
+NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(DeferredNativeMenuLoader)
+  NS_INTERFACE_MAP_ENTRY(nsIDOMEventListener)
+  NS_INTERFACE_MAP_ENTRY(nsISupports)
+NS_INTERFACE_MAP_END
+
+} // namespace
+
+// Direct non-caching walk so calling LoadNativeMenus during early XUL parsing
+// never creates a stale empty nsContentList cache entry on nsXULDocument.
+static nsIContent*
+FindFirstXULMenuBar(nsINode* aRoot)
+{
+  if (!aRoot) {
+    return nullptr;
+  }
+  for (nsIContent* node = aRoot->GetFirstChild(); node;
+       node = node->GetNextNode(aRoot)) {
+    if (node->IsXULElement(nsGkAtoms::menubar)) {
+      return node;
+    }
+  }
+  return nullptr;
+}
+
+static void LoadNativeMenus(nsIDOMDocument *aDOMDoc,
+                            nsIWidget *aParentWindow,
+                            bool aAllowDefer)
 {
   nsCOMPtr<nsINativeMenuService> nms = do_GetService("@mozilla.org/widget/nativemenuservice;1");
   if (!nms) {
     return;
   }
 
-  // Find the menubar tag (if there is more than one, we ignore all but
-  // the first).
-  nsCOMPtr<nsIDOMNodeList> menubarElements;
-  aDOMDoc->GetElementsByTagNameNS(NS_LITERAL_STRING("http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"),
-                                  NS_LITERAL_STRING("menubar"),
-                                  getter_AddRefs(menubarElements));
+  nsCOMPtr<nsIDocument> doc(do_QueryInterface(aDOMDoc));
+  nsCOMPtr<nsIContent> menubarContent =
+    doc ? FindFirstXULMenuBar(doc->GetRootElement()) : nullptr;
 
-  nsCOMPtr<nsIDOMNode> menubarNode;
-  if (menubarElements)
-    menubarElements->Item(0, getter_AddRefs(menubarNode));
-
-  if (menubarNode) {
-    nsCOMPtr<nsIContent> menubarContent(do_QueryInterface(menubarNode));
+  if (menubarContent) {
     nms->CreateNativeMenuBar(aParentWindow, menubarContent);
   } else {
+    if (aAllowDefer && doc &&
+        doc->GetReadyStateEnum() != nsIDocument::READYSTATE_COMPLETE) {
+      RefPtr<DeferredNativeMenuLoader> loader =
+        new DeferredNativeMenuLoader(aDOMDoc, aParentWindow);
+      loader->Attach();
+    }
     nms->CreateNativeMenuBar(aParentWindow, nullptr);
   }
 }
@@ -641,6 +760,17 @@ nsWebShellWindow::OnStateChange(nsIWebProgress *aProgress,
   // complete intrinsic sizing and centering now that the document is loaded.
   if (mChromeLoaded) {
     mChromeNetworkLoaded = true;
+#ifdef USE_NATIVE_MENUS
+    // At document-start the XUL <menubar> was not parsed yet; now that the
+    // chrome document and its overlays are loaded, attach native menus.
+    nsCOMPtr<nsIContentViewer> cv;
+    mDocShell->GetContentViewer(getter_AddRefs(cv));
+    if (cv) {
+      nsCOMPtr<nsIDOMDocument> menubarDOMDoc(do_QueryInterface(cv->GetDocument()));
+      if (menubarDOMDoc)
+        LoadNativeMenus(menubarDOMDoc, mWindow, false);
+    }
+#endif // USE_NATIVE_MENUS
     FinishChromeLoad();
     return NS_OK;
   }
@@ -650,6 +780,8 @@ nsWebShellWindow::OnStateChange(nsIWebProgress *aProgress,
     mChromeNetworkLoaded = true;
   }
   mLockedUntilChromeLoad = false;
+
+  OnChromeLoaded();
 
 #ifdef USE_NATIVE_MENUS
   ///////////////////////////////
@@ -664,7 +796,6 @@ nsWebShellWindow::OnStateChange(nsIWebProgress *aProgress,
   }
 #endif // USE_NATIVE_MENUS
 
-  OnChromeLoaded();
   LoadContentAreas();
 
   return NS_OK;

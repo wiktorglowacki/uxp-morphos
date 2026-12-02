@@ -53,11 +53,15 @@ private:
   void ReleaseResources();
   static void ReleaseResourcesAtExit();
   bool DrainWakePort();
+  bool DrainMUI(uint32_t aReceivedSignals);
   bool DrainIDCMPPort();
   bool DrainScreenNotifyPort();
   bool DrainWorkbenchPort();
   bool DrainRemotePort();
   bool DrainARexxPort();
+  static void OnMUIQuit();
+  static void OnMUIIconifiedChanged(bool aIconified);
+  static void OnMUISignalsInvalidated();
   bool HandleRemoteOpenURL(const nsACString& aURL, bool aNewWindow);
   void HandleRemoteShow();
   void HandleRemoteQuit();
@@ -74,6 +78,7 @@ private:
   char mRemotePortName[32];
   char mARexxPortName[32];
   uint32_t mSignalMask;
+  uint32_t mMuiSignals;
 
   // screennotify.library clients: public-screen close/open events (a Screen
   // Prefs mode change closes and reopens the Workbench screen) arrive here

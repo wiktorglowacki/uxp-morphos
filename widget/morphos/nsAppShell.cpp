@@ -5,6 +5,7 @@
 
 #include "nsAppShell.h"
 
+#include "MorphOSMUI.h"
 #include "mozilla/MathAlgorithms.h"
 #include "mozilla/Unused.h"
 #include "nsCDefaultURIFixup.h"
@@ -68,6 +69,7 @@ nsAppShell::nsAppShell()
   , mRemotePort(nullptr)
   , mARexxPort(nullptr)
   , mSignalMask(0)
+  , mMuiSignals(0)
   , mScreenNotifyBase(nullptr)
   , mScreenNotifyPort(nullptr)
   , mPubScreenClient(nullptr)
@@ -143,6 +145,9 @@ nsAppShell::ReleaseResources()
   // Close any remaining native windows, AppIcons, AppWindows, overlays, and
   // GPU surfaces first so nothing references our ports or tinygl.library.
   nsWindow::CloseAllAtExit();
+
+  mozilla::widget::MorphOSMUI::Shutdown();
+  mMuiSignals = 0;
 
   WakeLockListenerMorphOS::Shutdown();
 
@@ -316,23 +321,33 @@ nsAppShell::Init()
     }
   }
 
-  if (struct MsgPort* candidate = CreateMsgPort()) {
-    memcpy(mARexxPortName, "BLUEFOX.1", 10);
-    Forbid();
-    for (int idx = 1; idx <= 9; ++idx) {
-      mARexxPortName[8] = static_cast<char>('0' + idx);
-      if (!FindPort(reinterpret_cast<CONST_STRPTR>(mARexxPortName))) {
-        candidate->mp_Node.ln_Name = mARexxPortName;
-        candidate->mp_Node.ln_Pri = 0;
-        AddPort(candidate);
-        mARexxPort = candidate;
-        candidate = nullptr;
-        break;
+  mozilla::widget::MorphOSMUIEventCallbacks muiCallbacks;
+  muiCallbacks.onQuit = &nsAppShell::OnMUIQuit;
+  muiCallbacks.onIconifiedChanged = &nsAppShell::OnMUIIconifiedChanged;
+  muiCallbacks.onSignalsInvalidated = &nsAppShell::OnMUISignalsInvalidated;
+  mozilla::widget::MorphOSMUI::Init(muiCallbacks);
+
+  // When MUI is active it owns the BLUEFOX.1 (or BLUEFOX.2...) ARexx port;
+  // only create a manual fallback port when MUI is disabled or unavailable.
+  if (!mozilla::widget::MorphOSMUI::IsActive()) {
+    if (struct MsgPort* candidate = CreateMsgPort()) {
+      memcpy(mARexxPortName, "BLUEFOX.1", 10);
+      Forbid();
+      for (int idx = 1; idx <= 9; ++idx) {
+        mARexxPortName[8] = static_cast<char>('0' + idx);
+        if (!FindPort(reinterpret_cast<CONST_STRPTR>(mARexxPortName))) {
+          candidate->mp_Node.ln_Name = mARexxPortName;
+          candidate->mp_Node.ln_Pri = 0;
+          AddPort(candidate);
+          mARexxPort = candidate;
+          candidate = nullptr;
+          break;
+        }
       }
-    }
-    Permit();
-    if (candidate) {
-      DeleteMsgPort(candidate);
+      Permit();
+      if (candidate) {
+        DeleteMsgPort(candidate);
+      }
     }
   }
 
@@ -412,6 +427,7 @@ bool
 nsAppShell::ProcessNextNativeEvent(bool aMayWait)
 {
   bool handled = false;
+  ULONG muiReceived = 0;
 
   for (;;) {
     // GetMsg() does not clear a port's signal bit; only Wait() and SetSignal()
@@ -422,7 +438,8 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
     // appshell-wake storm.  Clearing the bits here cannot lose a message:
     // whatever was queued before the drain is still in the port list and
     // GetMsg() finds it, and whatever is queued after the drain sets its bit,
-    // which unblocks the Wait() below.
+    // which unblocks the Wait() below.  Never clear mMuiSignals here: MUI owns
+    // those signal bits.
     ULONG pending = SetSignal(0, mSignalMask | SIGBREAKF_CTRL_C);
     if (pending & SIGBREAKF_CTRL_C) {
       HandleBreakQuit();
@@ -435,6 +452,14 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
       NativeEventCallback();
       handled = true;
     }
+
+    if (mMuiSignals) {
+      muiReceived |= SetSignal(0, mMuiSignals) & mMuiSignals;
+    }
+    if (DrainMUI(muiReceived)) {
+      handled = true;
+    }
+    muiReceived = 0;
 
     if (DrainIDCMPPort()) {
       ++mIdcmpCount;
@@ -461,9 +486,10 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
       break;
     }
 
-    // Both ports are empty.  Any PutMsg() after this point sets its port's
+    // All ports are empty.  Any PutMsg() after this point sets its port's
     // signal bit, so it cannot be missed.
-    ULONG received = Wait(mSignalMask | SIGBREAKF_CTRL_C);
+    ULONG received = Wait(mSignalMask | mMuiSignals | SIGBREAKF_CTRL_C);
+    muiReceived = received & mMuiSignals;
     if (received & SIGBREAKF_CTRL_C) {
       HandleBreakQuit();
       handled = true;
@@ -478,6 +504,93 @@ nsAppShell::ProcessNextNativeEvent(bool aMayWait)
   }
 
   TraceRates();
+
+  return handled;
+}
+
+/* static */ void
+nsAppShell::OnMUIQuit()
+{
+  if (sInstance) {
+    sInstance->HandleRemoteQuit();
+  }
+}
+
+/* static */ void
+nsAppShell::OnMUIIconifiedChanged(bool aIconified)
+{
+  nsWindow::OnMUIIconifiedChanged(aIconified);
+}
+
+/* static */ void
+nsAppShell::OnMUISignalsInvalidated()
+{
+  if (sInstance) {
+    sInstance->mMuiSignals = 0;
+  }
+}
+
+bool
+nsAppShell::DrainMUI(uint32_t aReceivedSignals)
+{
+  if (!mozilla::widget::MorphOSMUI::IsActive()) {
+    mMuiSignals = 0;
+    return false;
+  }
+
+  RefPtr<nsAppShell> self(this);
+  const bool wasStale =
+    (mMuiSignals == 0) || mozilla::widget::MorphOSMUI::AreSignalsStale();
+  uint32_t sigs = wasStale ? 0 : aReceivedSignals;
+  bool handled = mozilla::widget::MorphOSMUI::Pump(&sigs);
+  mMuiSignals = sigs;
+
+  // When MUI's signal mask was just refreshed (after window open/uniconify),
+  // immediately drain any pending signals on the new mask (such as initial
+  // window reveal / IDCMP_REFRESHWINDOW / active notifications).
+  if (wasStale && mMuiSignals) {
+    uint32_t ready = SetSignal(0, mMuiSignals) & mMuiSignals;
+    if (ready) {
+      uint32_t nextSigs = ready;
+      if (mozilla::widget::MorphOSMUI::Pump(&nextSigs)) {
+        handled = true;
+      }
+      mMuiSignals = nextSigs;
+    }
+  }
+
+  nsTArray<mozilla::widget::MorphOSMUIRexxCommand> rexxCmds;
+  mozilla::widget::MorphOSMUI::TakePendingRexxCommands(rexxCmds);
+  for (size_t i = 0; i < rexxCmds.Length(); ++i) {
+    handled = true;
+    if (rexxCmds[i].kind == mozilla::widget::MorphOSMUIRexxCommand::Kind::OpenURL) {
+      HandleRemoteOpenURL(rexxCmds[i].url, rexxCmds[i].newWindow);
+    } else {
+      HandleRemoteShow();
+    }
+  }
+
+  // ARexx commands like SHOW / OPENURL can uniconify or open MUI windows,
+  // changing MUI's signal mask and queuing Iconified=FALSE / ShowNotify.
+  // Re-pump immediately so mMuiSignals and Gecko state stay in sync before
+  // PaintDirtyWindows() and Wait().
+  if (!rexxCmds.IsEmpty() || mozilla::widget::MorphOSMUI::AreSignalsStale()) {
+    uint32_t refreshSigs = 0;
+    if (mozilla::widget::MorphOSMUI::Pump(&refreshSigs)) {
+      handled = true;
+    }
+    mMuiSignals = refreshSigs;
+    if (mMuiSignals) {
+      uint32_t ready = SetSignal(0, mMuiSignals) & mMuiSignals;
+      if (ready) {
+        uint32_t nextSigs = ready;
+        if (mozilla::widget::MorphOSMUI::Pump(&nextSigs)) {
+          handled = true;
+        }
+        mMuiSignals = nextSigs;
+      }
+    }
+  }
 
   return handled;
 }
@@ -706,6 +819,9 @@ BringDOMWindowToFront(mozIDOMWindowProxy* aWin)
   if (!widget) {
     return;
   }
+  if (mozilla::widget::MorphOSMUI::IsIconified()) {
+    mozilla::widget::MorphOSMUI::SetIconified(false);
+  }
   widget->Show(true);
   struct Window* nativeWin =
     static_cast<struct Window*>(widget->GetNativeData(NS_NATIVE_WINDOW));
@@ -883,6 +999,9 @@ nsAppShell::HandleRemoteOpenURL(const nsACString& aURL, bool aNewWindow)
 void
 nsAppShell::HandleRemoteShow()
 {
+  if (mozilla::widget::MorphOSMUI::IsIconified()) {
+    mozilla::widget::MorphOSMUI::SetIconified(false);
+  }
   nsCOMPtr<nsIWindowMediator> wm(do_GetService(NS_WINDOWMEDIATOR_CONTRACTID));
   if (!wm) {
     return;

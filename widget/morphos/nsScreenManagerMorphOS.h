@@ -9,6 +9,8 @@
 #include "nsCOMPtr.h"
 #include "nsIScreenManager.h"
 
+struct Screen;
+
 /**
  * MorphOS has exactly one public screen, which is why every lookup below
  * returns the same cached nsScreenMorphOS.  (The base class is nsIScreenManager
@@ -28,7 +30,7 @@ public:
    * public screen close/open, i.e. after a Screen Prefs mode change.  Does
    * nothing if the manager (or its screen) was never created.
    */
-  static nsresult RefreshScreens();
+  static nsresult RefreshScreens(struct Screen* aScreen = nullptr);
 
 private:
   virtual ~nsScreenManagerMorphOS();

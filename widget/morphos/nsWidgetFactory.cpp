@@ -16,6 +16,7 @@
 #include "nsHTMLFormatConverter.h"
 #include "nsIdleServiceMorphOS.h"
 #include "nsLookAndFeel.h"
+#include "nsNativeMenuMorphOS.h"
 #include "nsPromptServiceMorphOS.h"
 #include "nsScreenManagerMorphOS.h"
 #include "nsSound.h"
@@ -44,6 +45,7 @@ NS_GENERIC_FACTORY_CONSTRUCTOR(nsWindow)
 NS_GENERIC_FACTORY_SINGLETON_CONSTRUCTOR(nsIdleServiceMorphOS,
                                          nsIdleServiceMorphOS::GetInstance)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsPromptServiceMorphOS)
+NS_GENERIC_FACTORY_CONSTRUCTOR(nsNativeMenuServiceMorphOS)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsScreenManagerMorphOS)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsSound)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsClipboard)
@@ -96,6 +98,7 @@ NS_DEFINE_NAMED_CID(NS_DRAGSERVICE_CID);
 NS_DEFINE_NAMED_CID(NS_TRANSFERABLE_CID);
 NS_DEFINE_NAMED_CID(NS_HTMLFORMATCONVERTER_CID);
 NS_DEFINE_NAMED_CID(NS_CLIPBOARDHELPER_CID);
+NS_DEFINE_NAMED_CID(NS_NATIVEMENUSERVICE_CID);
 #ifdef NS_PRINTING
 NS_DEFINE_NAMED_CID(NS_DEVICE_CONTEXT_SPEC_CID);
 NS_DEFINE_NAMED_CID(NS_PRINTER_ENUMERATOR_CID);
@@ -122,6 +125,8 @@ static const mozilla::Module::CIDEntry kWidgetCIDs[] = {
   { &kNS_HTMLFORMATCONVERTER_CID, false, nullptr,
     nsHTMLFormatConverterConstructor },
   { &kNS_CLIPBOARDHELPER_CID, false, nullptr, nsClipboardHelperConstructor },
+  { &kNS_NATIVEMENUSERVICE_CID, true, nullptr, nsNativeMenuServiceMorphOSConstructor,
+    mozilla::Module::MAIN_PROCESS_ONLY },
 #ifdef NS_PRINTING
   { &kNS_DEVICE_CONTEXT_SPEC_CID, false, nullptr,
     nsDeviceContextSpecMorphOSConstructor },
@@ -155,6 +160,8 @@ static const mozilla::Module::ContractIDEntry kWidgetContracts[] = {
   { "@mozilla.org/widget/transferable;1", &kNS_TRANSFERABLE_CID },
   { "@mozilla.org/widget/htmlformatconverter;1", &kNS_HTMLFORMATCONVERTER_CID },
   { "@mozilla.org/widget/clipboardhelper;1", &kNS_CLIPBOARDHELPER_CID },
+  { "@mozilla.org/widget/nativemenuservice;1", &kNS_NATIVEMENUSERVICE_CID,
+    mozilla::Module::MAIN_PROCESS_ONLY },
 #ifdef NS_PRINTING
   { "@mozilla.org/gfx/devicecontextspec;1", &kNS_DEVICE_CONTEXT_SPEC_CID },
   { "@mozilla.org/gfx/printerenumerator;1", &kNS_PRINTER_ENUMERATOR_CID },
@@ -167,6 +174,7 @@ static const mozilla::Module::ContractIDEntry kWidgetContracts[] = {
 static void
 nsWidgetMorphOSModuleDtor()
 {
+  nsNativeMenuServiceMorphOS::Shutdown();
   nsLookAndFeel::Shutdown();
   nsFilePicker::Shutdown();
   nsAppShellShutdown();
