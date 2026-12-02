@@ -12,8 +12,10 @@
 #include "mozilla/dom/DOMPoint.h"
 #include "mozilla/dom/DOMMatrix.h"
 
-#include "SVGTransformListParser.h"
-#include "SVGTransform.h"
+#include "nsCSSParser.h"
+#include "nsStyleTransformMatrix.h"
+#include "RuleNodeCacheConditions.h"
+#include "mozilla/FloatingPoint.h"
 
 #include <math.h>
 
@@ -25,6 +27,116 @@ namespace dom {
 template <typename T>
 static void
 SetDataInMatrix(DOMMatrixReadOnly* aMatrix, const T* aData, int aLength, ErrorResult& aRv);
+
+static bool
+IsCSSWhitespace(char16_t aChar)
+{
+  return aChar == ' ' || aChar == '\t' || aChar == '\n' ||
+         aChar == '\r' || aChar == '\f';
+}
+
+static bool
+ParseSimpleDecimal(const char16_t*& aCur, const char16_t* aEnd, double& aOut)
+{
+  static const double kPow10[16] = {
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+  };
+
+  const char16_t* start = aCur;
+  bool negative = false;
+  if (aCur < aEnd && *aCur == '-') {
+    negative = true;
+    ++aCur;
+  } else if (aCur < aEnd && *aCur == '+') {
+    ++aCur;
+  }
+
+  uint64_t mantissa = 0;
+  int totalDigits = 0;
+  int fracDigits = 0;
+  while (aCur < aEnd && *aCur >= '0' && *aCur <= '9') {
+    if (++totalDigits > 15) {
+      aCur = start;
+      return false;
+    }
+    mantissa = mantissa * 10 + uint64_t(*aCur - '0');
+    ++aCur;
+  }
+  if (aCur < aEnd && *aCur == '.') {
+    ++aCur;
+    if (aCur >= aEnd || *aCur < '0' || *aCur > '9') {
+      aCur = start;
+      return false;
+    }
+    while (aCur < aEnd && *aCur >= '0' && *aCur <= '9') {
+      if (++totalDigits > 15) {
+        aCur = start;
+        return false;
+      }
+      mantissa = mantissa * 10 + uint64_t(*aCur - '0');
+      ++fracDigits;
+      ++aCur;
+    }
+  }
+  if (totalDigits == 0 || (aCur < aEnd && (*aCur == 'e' || *aCur == 'E'))) {
+    aCur = start;
+    return false;
+  }
+  double val = double(mantissa) / kPow10[fracDigits];
+  val = negative ? -val : val;
+  if (!IsFinite(val)) {
+    aCur = start;
+    return false;
+  }
+  aOut = val;
+  return true;
+}
+
+static bool
+TryParseSimple2DTransform(const nsAString& aTransformList, gfx::Matrix& aOut)
+{
+  const char16_t* cur = aTransformList.BeginReading();
+  const char16_t* end = aTransformList.EndReading();
+  while (cur < end && IsCSSWhitespace(*cur)) {
+    ++cur;
+  }
+  while (end > cur && IsCSSWhitespace(end[-1])) {
+    --end;
+  }
+  nsDependentSubstring trimmed(cur, end);
+  if (trimmed.LowerCaseEqualsLiteral("none")) {
+    aOut = gfx::Matrix();
+    return true;
+  }
+  if (trimmed.Length() < 9 ||
+      !Substring(trimmed, 0, 7).LowerCaseEqualsLiteral("matrix(")) {
+    return false;
+  }
+  cur += 7;
+  double v[6];
+  for (int i = 0; i < 6; ++i) {
+    while (cur < end && IsCSSWhitespace(*cur)) {
+      ++cur;
+    }
+    if (!ParseSimpleDecimal(cur, end, v[i])) {
+      return false;
+    }
+    while (cur < end && IsCSSWhitespace(*cur)) {
+      ++cur;
+    }
+    char16_t expected = (i < 5) ? ',' : ')';
+    if (cur >= end || *cur != expected) {
+      return false;
+    }
+    ++cur;
+  }
+  if (cur != end) {
+    return false;
+  }
+  aOut = gfx::Matrix(v[0], v[1], v[2], v[3], v[4], v[5]);
+  return true;
+}
 
 static const double radPerDegree = 2.0 * M_PI / 360.0;
 
@@ -1051,28 +1163,113 @@ DOMMatrix::InvertSelf()
   return this;
 }
 
+static bool
+TransformValueHasRelativeOrPercent(const nsCSSValue& aVal)
+{
+  if ((aVal.IsLengthUnit() && !aVal.IsPixelLengthUnit()) ||
+      aVal.GetUnit() == eCSSUnit_Percent) {
+    return true;
+  }
+  if (aVal.UnitHasArrayValue()) {
+    const nsCSSValue::Array* arr = aVal.GetArrayValue();
+    for (size_t i = 0, n = arr->Count(); i < n; ++i) {
+      if (TransformValueHasRelativeOrPercent(arr->Item(i))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (aVal.GetUnit() == eCSSUnit_List ||
+      aVal.GetUnit() == eCSSUnit_ListDep) {
+    for (const nsCSSValueList* l = aVal.GetListValue(); l; l = l->mNext) {
+      if (TransformValueHasRelativeOrPercent(l->mValue)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (aVal.GetUnit() == eCSSUnit_SharedList) {
+    for (const nsCSSValueList* l = aVal.GetSharedListValue()->mHead;
+         l; l = l->mNext) {
+      if (TransformValueHasRelativeOrPercent(l->mValue)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
 DOMMatrixReadOnly*
 DOMMatrixReadOnly::SetMatrixValue(const nsAString& aTransformList, ErrorResult& aRv)
 {
-  SVGTransformListParser parser(aTransformList);
-  if (!parser.Parse()) {
-    aRv.Throw(NS_ERROR_DOM_SYNTAX_ERR);
-  } else {
+  auto ensure2D = [this]() -> gfx::Matrix* {
     mMatrix3D = nullptr;
-    mMatrix2D = new gfx::Matrix();
-    gfxMatrix result;
-    const nsTArray<nsSVGTransform>& mItems = parser.GetTransformList();
-
-    for (uint32_t i = 0; i < mItems.Length(); ++i) {
-      result.PreMultiply(mItems[i].GetMatrix());
+    if (!mMatrix2D) {
+      mMatrix2D = new gfx::Matrix();
     }
+    return mMatrix2D.get();
+  };
 
-    SetA(result._11);
-    SetB(result._12);
-    SetC(result._21);
-    SetD(result._22);
-    SetE(result._31);
-    SetF(result._32);
+  // An empty string sets the 2D identity matrix.
+  if (aTransformList.IsEmpty()) {
+    *ensure2D() = gfx::Matrix();
+    return this;
+  }
+
+  gfx::Matrix simple;
+  if (TryParseSimple2DTransform(aTransformList, simple)) {
+    *ensure2D() = simple;
+    return this;
+  }
+
+  nsCSSValue value;
+  nsCSSParser parser;
+  bool parseSuccess = parser.ParseTransformProperty(aTransformList,
+                                                    true,
+                                                    value);
+  if (!parseSuccess) {
+    aRv.Throw(NS_ERROR_DOM_SYNTAX_ERR);
+    return nullptr;
+  }
+
+  // A value of "none" results in a 2D identity matrix.
+  if (value.GetUnit() == eCSSUnit_None) {
+    *ensure2D() = gfx::Matrix();
+    return this;
+  }
+
+  // A value other than a transform-list is a syntax error.
+  if (value.GetUnit() != eCSSUnit_SharedList ||
+      TransformValueHasRelativeOrPercent(value)) {
+    aRv.Throw(NS_ERROR_DOM_SYNTAX_ERR);
+    return nullptr;
+  }
+
+  RuleNodeCacheConditions dummy;
+  nsStyleTransformMatrix::TransformReferenceBox dummyBox;
+  bool contains3dTransform = false;
+  gfx::Matrix4x4 transform = nsStyleTransformMatrix::ReadTransforms(
+                               value.GetSharedListValue()->mHead,
+                               nullptr, nullptr, dummy, dummyBox,
+                               nsPresContext::AppUnitsPerCSSPixel(),
+                               &contains3dTransform);
+
+  if (!contains3dTransform) {
+    gfx::Matrix* m2d = ensure2D();
+    m2d->_11 = transform._11;
+    m2d->_12 = transform._12;
+    m2d->_21 = transform._21;
+    m2d->_22 = transform._22;
+    m2d->_31 = transform._41;
+    m2d->_32 = transform._42;
+  } else {
+    if (!mMatrix3D) {
+      mMatrix3D = new gfx::Matrix4x4(transform);
+    } else {
+      *mMatrix3D = transform;
+    }
+    mMatrix2D = nullptr;
   }
 
   return this;

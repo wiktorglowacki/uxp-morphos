@@ -17916,7 +17916,7 @@ static bool GetFunctionParseInformation(nsCSSKeyword aToken,
   static const uint32_t kVariantMasks[eNumVariantMasks][kMaxElemsPerFunction] = {
     {VARIANT_LPCALC},
     {VARIANT_LCALC},
-    {VARIANT_LB},
+    {VARIANT_LBCALC},
     {VARIANT_LPCALC, VARIANT_LPCALC},
     {VARIANT_LBCALC, VARIANT_LBCALC},
     {VARIANT_LPCALC, VARIANT_LPCALC, VARIANT_LCALC},

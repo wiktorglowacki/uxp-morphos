@@ -9,6 +9,7 @@
 
 #include "nsStyleTransformMatrix.h"
 #include "nsCSSValue.h"
+#include "CSSCalc.h"
 #include "nsLayoutUtils.h"
 #include "nsPresContext.h"
 #include "nsRuleNode.h"
@@ -135,6 +136,33 @@ TransformReferenceBox::Init(const nsSize& aDimensions)
   mIsCached = true;
 }
 
+static float
+PixelLengthToFloatPixels(const nsCSSValue& aValue)
+{
+  MOZ_ASSERT(aValue.IsPixelLengthUnit(), "unexpected unit");
+  switch (aValue.GetUnit()) {
+    case eCSSUnit_Pixel:      return aValue.GetFloatValue();
+    case eCSSUnit_Pica:       return float(aValue.GetFloatValue() * 16.0);
+    case eCSSUnit_Point:      return float(aValue.GetFloatValue() * (4.0 / 3.0));
+    case eCSSUnit_Inch:       return float(aValue.GetFloatValue() * 96.0);
+    case eCSSUnit_Millimeter: return float(aValue.GetFloatValue() * (96.0 / 25.4));
+    case eCSSUnit_Centimeter: return float(aValue.GetFloatValue() * (96.0 / 2.54));
+    case eCSSUnit_Quarter:    return float(aValue.GetFloatValue() * (96.0 / 101.6));
+    default:
+      return NSAppUnitsToFloatPixels(aValue.GetPixelLength(),
+                                     nsPresContext::AppUnitsPerCSSPixel());
+  }
+}
+
+struct ContextFreeTransformCalcOps : public css::BasicFloatCalcOps,
+                                     public css::NumbersAlreadyNormalizedOps
+{
+  result_type ComputeLeafValue(const nsCSSValue& aValue)
+  {
+    return PixelLengthToFloatPixels(aValue);
+  }
+};
+
 float
 ProcessTranslatePart(const nsCSSValue& aValue,
                      nsStyleContext* aContext,
@@ -148,8 +176,7 @@ ProcessTranslatePart(const nsCSSValue& aValue,
 
   if (aValue.GetUnit() == eCSSUnit_Percent) {
     percent = aValue.GetPercentValue();
-  } else if (aValue.GetUnit() == eCSSUnit_Pixel ||
-             aValue.GetUnit() == eCSSUnit_Number) {
+  } else if (aValue.GetUnit() == eCSSUnit_Number) {
     // Handle this here (even though nsRuleNode::CalcLength handles it
     // fine) so that callers are allowed to pass a null style context
     // and pres context to SetToTransformFunction if they know (as
@@ -160,7 +187,13 @@ ProcessTranslatePart(const nsCSSValue& aValue,
     //
     // Don't convert to aValue to AppUnits here to avoid precision issues.
     return aValue.GetFloatValue();
+  } else if (aValue.IsPixelLengthUnit()) {
+    return PixelLengthToFloatPixels(aValue);
   } else if (aValue.IsCalcUnit()) {
+    if (!aContext || !aPresContext) {
+      ContextFreeTransformCalcOps ops;
+      return css::ComputeCalc(aValue, ops);
+    }
     nsRuleNode::ComputedCalc result =
       nsRuleNode::SpecifiedCalcToComputedCalc(aValue, aContext, aPresContext,
                                               aConditions);
