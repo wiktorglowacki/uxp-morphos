@@ -37,6 +37,7 @@ nsresult NS_CopyUnicodeToNative(const nsAString& aInput, nsACString& aOutput);
  * Returns true only when the conversion was exact.
  */
 bool NS_MorphOSUTF8ToSystem(const nsACString& aUTF8, nsACString& aSystem);
+bool NS_MorphOSSystemToUTF8(const nsACString& aSystem, nsACString& aUTF8);
 #endif
 
 /*

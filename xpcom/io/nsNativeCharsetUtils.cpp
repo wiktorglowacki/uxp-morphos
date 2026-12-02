@@ -222,6 +222,16 @@ NS_MorphOSUTF8ToSystem(const nsACString& aUTF8, nsACString& aSystem)
   return ConvertCharset(aUTF8, MIBENUM_UTF_8, MIBENUM_SYSTEM, aSystem) == 0;
 }
 
+bool
+NS_MorphOSSystemToUTF8(const nsACString& aSystem, nsACString& aUTF8)
+{
+  if (IsASCII(aSystem)) {
+    aUTF8 = aSystem;
+    return true;
+  }
+  return ConvertCharset(aSystem, MIBENUM_SYSTEM, MIBENUM_UTF_8, aUTF8) == 0;
+}
+
 nsresult
 NS_CopyNativeToUnicode(const nsACString& aInput, nsAString& aOutput)
 {

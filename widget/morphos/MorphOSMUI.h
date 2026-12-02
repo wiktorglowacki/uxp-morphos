@@ -192,6 +192,9 @@ public:
   // requesters and dialogs, or nullptr if none is open.
   static void* GetActiveOrPrimaryWindow();
 
+  static bool NeedsScrollableMessage(const MorphOSMUIModalConfig& aCfg);
+  static bool CanRunModalDialog();
+
   // Runs a native MUI modal dialog (inputs, listview, checkbox, equal-width
   // buttons) sleeping all other open application windows. Returns false if MUI
   // is inactive/iconified/re-entrant or dialog creation fails so callers fall

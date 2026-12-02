@@ -334,11 +334,7 @@ XPCOMUtils.defineLazyGetter(PromptUtils, "ellipsis", function () {
 
 
 function tryNativeMorphOSPrompt(domWin, rawArgs) {
-    if (!rawArgs || rawArgs.checkLabel || rawArgs.enableDelay || rawArgs.button3Label)
-        return false;
-    if (rawArgs.promptType != "alert" &&
-        rawArgs.promptType != "confirm" &&
-        rawArgs.promptType != "confirmEx")
+    if (!rawArgs || rawArgs.enableDelay || rawArgs.button3Label)
         return false;
     if (!("@mozilla.org/widget/morphos-requester;1" in Cc))
         return false;
@@ -348,38 +344,105 @@ function tryNativeMorphOSPrompt(domWin, rawArgs) {
                   getService(Ci.nsIPromptService);
         let title = rawArgs.title || "";
         let text = rawArgs.text || "";
-        if (rawArgs.promptType == "alert") {
-            req.alert(domWin, title, text);
-            return true;
-        }
-        if (rawArgs.promptType == "confirm") {
-            rawArgs.ok = req.confirm(domWin, title, text);
-            return true;
-        }
+        let checkLabel = rawArgs.checkLabel || null;
+        let checkObj = { value: !!rawArgs.checked };
 
-        let flags = 0;
-        if (rawArgs.button0Label)
-            flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_0;
-        if (rawArgs.button1Label)
-            flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_1;
-        if (rawArgs.button2Label)
-            flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_2;
-        if (!flags)
-            return false;
-        if (rawArgs.defaultButtonNum == 1)
-            flags |= Ci.nsIPromptService.BUTTON_POS_1_DEFAULT;
-        else if (rawArgs.defaultButtonNum == 2)
-            flags |= Ci.nsIPromptService.BUTTON_POS_2_DEFAULT;
+        switch (rawArgs.promptType) {
+            case "alert":
+                req.alert(domWin, title, text);
+                return true;
 
-        let checkDummy = { value: false };
-        let btn = req.confirmEx(domWin, title, text, flags,
-                                rawArgs.button0Label || null,
-                                rawArgs.button1Label || null,
-                                rawArgs.button2Label || null,
-                                null, checkDummy);
-        rawArgs.buttonNumClicked = btn;
-        rawArgs.ok = (btn == 0);
-        return true;
+            case "alertCheck":
+                req.alertCheck(domWin, title, text, checkLabel, checkObj);
+                rawArgs.checked = checkObj.value;
+                return true;
+
+            case "confirm":
+                rawArgs.ok = req.confirm(domWin, title, text);
+                return true;
+
+            case "confirmCheck":
+                rawArgs.ok = req.confirmCheck(domWin, title, text, checkLabel, checkObj);
+                rawArgs.checked = checkObj.value;
+                return true;
+
+            case "confirmEx": {
+                let flags = 0;
+                if (rawArgs.button0Label)
+                    flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_0;
+                if (rawArgs.button1Label)
+                    flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_1;
+                if (rawArgs.button2Label)
+                    flags |= Ci.nsIPromptService.BUTTON_TITLE_IS_STRING * Ci.nsIPromptService.BUTTON_POS_2;
+                if (!flags)
+                    return false;
+                if (rawArgs.defaultButtonNum == 1)
+                    flags |= Ci.nsIPromptService.BUTTON_POS_1_DEFAULT;
+                else if (rawArgs.defaultButtonNum == 2)
+                    flags |= Ci.nsIPromptService.BUTTON_POS_2_DEFAULT;
+
+                let btn = req.confirmEx(domWin, title, text, flags,
+                                        rawArgs.button0Label || null,
+                                        rawArgs.button1Label || null,
+                                        rawArgs.button2Label || null,
+                                        checkLabel, checkObj);
+                rawArgs.checked = checkObj.value;
+                rawArgs.buttonNumClicked = btn;
+                rawArgs.ok = (btn == 0);
+                return true;
+            }
+
+            case "prompt": {
+                let valObj = { value: rawArgs.value || "" };
+                let ok = req.prompt(domWin, title, text, valObj, checkLabel, checkObj);
+                rawArgs.ok = ok;
+                if (ok) {
+                    rawArgs.value = valObj.value;
+                    rawArgs.checked = checkObj.value;
+                }
+                return true;
+            }
+
+            case "promptPassword": {
+                let passObj = { value: rawArgs.pass || "" };
+                let ok = req.promptPassword(domWin, title, text, passObj, checkLabel, checkObj);
+                rawArgs.ok = ok;
+                if (ok) {
+                    rawArgs.pass = passObj.value;
+                    rawArgs.checked = checkObj.value;
+                }
+                return true;
+            }
+
+            case "promptUserAndPass": {
+                let userObj = { value: rawArgs.user || "" };
+                let passObj = { value: rawArgs.pass || "" };
+                let ok = req.promptUsernameAndPassword(domWin, title, text,
+                                                       userObj, passObj,
+                                                       checkLabel, checkObj);
+                rawArgs.ok = ok;
+                if (ok) {
+                    rawArgs.user = userObj.value;
+                    rawArgs.pass = passObj.value;
+                    rawArgs.checked = checkObj.value;
+                }
+                return true;
+            }
+
+            case "select": {
+                let list = rawArgs.list || [];
+                let selObj = { value: 0 };
+                let ok = req.select(domWin, title, text, list.length, list, selObj);
+                rawArgs.ok = ok;
+                if (ok) {
+                    rawArgs.selected = selObj.value;
+                }
+                return true;
+            }
+
+            default:
+                return false;
+        }
     } catch (e) {
         return false;
     }

@@ -5,9 +5,20 @@
 
 #include "nsPromptServiceMorphOS.h"
 
+#include "MorphOSMUI.h"
+#include "nsAutoWindowStateHelper.h"
+#include "nsCOMPtr.h"
+#include "nsIBaseWindow.h"
+#include "nsIDocShellTreeItem.h"
+#include "nsIDocShellTreeOwner.h"
+#include "nsIInterfaceRequestorUtils.h"
+#include "nsIWebNavigation.h"
+#include "nsIWidget.h"
+#include "nsMemory.h"
 #include "nsNativeCharsetUtils.h"
 #include "nsReadableUtils.h"
 #include "nsString.h"
+#include "nsWindow.h"
 
 #include <stdint.h>
 
@@ -22,7 +33,8 @@ NS_IMPL_ISUPPORTS(nsPromptServiceMorphOS, nsIPromptService)
 
 namespace {
 
-const uint32_t kMaxTitleBytes = 256;
+// Leave room for a full DNS name, scheme, port and localized prompt heading.
+const uint32_t kMaxTitleBytes = 512;
 const uint32_t kMaxBodyChars = 4096;
 
 class AutoMuiMasterLibrary
@@ -52,14 +64,12 @@ SanitizeTitle(const char16_t* aTitle, const char* aFallback, nsCString& aOut)
   aOut.Truncate();
   if (aTitle && aTitle[0]) {
     nsAutoCString sys;
-    NS_MorphOSUTF8ToSystem(NS_ConvertUTF16toUTF8(aTitle), sys);
+    mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(
+      nsDependentString(aTitle), sys);
     const char* p = sys.BeginReading();
     const char* end = sys.EndReading();
     for (; p < end && aOut.Length() < kMaxTitleBytes; ++p) {
       unsigned char ch = static_cast<unsigned char>(*p);
-      if (ch == '\033') {
-        continue;
-      }
       if (ch == '\r' || ch == '\n') {
         aOut.Append(' ');
       } else {
@@ -82,52 +92,32 @@ SanitizeBody(const char16_t* aText, nsACString& aOut)
   }
 
   nsDependentString src(aText);
-  nsAutoCString utf8;
   if (src.Length() > kMaxBodyChars) {
-    CopyUTF16toUTF8(Substring(src, 0, kMaxBodyChars), utf8);
-    utf8.AppendLiteral("...");
+    nsAutoString truncated(Substring(src, 0, kMaxBodyChars));
+    truncated.AppendLiteral("...");
+    mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(truncated, aOut);
   } else {
-    CopyUTF16toUTF8(src, utf8);
-  }
-
-  nsAutoCString sys;
-  NS_MorphOSUTF8ToSystem(utf8, sys);
-
-  const char* p = sys.BeginReading();
-  const char* end = sys.EndReading();
-  for (; p < end; ++p) {
-    unsigned char ch = static_cast<unsigned char>(*p);
-    // Strip ESC so untrusted text cannot inject MUI text-engine format codes.
-    if (ch == '\033') {
-      continue;
-    }
-    if (ch == '\r') {
-      if (p + 1 < end && p[1] == '\n') {
-        ++p;
-      }
-      aOut.Append('\n');
-    } else {
-      aOut.Append(*p);
-    }
+    mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(src, aOut);
   }
 }
 
 static void
-FormatButtonLabel(const char16_t* aLabel, bool aIsDefault,
-                  const char* aFallback, nsACString& aOut)
+FormatButtonLabel(const char16_t* aLabel, const char* aFallback,
+                  nsACString& aOut)
 {
   aOut.Truncate();
   nsAutoCString cleaned;
   if (aLabel && aLabel[0]) {
     nsAutoCString sys;
-    NS_MorphOSUTF8ToSystem(NS_ConvertUTF16toUTF8(aLabel), sys);
+    mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(
+      nsDependentString(aLabel), sys);
 
     bool usedShortcut = false;
     const char* p = sys.BeginReading();
     const char* end = sys.EndReading();
     for (; p < end; ++p) {
       unsigned char ch = static_cast<unsigned char>(*p);
-      if (ch == '\033' || ch == '\r' || ch == '\n') {
+      if (ch == '\r' || ch == '\n') {
         continue;
       }
       if (ch == '&') {
@@ -164,38 +154,43 @@ FormatButtonLabel(const char16_t* aLabel, bool aIsDefault,
   if (cleaned.IsEmpty()) {
     cleaned.Assign(aFallback);
   }
-  if (aIsDefault) {
-    aOut.Append('*');
-  }
   aOut.Append(cleaned);
 }
 
-static nsresult
-RunMuiRequester(const char16_t* aTitle, const char* aTitleFallback,
-                const char16_t* aText, const nsACString& aGadgets,
-                LONG* aOutResult)
+static void*
+ResolveParentMuiWindow(mozIDOMWindowProxy* aParent)
 {
-  AutoMuiMasterLibrary muiLib;
-  struct Library* muiBase = muiLib.get();
-  if (!muiBase) {
-    return NS_ERROR_NOT_AVAILABLE;
+  if (aParent) {
+    nsCOMPtr<nsIWebNavigation> webNav(do_GetInterface(aParent));
+    nsCOMPtr<nsIDocShellTreeItem> treeItem(do_QueryInterface(webNav));
+    if (treeItem) {
+      nsCOMPtr<nsIDocShellTreeItem> rootItem;
+      treeItem->GetRootTreeItem(getter_AddRefs(rootItem));
+      nsCOMPtr<nsIDocShellTreeOwner> treeOwner;
+      if (rootItem) {
+        rootItem->GetTreeOwner(getter_AddRefs(treeOwner));
+      }
+      nsCOMPtr<nsIBaseWindow> baseWin(do_QueryInterface(treeOwner));
+      nsCOMPtr<nsIWidget> widget;
+      if (baseWin) {
+        baseWin->GetMainWidget(getter_AddRefs(widget));
+      }
+      if (widget) {
+        if (struct Window* nativeWin =
+              static_cast<struct Window*>(widget->GetNativeData(NS_NATIVE_WINDOW))) {
+          if (nsWindow* win = nsWindow::FindWindow(nativeWin)) {
+            if (void* muiWin = win->GetMUIWindow()) {
+              if (mozilla::widget::MorphOSMUI::IsWindowOpen(muiWin) &&
+                  mozilla::widget::MorphOSMUI::GetIntuitionWindow(muiWin)) {
+                return muiWin;
+              }
+            }
+          }
+        }
+      }
+    }
   }
-
-  nsAutoCString sysTitle;
-  SanitizeTitle(aTitle, aTitleFallback, sysTitle);
-
-  nsAutoCString sysBody;
-  SanitizeBody(aText, sysBody);
-
-  nsAutoCString gadgets(aGadgets);
-  ULONG params[1] = { reinterpret_cast<ULONG>(sysBody.get()) };
-  char fmt[] = "%s";
-  *aOutResult = MUI_RequestA(nullptr, nullptr, 0,
-                             const_cast<char*>(sysTitle.get()),
-                             const_cast<char*>(gadgets.get()),
-                             fmt,
-                             reinterpret_cast<APTR>(params));
-  return NS_OK;
+  return mozilla::widget::MorphOSMUI::GetActiveOrPrimaryWindow();
 }
 
 static const char*
@@ -213,6 +208,188 @@ StandardButtonFallback(uint32_t aTitleFlag)
   }
 }
 
+static void
+FormatCheckLabel(const char16_t* aLabel, nsCString& aOut)
+{
+  aOut.Truncate();
+  if (!aLabel || !aLabel[0]) {
+    return;
+  }
+  nsAutoCString sys;
+  mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(
+    nsDependentString(aLabel), sys);
+  const char* p = sys.BeginReading();
+  const char* end = sys.EndReading();
+  for (; p < end; ++p) {
+    unsigned char ch = static_cast<unsigned char>(*p);
+    if (ch == '\r' || ch == '\n') {
+      continue;
+    }
+    if (ch == '&') {
+      if (p + 1 < end && p[1] == '&') {
+        aOut.Append('&');
+        ++p;
+      }
+      continue;
+    }
+    aOut.Append(*p);
+  }
+  aOut.Trim(" \t");
+}
+
+// Use Gecko's editor when the native field cannot preserve the initial value.
+static bool
+FormatSingleLineSystem(const char16_t* aSrc, nsCString& aOut)
+{
+  aOut.Truncate();
+  if (!aSrc || !aSrc[0]) {
+    return true;
+  }
+  const NS_ConvertUTF16toUTF8 original(aSrc);
+  nsAutoCString roundTrip;
+  return NS_MorphOSUTF8ToSystem(original, aOut) &&
+         aOut.FindChar('\033') == kNotFound &&
+         aOut.FindChar('\r') == kNotFound &&
+         aOut.FindChar('\n') == kNotFound &&
+         aOut.FindChar('\0') == kNotFound &&
+         NS_MorphOSSystemToUTF8(aOut, roundTrip) && roundTrip == original;
+}
+
+static void
+FormatSelectItem(const char16_t* aSrc, nsCString& aOut)
+{
+  aOut.Truncate();
+  if (!aSrc || !aSrc[0]) {
+    return;
+  }
+  nsAutoCString sys;
+  mozilla::widget::MorphOSMUI::ConvertUTF16ToSystemText(
+    nsDependentString(aSrc), sys);
+  const char* p = sys.BeginReading();
+  const char* end = sys.EndReading();
+  for (; p < end; ++p) {
+    unsigned char ch = static_cast<unsigned char>(*p);
+    if (ch == '\r' || ch == '\n') {
+      aOut.Append(' ');
+    } else {
+      aOut.Append(*p);
+    }
+  }
+}
+
+static nsresult
+AssignOutUnicodeFromSystem(const nsCString& aSys, char16_t** aOut)
+{
+  NS_ENSURE_ARG_POINTER(aOut);
+  nsAutoCString utf8;
+  if (!NS_MorphOSSystemToUTF8(aSys, utf8)) {
+    return NS_ERROR_NOT_IMPLEMENTED;
+  }
+  const NS_ConvertUTF8toUTF16 wide(utf8);
+  char16_t* copy = ToNewUnicode(wide);
+  if (!copy) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
+  if (*aOut) {
+    NS_Free(*aOut);
+  }
+  *aOut = copy;
+  return NS_OK;
+}
+
+static void
+PrepareModalConfig(mozIDOMWindowProxy* aParent,
+                   const char16_t* aTitle, const char* aTitleFallback,
+                   const char16_t* aText,
+                   const char16_t* aCheckMsg, const bool* aCheckState,
+                   mozilla::widget::MorphOSMUIModalConfig& aCfg)
+{
+  aCfg.refWindow = ResolveParentMuiWindow(aParent);
+  SanitizeTitle(aTitle, aTitleFallback, aCfg.title);
+  SanitizeBody(aText, aCfg.body);
+  if (aCheckMsg && aCheckMsg[0]) {
+    FormatCheckLabel(aCheckMsg, aCfg.checkLabel);
+    if (!aCfg.checkLabel.IsEmpty()) {
+      aCfg.hasCheck = true;
+      aCfg.checkInitial = (aCheckState && *aCheckState);
+    }
+  }
+}
+
+static nsresult
+RunDialogPrompt(mozIDOMWindowProxy* aParent,
+                const mozilla::widget::MorphOSMUIModalConfig& aCfg,
+                mozilla::widget::MorphOSMUIModalResult* aOut)
+{
+  using mozilla::widget::MorphOSMUI;
+  if (!MorphOSMUI::CanRunModalDialog() || aCfg.buttons.IsEmpty()) {
+    return NS_ERROR_NOT_IMPLEMENTED;
+  }
+
+  nsAutoWindowStateHelper windowStateHelper(
+    aParent ? nsPIDOMWindowOuter::From(aParent) : nullptr);
+  if (!windowStateHelper.DefaultEnabled()) {
+    *aOut = mozilla::widget::MorphOSMUIModalResult();
+    aOut->buttonIndex = aCfg.cancelButton;
+    return NS_OK;
+  }
+
+  return MorphOSMUI::RunModalDialog(aCfg, aOut)
+         ? NS_OK : NS_ERROR_NOT_IMPLEMENTED;
+}
+
+static nsresult
+RunButtonPrompt(mozIDOMWindowProxy* aParent,
+                const mozilla::widget::MorphOSMUIModalConfig& aCfg,
+                mozilla::widget::MorphOSMUIModalResult* aOut)
+{
+  using mozilla::widget::MorphOSMUI;
+  const size_t count = aCfg.buttons.Length();
+  const bool appAvailable = MorphOSMUI::IsActive() && !MorphOSMUI::IsIconified();
+  if (aCfg.hasCheck || aCfg.cancelButton != static_cast<int32_t>(count) - 1 ||
+      (appAvailable && MorphOSMUI::NeedsScrollableMessage(aCfg))) {
+    return RunDialogPrompt(aParent, aCfg, aOut);
+  }
+
+  AutoMuiMasterLibrary muiLib;
+  struct Library* muiBase = muiLib.get();
+  if (!muiBase) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  nsAutoWindowStateHelper windowStateHelper(
+    aParent ? nsPIDOMWindowOuter::From(aParent) : nullptr);
+  if (!windowStateHelper.DefaultEnabled()) {
+    *aOut = mozilla::widget::MorphOSMUIModalResult();
+    aOut->buttonIndex = aCfg.cancelButton;
+    return NS_OK;
+  }
+
+  nsAutoCString gadgets;
+  for (size_t i = 0; i < count; ++i) {
+    if (i) {
+      gadgets.Append('|');
+    }
+    if (static_cast<int32_t>(i) == aCfg.defaultButton) {
+      gadgets.Append('*');
+    }
+    gadgets.Append(aCfg.buttons[i]);
+  }
+
+  APTR app = appAvailable ? MorphOSMUI::GetApplication() : nullptr;
+  nsAutoCString wrappedBody;
+  MorphOSMUI::WrapSystemText(aCfg.body, wrappedBody, 68);
+  ULONG params[] = { reinterpret_cast<ULONG>(wrappedBody.get()) };
+  char format[] = "%s";
+  const LONG result = MUI_RequestA(app, app ? aCfg.refWindow : nullptr, 0,
+                                  const_cast<char*>(aCfg.title.get()),
+                                  gadgets.BeginWriting(), format, params);
+  // MUI numbers the last button zero and the preceding buttons from one.
+  aOut->buttonIndex = result > 0 && static_cast<size_t>(result) < count
+                      ? result - 1 : aCfg.cancelButton;
+  return NS_OK;
+}
+
 } // namespace
 
 NS_IMETHODIMP
@@ -220,9 +397,12 @@ nsPromptServiceMorphOS::Alert(mozIDOMWindowProxy* aParent,
                               const char16_t* aDialogTitle,
                               const char16_t* aText)
 {
-  LONG rc = 0;
-  return RunMuiRequester(aDialogTitle, "Alert", aText,
-                         NS_LITERAL_CSTRING("*_OK"), &rc);
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Alert", aText, nullptr, nullptr, cfg);
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_OK"));
+  cfg.cancelButton = 0;
+  mozilla::widget::MorphOSMUIModalResult result;
+  return RunButtonPrompt(aParent, cfg, &result);
 }
 
 NS_IMETHODIMP
@@ -232,7 +412,24 @@ nsPromptServiceMorphOS::AlertCheck(mozIDOMWindowProxy* aParent,
                                    const char16_t* aCheckMsg,
                                    bool* aCheckState)
 {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  if (!aCheckMsg || !aCheckMsg[0]) {
+    return Alert(aParent, aDialogTitle, aText);
+  }
+
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Alert", aText,
+                     aCheckMsg, aCheckState, cfg);
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_OK"));
+  cfg.defaultButton = 0;
+  cfg.cancelButton = 0;
+
+  mozilla::widget::MorphOSMUIModalResult res;
+  nsresult rv = RunDialogPrompt(aParent, cfg, &res);
+  NS_ENSURE_SUCCESS(rv, rv);
+  if (aCheckState) {
+    *aCheckState = res.checked;
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -242,13 +439,15 @@ nsPromptServiceMorphOS::Confirm(mozIDOMWindowProxy* aParent,
                                 bool* _retval)
 {
   NS_ENSURE_ARG_POINTER(_retval);
-  LONG rc = 0;
-  nsresult rv = RunMuiRequester(aDialogTitle, "Confirm", aText,
-                                NS_LITERAL_CSTRING("*_OK|_Cancel"), &rc);
-  if (NS_FAILED(rv)) {
-    return rv;
-  }
-  *_retval = (rc == 1);
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Confirm", aText, nullptr, nullptr, cfg);
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_OK"));
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_Cancel"));
+  cfg.cancelButton = 1;
+  mozilla::widget::MorphOSMUIModalResult result;
+  const nsresult rv = RunButtonPrompt(aParent, cfg, &result);
+  NS_ENSURE_SUCCESS(rv, rv);
+  *_retval = result.buttonIndex == 0;
   return NS_OK;
 }
 
@@ -260,7 +459,27 @@ nsPromptServiceMorphOS::ConfirmCheck(mozIDOMWindowProxy* aParent,
                                      bool* aCheckState,
                                      bool* _retval)
 {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  NS_ENSURE_ARG_POINTER(_retval);
+  if (!aCheckMsg || !aCheckMsg[0]) {
+    return Confirm(aParent, aDialogTitle, aText, _retval);
+  }
+
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Confirm", aText,
+                     aCheckMsg, aCheckState, cfg);
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_OK"));
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_Cancel"));
+  cfg.defaultButton = 0;
+  cfg.cancelButton = 1;
+
+  mozilla::widget::MorphOSMUIModalResult res;
+  nsresult rv = RunDialogPrompt(aParent, cfg, &res);
+  NS_ENSURE_SUCCESS(rv, rv);
+  if (aCheckState) {
+    *aCheckState = res.checked;
+  }
+  *_retval = (res.buttonIndex == 0);
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -276,8 +495,7 @@ nsPromptServiceMorphOS::ConfirmEx(mozIDOMWindowProxy* aParent,
                                   int32_t* _retval)
 {
   NS_ENSURE_ARG_POINTER(_retval);
-  if ((aCheckMsg && aCheckMsg[0]) ||
-      (aButtonFlags & nsIPromptService::BUTTON_DELAY_ENABLE)) {
+  if (aButtonFlags & nsIPromptService::BUTTON_DELAY_ENABLE) {
     return NS_ERROR_NOT_IMPLEMENTED;
   }
 
@@ -321,31 +539,28 @@ nsPromptServiceMorphOS::ConfirmEx(mozIDOMWindowProxy* aParent,
     return NS_ERROR_INVALID_ARG;
   }
 
-  int32_t defaultBtn = static_cast<int32_t>((aButtonFlags >> 24) & 0x3);
-  nsAutoCString gadgets;
+  const int32_t defaultBtn = static_cast<int32_t>((aButtonFlags >> 24) & 0x3);
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Confirm", aText, aCheckMsg,
+                     aCheckState, cfg);
+  cfg.cancelButton = hasButton[1] ? count - 1 : -1;
   for (int32_t k = 0; k < count; ++k) {
-    if (k > 0) {
-      gadgets.Append('|');
-    }
-    int32_t idx = order[k];
+    const int32_t idx = order[k];
     nsAutoCString formatted;
-    FormatButtonLabel(labels[idx].get(), idx == defaultBtn, fallbacks[idx],
-                      formatted);
-    gadgets.Append(formatted);
+    FormatButtonLabel(labels[idx].get(), fallbacks[idx], formatted);
+    cfg.buttons.AppendElement(formatted);
+    if (idx == defaultBtn) {
+      cfg.defaultButton = k;
+    }
   }
 
-  LONG rc = 0;
-  nsresult rv = RunMuiRequester(aDialogTitle, "Confirm", aText, gadgets, &rc);
-  if (NS_FAILED(rv)) {
-    return rv;
+  mozilla::widget::MorphOSMUIModalResult result;
+  const nsresult rv = RunButtonPrompt(aParent, cfg, &result);
+  NS_ENSURE_SUCCESS(rv, rv);
+  if (aCheckState && cfg.hasCheck) {
+    *aCheckState = result.checked;
   }
-
-  // MUI numbers gadgets left-to-right as 1, 2, ..., count-1, 0.
-  if (rc > 0 && rc < count) {
-    *_retval = order[rc - 1];
-  } else {
-    *_retval = order[count - 1];
-  }
+  *_retval = result.buttonIndex >= 0 ? order[result.buttonIndex] : 1;
   return NS_OK;
 }
 
@@ -358,7 +573,37 @@ nsPromptServiceMorphOS::Prompt(mozIDOMWindowProxy* aParent,
                                bool* aCheckState,
                                bool* _retval)
 {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  NS_ENSURE_ARG_POINTER(_retval);
+  NS_ENSURE_ARG_POINTER(aValue);
+
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Prompt", aText,
+                     aCheckMsg, aCheckState, cfg);
+  cfg.hasInput1 = true;
+  if (!FormatSingleLineSystem(*aValue, cfg.inputValue1)) {
+    return NS_ERROR_NOT_IMPLEMENTED;
+  }
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_OK"));
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_Cancel"));
+  cfg.defaultButton = 0;
+  cfg.cancelButton = 1;
+
+  mozilla::widget::MorphOSMUIModalResult res;
+  nsresult rv = RunDialogPrompt(aParent, cfg, &res);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  const bool ok = (res.buttonIndex == 0);
+  *_retval = ok;
+  if (ok) {
+    rv = AssignOutUnicodeFromSystem(res.input1, aValue);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+    if (aCheckState && cfg.hasCheck) {
+      *aCheckState = res.checked;
+    }
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -371,7 +616,50 @@ nsPromptServiceMorphOS::PromptUsernameAndPassword(mozIDOMWindowProxy* aParent,
                                                   bool* aCheckState,
                                                   bool* _retval)
 {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  NS_ENSURE_ARG_POINTER(_retval);
+  NS_ENSURE_ARG_POINTER(aUsername);
+  NS_ENSURE_ARG_POINTER(aPassword);
+
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Authentication Required", aText,
+                     aCheckMsg, aCheckState, cfg);
+  cfg.hasInput1 = true;
+  cfg.inputLabel1.AssignLiteral("User Name:");
+  if (!FormatSingleLineSystem(*aUsername, cfg.inputValue1) ||
+      !FormatSingleLineSystem(*aPassword, cfg.inputValue2)) {
+    return NS_ERROR_NOT_IMPLEMENTED;
+  }
+  cfg.inputSecret1 = false;
+
+  cfg.hasInput2 = true;
+  cfg.inputLabel2.AssignLiteral("Password:");
+  cfg.inputSecret2 = true;
+
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_OK"));
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_Cancel"));
+  cfg.defaultButton = 0;
+  cfg.cancelButton = 1;
+
+  mozilla::widget::MorphOSMUIModalResult res;
+  nsresult rv = RunDialogPrompt(aParent, cfg, &res);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  const bool ok = (res.buttonIndex == 0);
+  *_retval = ok;
+  if (ok) {
+    rv = AssignOutUnicodeFromSystem(res.input1, aUsername);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+    rv = AssignOutUnicodeFromSystem(res.input2, aPassword);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+    if (aCheckState && cfg.hasCheck) {
+      *aCheckState = res.checked;
+    }
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -383,7 +671,40 @@ nsPromptServiceMorphOS::PromptPassword(mozIDOMWindowProxy* aParent,
                                        bool* aCheckState,
                                        bool* _retval)
 {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  NS_ENSURE_ARG_POINTER(_retval);
+  NS_ENSURE_ARG_POINTER(aPassword);
+
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Password Required", aText,
+                     aCheckMsg, aCheckState, cfg);
+  cfg.hasInput1 = true;
+  cfg.inputLabel1.AssignLiteral("Password:");
+  if (!FormatSingleLineSystem(*aPassword, cfg.inputValue1)) {
+    return NS_ERROR_NOT_IMPLEMENTED;
+  }
+  cfg.inputSecret1 = true;
+
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_OK"));
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_Cancel"));
+  cfg.defaultButton = 0;
+  cfg.cancelButton = 1;
+
+  mozilla::widget::MorphOSMUIModalResult res;
+  nsresult rv = RunDialogPrompt(aParent, cfg, &res);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  const bool ok = (res.buttonIndex == 0);
+  *_retval = ok;
+  if (ok) {
+    rv = AssignOutUnicodeFromSystem(res.input1, aPassword);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+    if (aCheckState && cfg.hasCheck) {
+      *aCheckState = res.checked;
+    }
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -395,5 +716,37 @@ nsPromptServiceMorphOS::Select(mozIDOMWindowProxy* aParent,
                                int32_t* aOutSelection,
                                bool* _retval)
 {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  NS_ENSURE_ARG_POINTER(_retval);
+  NS_ENSURE_ARG_POINTER(aOutSelection);
+  if (aCount > 0 && !aSelectList) {
+    return NS_ERROR_INVALID_ARG;
+  }
+
+  mozilla::widget::MorphOSMUIModalConfig cfg;
+  PrepareModalConfig(aParent, aDialogTitle, "Select", aText,
+                     nullptr, nullptr, cfg);
+  cfg.hasSelect = true;
+  cfg.selectItems.SetCapacity(aCount);
+  for (uint32_t i = 0; i < aCount; ++i) {
+    nsAutoCString entry;
+    FormatSelectItem(aSelectList[i], entry);
+    cfg.selectItems.AppendElement(entry);
+  }
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_OK"));
+  cfg.buttons.AppendElement(NS_LITERAL_CSTRING("_Cancel"));
+  cfg.defaultButton = 0;
+  cfg.cancelButton = 1;
+
+  mozilla::widget::MorphOSMUIModalResult res;
+  nsresult rv = RunDialogPrompt(aParent, cfg, &res);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  const bool ok =
+    (res.buttonIndex == 0 && res.selectedIndex >= 0 &&
+     static_cast<uint32_t>(res.selectedIndex) < aCount);
+  *_retval = ok;
+  if (ok) {
+    *aOutSelection = res.selectedIndex;
+  }
+  return NS_OK;
 }

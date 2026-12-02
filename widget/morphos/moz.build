@@ -16,6 +16,7 @@
 
 LOCAL_INCLUDES += [
     '!/ipc/ipdl/_ipdlheaders',
+    '/embedding/components/windowwatcher',
     '/ipc/chromium/src',
     '/ipc/glue',
     '/widget',

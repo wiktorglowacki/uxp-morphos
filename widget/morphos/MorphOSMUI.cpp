@@ -165,6 +165,7 @@ static nsTArray<TrackedWindow>* sWindows = nullptr;
 static nsTArray<DeferredDisposeWindow>* sDeferredDisposeWindows = nullptr;
 static nsTArray<MorphOSMUIRexxCommand>* sPendingRexx = nullptr;
 static nsTArray<DeferredWindowAction>* sPendingActions = nullptr;
+static nsTArray<ULONG>* sDeferredReturnIds = nullptr;
 
 static void
 InvalidateSignals()
@@ -1516,6 +1517,7 @@ MorphOSMUI::Init(const MorphOSMUIEventCallbacks& aCallbacks)
   if (!sPendingActions) {
     sPendingActions = new nsTArray<DeferredWindowAction>();
   }
+  sDeferredReturnIds = new nsTArray<ULONG>();
   sLastWaitSignals = 0;
   sSignalsStale = true;
 
@@ -1548,6 +1550,8 @@ MorphOSMUI::Shutdown()
 
   delete sPendingActions;
   sPendingActions = nullptr;
+  delete sDeferredReturnIds;
+  sDeferredReturnIds = nullptr;
   delete sPendingRexx;
   sPendingRexx = nullptr;
   delete sWindows;
@@ -1715,6 +1719,8 @@ MorphOSMUI::Pump(uint32_t* aIOSignals)
 
   for (int pass = 0; pass < 4 && sApp; ++pass) {
     nsTArray<ULONG> pendingReturnIds;
+    // Process commands consumed by a modal ahead of later MUI input.
+    pendingReturnIds.SwapElements(*sDeferredReturnIds);
     {
       MuiDispatchGuard guard;
       int zeroTries = 0;
@@ -2324,11 +2330,23 @@ MorphOSMUI::WrapSystemText(const nsACString& aSrc, nsACString& aOut,
 }
 
 /* static */ bool
+MorphOSMUI::NeedsScrollableMessage(const MorphOSMUIModalConfig& aCfg)
+{
+  return aCfg.body.Length() > 60 || aCfg.body.FindCharInSet("\r\n") != kNotFound ||
+         (aCfg.title.Length() > 60 && aCfg.title.Find("://") != kNotFound);
+}
+
+/* static */ bool
+MorphOSMUI::CanRunModalDialog()
+{
+  return IsActive() && !IsIconified() && sMuiDispatchDepth == 0 && !sInModalDialog;
+}
+
+/* static */ bool
 MorphOSMUI::RunModalDialog(const MorphOSMUIModalConfig& aCfg,
                            MorphOSMUIModalResult* aOut)
 {
-  if (!aOut || !IsActive() || IsIconified() || sMuiDispatchDepth > 0 ||
-      sInModalDialog || aCfg.buttons.IsEmpty()) {
+  if (!aOut || !CanRunModalDialog() || aCfg.buttons.IsEmpty()) {
     return false;
   }
 
@@ -2342,7 +2360,18 @@ MorphOSMUI::RunModalDialog(const MorphOSMUIModalConfig& aCfg,
   }
 
   nsAutoCString safeBody;
-  WrapSystemText(aCfg.body, safeBody, 68);
+  StripMuiControlChars(aCfg.body, safeBody);
+  safeBody.ReplaceSubstring("\r\n", "\n");
+  safeBody.ReplaceChar('\r', '\n');
+  const bool hasOrigin = safeTitle.Find("://") != kNotFound;
+  const bool scrollMessage = NeedsScrollableMessage(aCfg);
+  // Gecko puts the requesting origin in the title, which Intuition may clip.
+  if (hasOrigin) {
+    if (!safeBody.IsEmpty()) {
+      safeBody.InsertLiteral("\n\n", 0);
+    }
+    safeBody.Insert(safeTitle, 0);
+  }
 
   nsAutoCString safeLabel1;
   nsAutoCString safeLabel2;
@@ -2383,67 +2412,40 @@ MorphOSMUI::RunModalDialog(const MorphOSMUIModalConfig& aCfg,
     return false;
   };
 
-  // Font-relative minimum width spacer for input/list dialogs so short prompts
-  // stay comfortable and never clip their window title while remaining resizable.
-  if (aCfg.hasInput1 || aCfg.hasSelect) {
-    struct TagItem minRowTags[] = {
-      { MUIA_Group_Horiz, TRUE },
-      { MUIA_FixHeight, 0 },
+  if (scrollMessage) {
+    struct TagItem textTags[] = {
+      { MUIA_Frame, MUIV_Frame_ReadList },
+      { MUIA_Background, MUII_ReadListBack },
+      { MUIA_Floattext_Text, reinterpret_cast<ULONG>(safeBody.get()) },
       { TAG_DONE, 0 }
     };
-    if (Boopsiobject* minRow = MuiNewObj(MUIC_Group, minRowTags)) {
-      static const char kMinPromptWidthTxt[] =
-        "012345678901234567890123456789012345";
-      struct TagItem fixedTags[] = {
-        { MUIA_FixWidthTxt, reinterpret_cast<ULONG>(kMinPromptWidthTxt) },
-        { MUIA_FixHeight, 0 },
-        { TAG_DONE, 0 }
-      };
-      struct TagItem flexTags[] = {
-        { MUIA_FixHeight, 0 },
-        { TAG_DONE, 0 }
-      };
-      Boopsiobject* fixedSpacer = MuiNewObj(MUIC_Rectangle, fixedTags);
-      Boopsiobject* flexSpacer = MuiNewObj(MUIC_Rectangle, flexTags);
-      if (fixedSpacer && flexSpacer) {
-        DoMethod(minRow, OM_ADDMEMBER, fixedSpacer);
-        DoMethod(minRow, OM_ADDMEMBER, flexSpacer);
-        DoMethod(rootGroup, OM_ADDMEMBER, minRow);
-      } else {
-        if (fixedSpacer) {
-          MUI_DisposeObject(fixedSpacer);
-        }
-        if (flexSpacer) {
-          MUI_DisposeObject(flexSpacer);
-        }
-        MUI_DisposeObject(minRow);
-      }
-    }
-  }
-
-  // Framed body text section.
-  if (!safeBody.IsEmpty()) {
-    struct TagItem bodyGroupTags[] = {
-      { MUIA_Frame, MUIV_Frame_Group },
-      { MUIA_Background, MUII_GroupBack },
-      { TAG_DONE, 0 }
-    };
-    Boopsiobject* bodyGroup = MuiNewObj(MUIC_Group, bodyGroupTags);
-    if (!bodyGroup) {
+    Boopsiobject* text = MuiNewObj(MUIC_Floattext, textTags);
+    if (!text) {
       return failRoot();
     }
-    DoMethod(rootGroup, OM_ADDMEMBER, bodyGroup);
-
+    struct TagItem viewTags[] = {
+      { MUIA_Listview_Input, FALSE },
+      { MUIA_Listview_List, reinterpret_cast<ULONG>(text) },
+      { MUIA_CycleChain, 1 },
+      { TAG_DONE, 0 }
+    };
+    Boopsiobject* view = MuiNewObj(MUIC_Listview, viewTags);
+    if (!view) {
+      MUI_DisposeObject(text);
+      return failRoot();
+    }
+    DoMethod(rootGroup, OM_ADDMEMBER, view);
+  } else if (!safeBody.IsEmpty()) {
     struct TagItem textTags[] = {
       { MUIA_Text_Contents, reinterpret_cast<ULONG>(safeBody.get()) },
       { MUIA_Text_SetMax, FALSE },
       { TAG_DONE, 0 }
     };
-    Boopsiobject* textObj = MuiNewObj(MUIC_Text, textTags);
-    if (!textObj) {
+    Boopsiobject* text = MuiNewObj(MUIC_Text, textTags);
+    if (!text) {
       return failRoot();
     }
-    DoMethod(bodyGroup, OM_ADDMEMBER, textObj);
+    DoMethod(rootGroup, OM_ADDMEMBER, text);
   }
 
   // Optional 1 or 2 string inputs.
@@ -2640,6 +2642,8 @@ MorphOSMUI::RunModalDialog(const MorphOSMUIModalConfig& aCfg,
 
   struct TagItem winTags[] = {
     { MUIA_Window_Title, reinterpret_cast<ULONG>(safeTitle.get()) },
+    { scrollMessage || aCfg.hasInput1 || aCfg.hasSelect ? MUIA_Window_Width : TAG_IGNORE,
+      static_cast<ULONG>(MUIV_Window_Width_Visible(33)) },
     { refWin ? MUIA_Window_RefWindow : TAG_IGNORE, reinterpret_cast<ULONG>(refWin) },
     { MUIA_Window_NoMenus, TRUE },
     { MUIA_Window_RootObject, reinterpret_cast<ULONG>(rootGroup) },
@@ -2748,6 +2752,15 @@ MorphOSMUI::RunModalDialog(const MorphOSMUIModalConfig& aCfg,
       running = false;
     } else if (id == kMuiIdIconifiedTrue || id == kMuiIdIconifiedFalse) {
       HandleReturnID(id);
+      if (id == kMuiIdIconifiedFalse) {
+        SetAttrs(dlg, MUIA_Window_Activate, TRUE, TAG_DONE);
+        if (struct Window* intuWin = GetIntuitionWindow(dlg)) {
+          WindowToFront(intuWin);
+          ActivateWindow(intuWin);
+        }
+      }
+    } else if (id != 0) {
+      sDeferredReturnIds->AppendElement(id);
     }
 
     if (running && id == 0) {
