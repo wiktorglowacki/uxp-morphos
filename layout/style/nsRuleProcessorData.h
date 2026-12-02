@@ -343,6 +343,8 @@ struct MOZ_STACK_CLASS TreeMatchContext {
   // (If it is, we need to set slow selector bits on nodes indicating
   // that certain restyling needs to happen.)
   const bool mForStyling;
+  // Attribute and state changes can expose a :has() anchor before it matches.
+  bool mRecordSelectorDependencies;
 
  private:
   // When mVisitedHandling is eRelevantLinkUnvisited, this is set to true if a
@@ -434,6 +436,7 @@ struct MOZ_STACK_CLASS TreeMatchContext {
                    nsIDocument* aDocument,
                    MatchVisited aMatchVisited = eMatchVisitedDefault)
     : mForStyling(aForStyling)
+    , mRecordSelectorDependencies(aForStyling)
     , mHaveRelevantLink(false)
     , mHaveSpecifiedScope(false)
     , mVisitedHandling(aVisitedHandling)
@@ -647,6 +650,7 @@ struct MOZ_STACK_CLASS StateRuleProcessorData :
                                         aTreeMatchContext),
       mStateMask(aStateMask)
   {
+    aTreeMatchContext.mRecordSelectorDependencies = true;
     NS_PRECONDITION(!aTreeMatchContext.mForStyling, "Not styling here!");
   }
   // |HasStateDependentStyle| for which state(s)?
@@ -695,6 +699,7 @@ struct MOZ_STACK_CLASS AttributeRuleProcessorData :
       mModType(aModType),
       mAttrHasChanged(aAttrHasChanged)
   {
+    aTreeMatchContext.mRecordSelectorDependencies = true;
     NS_PRECONDITION(!aTreeMatchContext.mForStyling, "Not styling here!");
   }
   int32_t mNameSpaceID; // Namespace of the attribute involved.
@@ -730,7 +735,13 @@ enum class SelectorMatchesFlags : uint8_t
 
   // The selector should be blocked from matching because it is called
   // from outside the shadow tree.
-  IS_OUTSIDE_SHADOW_TREE = 1 << 3
+  IS_OUTSIDE_SHADOW_TREE = 1 << 3,
+
+  // The selector is a negated selector inside a Selector::mNegations chain.
+  IS_NEGATION_CHAIN = 1 << 4,
+
+  // Defer top-level :has() evaluation until outer combinators match.
+  DEFER_HAS = 1 << 5
 };
 MOZ_MAKE_ENUM_CLASS_BITWISE_OPERATORS(SelectorMatchesFlags)
 
@@ -747,6 +758,9 @@ enum SelectorMatchesTreeFlags
   // finding, an ancestor element that has an eRestyle_SomeDescendants
   // restyle hint pending.
   eMatchOnConditionalRestyleAncestor = 0x2,
+
+  // A complex selector-list argument inside :has() can inspect nodes outside its anchor.
+  eRecordRelativeArgumentDependencies = 0x4,
 };
 
 #endif /* !defined(nsRuleProcessorData_h_) */

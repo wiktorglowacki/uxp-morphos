@@ -403,15 +403,19 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode)
   Element* affectedRoot = nullptr;
   for (nsINode* node = aNode; node; node = node->GetParentNode()) {
     auto dependency = nsCSSRuleUtils::GetHasDependency(node);
-    if (dependency == nsCSSRuleUtils::HasDependency::None ||
+    if (dependency == nsCSSRuleUtils::HasDependency::Subtree ||
+        (dependency == nsCSSRuleUtils::HasDependency::Self && node == aNode) ||
         (dependency == nsCSSRuleUtils::HasDependency::Children &&
-         node != aNode && node != aNode->GetParentNode())) {
-      continue;
+         (node == aNode || node == aNode->GetParentNode()))) {
+      if (node->IsElement()) {
+        affectedRoot = node->AsElement();
+      } else if (ShadowRoot* shadow = ShadowRoot::FromNode(node)) {
+        affectedRoot = shadow->GetHost();
+      }
     }
-    if (node->IsElement()) {
-      affectedRoot = node->AsElement();
-    } else if (ShadowRoot* shadow = ShadowRoot::FromNode(node)) {
-      affectedRoot = shadow->GetHost();
+    // :has() searches DOM child lists, which exclude native anonymous roots.
+    if (node->IsContent() && node->AsContent()->IsRootOfNativeAnonymousSubtree()) {
+      break;
     }
   }
 

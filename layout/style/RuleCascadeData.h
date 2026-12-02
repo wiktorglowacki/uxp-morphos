@@ -13,6 +13,7 @@
 #include "mozilla/SheetType.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/css/StyleRule.h"
+#include "nsCSSPseudoClasses.h"
 #include "nsContentUtils.h"
 #include "nsCSSRules.h"
 #include "nsExpirationTracker.h"
@@ -73,6 +74,37 @@ struct RuleValue : RuleSelectorPair
   uint32_t mAncestorSelectorHashes[eMaxAncestorHashes];
 
 private:
+  bool CollectCompoundAncestorHashes(nsCSSSelector* aCompound,
+                                     bool aQuirksMode,
+                                     size_t& aHashIndex)
+  {
+    if (!aQuirksMode) {
+      for (nsAtomList* ids = aCompound->mIDList; ids; ids = ids->mNext) {
+        mAncestorSelectorHashes[aHashIndex++] = ids->mAtom->hash();
+        if (aHashIndex == eMaxAncestorHashes) {
+          return true;
+        }
+      }
+
+      for (nsAtomList* classes = aCompound->mClassList; classes;
+           classes = classes->mNext) {
+        mAncestorSelectorHashes[aHashIndex++] = classes->mAtom->hash();
+        if (aHashIndex == eMaxAncestorHashes) {
+          return true;
+        }
+      }
+    }
+
+    if (aCompound->mLowercaseTag &&
+        aCompound->mCasedTag == aCompound->mLowercaseTag) {
+      mAncestorSelectorHashes[aHashIndex++] = aCompound->mLowercaseTag->hash();
+      if (aHashIndex == eMaxAncestorHashes) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void CollectAncestorHashes(bool aQuirksMode)
   {
     // Collect up our mAncestorSelectorHashes.  It's not clear whether it's
@@ -93,33 +125,33 @@ private:
       // whatever info we can from it into mAncestorSelectorHashes.
       // But in qurks mode, don't grab IDs and classes because those
       // need to be matched case-insensitively.
-      if (!aQuirksMode) {
-        nsAtomList* ids = sel->mIDList;
-        while (ids) {
-          mAncestorSelectorHashes[hashIndex++] = ids->mAtom->hash();
-          if (hashIndex == eMaxAncestorHashes) {
-            return;
-          }
-          ids = ids->mNext;
-        }
-
-        nsAtomList* classes = sel->mClassList;
-        while (classes) {
-          mAncestorSelectorHashes[hashIndex++] = classes->mAtom->hash();
-          if (hashIndex == eMaxAncestorHashes) {
-            return;
-          }
-          classes = classes->mNext;
-        }
+      if (CollectCompoundAncestorHashes(sel, aQuirksMode, hashIndex)) {
+        return;
       }
 
-      // Only put in the tag name if it's all-lowercase.  Otherwise we run into
-      // trouble because we may test the wrong one of mLowercaseTag and
-      // mCasedTag against the filter.
-      if (sel->mLowercaseTag && sel->mCasedTag == sel->mLowercaseTag) {
-        mAncestorSelectorHashes[hashIndex++] = sel->mLowercaseTag->hash();
-        if (hashIndex == eMaxAncestorHashes) {
-          return;
+      if (!sel->mIDList && !sel->mClassList && !sel->mLowercaseTag) {
+        for (nsPseudoClassList* pseudo = sel->mPseudoClassList;
+             pseudo;
+             pseudo = pseudo->mNext) {
+          if (pseudo->mType == CSSPseudoClassType::is ||
+              pseudo->mType == CSSPseudoClassType::where ||
+              pseudo->mType == CSSPseudoClassType::matches ||
+              pseudo->mType == CSSPseudoClassType::any ||
+              pseudo->mType == CSSPseudoClassType::mozAny) {
+            nsCSSSelectorList* list = pseudo->u.mSelectorList;
+            if (list && !list->mNext && list->mSelectors) {
+              for (nsCSSSelector* inner = list->mSelectors; inner;
+                   inner = inner->mNext) {
+                if (inner != list->mSelectors &&
+                    !NS_IS_ANCESTOR_OPERATOR(inner->mOperator)) {
+                  continue;
+                }
+                if (CollectCompoundAncestorHashes(inner, aQuirksMode, hashIndex)) {
+                  return;
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -139,8 +171,8 @@ private:
  * if mSelector points to the |p| nsCSSSelector, mRightmostSelector would
  * point to the |span| nsCSSSelector.
  *
- * Both mSelector and mRightmostSelector are always top-level selectors,
- * i.e. they aren't selectors within a :not() or :-moz-any().
+ * For a combinator inside a selector-list argument, mSelector points to
+ * its left compound and mRightmostSelector is null.
  */
 struct SelectorPair
 {
@@ -149,7 +181,7 @@ struct SelectorPair
     , mRightmostSelector(aRightmostSelector)
   {
     MOZ_ASSERT(aSelector);
-    MOZ_ASSERT(mRightmostSelector);
+    MOZ_ASSERT(mRightmostSelector || mSelector->mOperator);
   }
   SelectorPair(const SelectorPair& aOther) = default;
   nsCSSSelector* const mSelector;
@@ -197,6 +229,9 @@ protected:
   void AppendRuleToTable(PLDHashTable* aTable,
                          const void* aKey,
                          const RuleSelectorPair& aRuleInfo);
+  void AppendRuleToTable(PLDHashTable* aTable,
+                         const void* aKey,
+                         const RuleValue& aRuleInfo);
   void AppendUniversalRule(const RuleSelectorPair& aRuleInfo);
 
   int32_t mRuleCount;
@@ -267,6 +302,8 @@ struct RuleCascadeData
     CSSPseudoElementType::Count)];
   nsTArray<StateSelector> mStateSelectors;
   EventStates mSelectorDocumentStates;
+  enum class HasHostDependency { None, Host, HostContext };
+  HasHostDependency mHasHostDependency;
   EventStates mHasDependentStates;
   nsTHashtable<nsPtrHashKey<nsIAtom>> mHasDependentAttributes;
   nsTHashtable<nsPtrHashKey<nsIAtom>> mHasDependentClasses;
@@ -336,6 +373,7 @@ struct RuleCascadeData
   bool AddRule(RuleSelectorPair* aRuleInfo);
 
 private:
+  void RestyleHasHost(ElementDependentRuleProcessorData* aData);
   static const PLDHashTableOps AtomSelector_CSOps;
   static const PLDHashTableOps AtomSelector_CIOps;
 };

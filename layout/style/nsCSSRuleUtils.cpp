@@ -468,14 +468,45 @@ AttrMatchesParsedValue(const nsAttrSelector* aAttrSelector,
   }
 }
 
+/* static */ nsCSSRuleUtils::HasDependency
+nsCSSRuleUtils::GetHasDependency(nsINode* aNode)
+{
+  if (!aNode->HasProperties()) {
+    return HasDependency::None;
+  }
+  return static_cast<HasDependency>(reinterpret_cast<uintptr_t>(
+    aNode->GetProperty(nsGkAtoms::hasSelectorDependency)));
+}
+
+static void
+NoteHasDependency(nsINode* aNode, nsCSSRuleUtils::HasDependency aDependency)
+{
+  if (nsCSSRuleUtils::GetHasDependency(aNode) < aDependency) {
+    aNode->SetProperty(nsGkAtoms::hasSelectorDependency,
+                       reinterpret_cast<void*>(aDependency));
+  }
+}
+
+static nsIContent*
+ParentForChildSelector(Element* aElement, TreeMatchContext& aTreeMatchContext)
+{
+  nsIContent* parent = aElement->GetParent();
+  if (parent && aTreeMatchContext.mRelativeSelectorAnchor &&
+      aTreeMatchContext.mRecordSelectorDependencies) {
+    // A sibling insertion can change an inspected element's position.
+    NoteHasDependency(parent, nsCSSRuleUtils::HasDependency::Self);
+  }
+  return parent;
+}
+
 static inline bool
 edgeChildMatches(Element* aElement,
                  TreeMatchContext& aTreeMatchContext,
                  bool checkFirst,
                  bool checkLast)
 {
-  nsIContent* parent = aElement->GetParent();
-  if (parent && aTreeMatchContext.mForStyling)
+  nsIContent* parent = ParentForChildSelector(aElement, aTreeMatchContext);
+  if (parent && aTreeMatchContext.mRecordSelectorDependencies)
     parent->SetFlags(NODE_HAS_EDGE_CHILD_SELECTOR);
 
   return (!checkFirst || aTreeMatchContext.mNthIndexCache.GetNthIndex(
@@ -491,8 +522,8 @@ nthChildGenericMatches(Element* aElement,
                        bool isOfType,
                        bool isFromEnd)
 {
-  nsIContent* parent = aElement->GetParent();
-  if (parent && aTreeMatchContext.mForStyling) {
+  nsIContent* parent = ParentForChildSelector(aElement, aTreeMatchContext);
+  if (parent && aTreeMatchContext.mRecordSelectorDependencies) {
     if (isFromEnd)
       parent->SetFlags(NODE_HAS_SLOW_SELECTOR);
     else
@@ -528,8 +559,8 @@ edgeOfTypeMatches(Element* aElement,
                   bool checkFirst,
                   bool checkLast)
 {
-  nsIContent* parent = aElement->GetParent();
-  if (parent && aTreeMatchContext.mForStyling) {
+  nsIContent* parent = ParentForChildSelector(aElement, aTreeMatchContext);
+  if (parent && aTreeMatchContext.mRecordSelectorDependencies) {
     if (checkLast)
       parent->SetFlags(NODE_HAS_SLOW_SELECTOR);
     else
@@ -550,7 +581,7 @@ checkGenericEmptyMatches(Element* aElement,
   nsIContent* child = nullptr;
   int32_t index = -1;
 
-  if (aTreeMatchContext.mForStyling)
+  if (aTreeMatchContext.mRecordSelectorDependencies)
     aElement->SetFlags(NODE_HAS_EMPTY_SELECTOR);
 
   do {
@@ -793,7 +824,8 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
 
   const bool isOutsideShadowTree =
     !!(aSelectorFlags & SelectorMatchesFlags::IS_OUTSIDE_SHADOW_TREE);
-  const bool isNegated = (aDependence != nullptr);
+  const bool isNegated =
+    !!(aSelectorFlags & SelectorMatchesFlags::IS_NEGATION_CHAIN);
   // The selectors for which we set node bits are, unfortunately, early
   // in this function (because they're pseudo-classes, which are
   // generally quick to test, and thus earlier).  If they were later,
@@ -979,13 +1011,16 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
                                    pseudoClass,
                                    aNodeMatchContext,
                                    aTreeMatchContext,
-                                   true)) {
+                                   true,
+                                   false,
+                                   aDependence)) {
             return false;
           }
         } break;
 
         case CSSPseudoClassType::has: {
-          if (!RelativeSelectorListMatches(aElement,
+          if (!(aSelectorFlags & SelectorMatchesFlags::DEFER_HAS) &&
+              !RelativeSelectorListMatches(aElement,
                                            pseudoClass->u.mSelectorList,
                                            aTreeMatchContext)) {
             return false;
@@ -1007,14 +1042,16 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
                                    aNodeMatchContext,
                                    aTreeMatchContext,
                                    false,
-                                   true)) {
+                                   true,
+                                   aDependence)) {
             return false;
           }
         } break;
 
         case CSSPseudoClassType::mozAnyPrivate: {
           if (!SelectorListMatches(
-                aElement, pseudoClass, aNodeMatchContext, aTreeMatchContext)) {
+                aElement, pseudoClass, aNodeMatchContext, aTreeMatchContext,
+                false, false, aDependence)) {
             return false;
           }
         } break;
@@ -1085,7 +1122,8 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
           NodeMatchContext nodeContext(aNodeMatchContext.mStateMask,
                                        aNodeMatchContext.mIsRelevantLink);
           if (!SelectorListMatches(
-                aElement, pseudoClass, nodeContext, aTreeMatchContext)) {
+                aElement, pseudoClass, nodeContext, aTreeMatchContext,
+                false, false, aDependence)) {
             return false;
           }
         } break;
@@ -1138,9 +1176,9 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
 
         case CSSPseudoClassType::firstNode: {
           nsIContent* firstNode = nullptr;
-          nsIContent* parent = aElement->GetParent();
+          nsIContent* parent = ParentForChildSelector(aElement, aTreeMatchContext);
           if (parent) {
-            if (aTreeMatchContext.mForStyling)
+            if (aTreeMatchContext.mRecordSelectorDependencies)
               parent->SetFlags(NODE_HAS_EDGE_CHILD_SELECTOR);
 
             int32_t index = -1;
@@ -1163,9 +1201,9 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
 
         case CSSPseudoClassType::lastNode: {
           nsIContent* lastNode = nullptr;
-          nsIContent* parent = aElement->GetParent();
+          nsIContent* parent = ParentForChildSelector(aElement, aTreeMatchContext);
           if (parent) {
-            if (aTreeMatchContext.mForStyling)
+            if (aTreeMatchContext.mRecordSelectorDependencies)
               parent->SetFlags(NODE_HAS_EDGE_CHILD_SELECTOR);
 
             uint32_t index = parent->GetChildCount();
@@ -1403,13 +1441,13 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
                                 negation,
                                 aNodeMatchContext,
                                 aTreeMatchContext,
-                                SelectorMatchesFlags::IS_PSEUDO_CLASS_ARGUMENT,
+                                SelectorMatchesFlags::IS_PSEUDO_CLASS_ARGUMENT |
+                                  SelectorMatchesFlags::IS_NEGATION_CHAIN,
                                 &dependence);
-      // If the selector does match due to the dependence on
-      // aNodeMatchContext.mStateMask, then we want to keep result true
-      // so that the final result of SelectorMatches is true.  Doing so
-      // tells StateEnumFunc that there is a dependence on the state.
       result = result || dependence;
+      if (aDependence && dependence) {
+        *aDependence = true;
+      }
     }
   }
   return result;
@@ -1475,9 +1513,12 @@ nsCSSRuleUtils::SelectorMatchesTree(Element* aPrevElement,
         parent = prevElement->GetFlattenedTreeParent();
       }
       if (parent) {
-        if (aTreeMatchContext.mForStyling)
+        if (aTreeMatchContext.mRecordSelectorDependencies)
           parent->SetFlags(NODE_HAS_SLOW_SELECTOR_LATER_SIBLINGS);
 
+        if (aFlags & eRecordRelativeArgumentDependencies) {
+          NoteHasDependency(parent, HasDependency::Children);
+        }
         element = prevElement->GetPreviousElementSibling();
       }
     }
@@ -1508,6 +1549,9 @@ nsCSSRuleUtils::SelectorMatchesTree(Element* aPrevElement,
       // element parents.
       if (content && content->IsElement()) {
         element = content->AsElement();
+        if (aFlags & eRecordRelativeArgumentDependencies) {
+          NoteHasDependency(element, HasDependency::Self);
+        }
         if (aTreeMatchContext.mForScopedStyle) {
           // We are moving up to the parent element; tell the
           // TreeMatchContext, so that in case this element is the
@@ -1626,8 +1670,10 @@ nsCSSRuleUtils::SelectorListMatches(Element* aElement,
                                     TreeMatchContext& aTreeMatchContext,
                                     SelectorMatchesFlags aSelectorFlags,
                                     bool aIsForgiving,
-                                    bool aPreventComplexSelectors)
+                                    bool aPreventComplexSelectors,
+                                    bool* const aDependence)
 {
+  aSelectorFlags &= ~SelectorMatchesFlags::DEFER_HAS;
   while (aList) {
     nsCSSSelector* selector = aList->mSelectors;
     // Forgiving selector lists are allowed to be empty, but they
@@ -1640,13 +1686,19 @@ nsCSSRuleUtils::SelectorListMatches(Element* aElement,
     if (aPreventComplexSelectors) {
       NS_ASSERTION(!selector->mNext, "Shouldn't have complex selectors");
     }
+    bool dependence = false;
     if (SelectorMatches(aElement,
                         selector,
                         aNodeMatchContext,
                         aTreeMatchContext,
-                        aSelectorFlags)) {
+                        aSelectorFlags,
+                        aDependence ? &dependence : nullptr)) {
       nsCSSSelector* next = selector->mNext;
       SelectorMatchesTreeFlags selectorTreeFlags = SelectorMatchesTreeFlags(0);
+      if (aTreeMatchContext.mRelativeSelectorAnchor &&
+          aTreeMatchContext.mRecordSelectorDependencies) {
+        selectorTreeFlags = eRecordRelativeArgumentDependencies;
+      }
       // Try to look for the closest ancestor link element if we're processing
       // the selector list argument of a pseudo-class, but only if for a new style context (see SelectorMatches).
       if (!aNodeMatchContext.mIsRelevantLink &&
@@ -1658,6 +1710,9 @@ nsCSSRuleUtils::SelectorListMatches(Element* aElement,
 
       if (!next || SelectorMatchesTree(
                      aElement, next, aTreeMatchContext, selectorTreeFlags)) {
+        if (aDependence && dependence) {
+          *aDependence = true;
+        }
         return true;
       }
     }
@@ -1674,7 +1729,8 @@ nsCSSRuleUtils::SelectorListMatches(Element* aElement,
                                     NodeMatchContext& aNodeMatchContext,
                                     TreeMatchContext& aTreeMatchContext,
                                     bool aIsForgiving,
-                                    bool aPreventComplexSelectors)
+                                    bool aPreventComplexSelectors,
+                                    bool* const aDependence)
 {
   return SelectorListMatches(aElement,
                              aList->u.mSelectorList,
@@ -1682,7 +1738,8 @@ nsCSSRuleUtils::SelectorListMatches(Element* aElement,
                              aTreeMatchContext,
                              SelectorMatchesFlags::IS_PSEUDO_CLASS_ARGUMENT,
                              aIsForgiving,
-                             aPreventComplexSelectors);
+                             aPreventComplexSelectors,
+                             aDependence);
 }
 
 static inline bool
@@ -1731,25 +1788,6 @@ matchesSubtree(nsIContent* aRoot,
   return false;
 }
 
-/* static */ nsCSSRuleUtils::HasDependency
-nsCSSRuleUtils::GetHasDependency(nsINode* aNode)
-{
-  if (!aNode->HasProperties()) {
-    return HasDependency::None;
-  }
-  return static_cast<HasDependency>(reinterpret_cast<uintptr_t>(
-    aNode->GetProperty(nsGkAtoms::hasSelectorDependency)));
-}
-
-static void
-NoteHasDependency(nsINode* aNode, nsCSSRuleUtils::HasDependency aDependency)
-{
-  if (nsCSSRuleUtils::GetHasDependency(aNode) < aDependency) {
-    aNode->SetProperty(nsGkAtoms::hasSelectorDependency,
-                       reinterpret_cast<void*>(aDependency));
-  }
-}
-
 static bool
 NeedsDeepChildDependency(Element* aAnchor, nsCSSSelector* aFirst,
                          bool aSingleCompound, TreeMatchContext& aContext)
@@ -1789,7 +1827,7 @@ nsCSSRuleUtils::RelativeSelectorListMatches(
   MOZ_ASSERT(aAnchor);
   MOZ_ASSERT(aList);
 
-  if (aTreeMatchContext.mForStyling) {
+  if (aTreeMatchContext.mRecordSelectorDependencies) {
     aAnchor->OwnerDoc()->SetHasHasSelectorDependency();
     HasDependency dependency = HasDependency::None;
     for (nsCSSSelectorList* rel = aList; rel; rel = rel->mNext) {

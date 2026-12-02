@@ -67,16 +67,18 @@ struct nsCSSRuleUtils
                                   TreeMatchContext& aTreeMatchContext,
                                   SelectorMatchesFlags aSelectorFlags,
                                   bool aIsForgiving = false,
-                                  bool aPreventComplexSelectors = false);
+                                  bool aPreventComplexSelectors = false,
+                                  bool* const aDependence = nullptr);
 
   static bool SelectorListMatches(Element* aElement,
                                   nsPseudoClassList* aList,
                                   NodeMatchContext& aNodeMatchContext,
                                   TreeMatchContext& aTreeMatchContext,
                                   bool aIsForgiving = false,
-                                  bool aPreventComplexSelectors = false);
+                                  bool aPreventComplexSelectors = false,
+                                  bool* const aDependence = nullptr);
 
-  enum class HasDependency : uintptr_t { None, Children, Subtree };
+  enum class HasDependency : uintptr_t { None, Self, Children, Subtree };
   static HasDependency GetHasDependency(nsINode* aNode);
 
   static bool RelativeSelectorListMatches(

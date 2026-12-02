@@ -19,6 +19,7 @@
 #include "PLDHashTable.h"
 #include "nsICSSPseudoComparator.h"
 #include "mozilla/MemoryReporting.h"
+#include "mozilla/RestyleManager.h"
 #include "mozilla/css/GroupRule.h"
 #include "nsIDocument.h"
 #include "nsPresContext.h"
@@ -375,13 +376,21 @@ RuleHash::~RuleHash()
 void
 RuleHash::AppendRuleToTable(PLDHashTable* aTable,
                             const void* aKey,
-                            const RuleSelectorPair& aRuleInfo)
+                            const RuleValue& aRuleInfo)
 {
   // Get a new or existing entry.
   auto entry = static_cast<RuleHashTableEntry*>(aTable->Add(aKey, fallible));
   if (!entry)
     return;
-  entry->mRules.AppendElement(RuleValue(aRuleInfo, mRuleCount++, mQuirksMode));
+  entry->mRules.AppendElement(aRuleInfo);
+}
+
+void
+RuleHash::AppendRuleToTable(PLDHashTable* aTable,
+                            const void* aKey,
+                            const RuleSelectorPair& aRuleInfo)
+{
+  AppendRuleToTable(aTable, aKey, RuleValue(aRuleInfo, mRuleCount++, mQuirksMode));
 }
 
 /* static */ void
@@ -420,6 +429,39 @@ SelectorContainsPseudoClass(nsCSSSelector* aSelector, CSSPseudoClassType aType)
   return false;
 }
 
+static nsPseudoClassList*
+FindIndexableSelectorListPseudo(nsCSSSelector* aSelector)
+{
+  for (nsPseudoClassList* pseudo = aSelector->mPseudoClassList;
+       pseudo;
+       pseudo = pseudo->mNext) {
+    if (pseudo->mType != CSSPseudoClassType::is &&
+        pseudo->mType != CSSPseudoClassType::where &&
+        pseudo->mType != CSSPseudoClassType::matches &&
+        pseudo->mType != CSSPseudoClassType::any &&
+        pseudo->mType != CSSPseudoClassType::mozAny) {
+      continue;
+    }
+    nsCSSSelectorList* list = pseudo->u.mSelectorList;
+    if (!list) {
+      continue;
+    }
+    bool ok = true;
+    for (nsCSSSelectorList* l = list; l; l = l->mNext) {
+      nsCSSSelector* s = l->mSelectors;
+      if (!s || (!s->mIDList && !s->mClassList && !s->mLowercaseTag) ||
+          SelectorContainsPseudoClass(s, CSSPseudoClassType::part)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      return pseudo;
+    }
+  }
+  return nullptr;
+}
+
 void
 RuleHash::AppendRule(const RuleSelectorPair& aRuleInfo)
 {
@@ -448,6 +490,26 @@ RuleHash::AppendRule(const RuleSelectorPair& aRuleInfo)
     AppendRuleToTable(
       &mNameSpaceTable, NS_INT32_TO_PTR(selector->mNameSpace), aRuleInfo);
     RULE_HASH_STAT_INCREMENT(mNameSpaceSelectors);
+  } else if (nsPseudoClassList* listPseudo =
+               FindIndexableSelectorListPseudo(selector)) {
+    RuleValue ruleValue(aRuleInfo, mRuleCount++, mQuirksMode);
+    for (nsCSSSelectorList* l = listPseudo->u.mSelectorList; l; l = l->mNext) {
+      nsCSSSelector* s = l->mSelectors;
+      if (s->mIDList) {
+        AppendRuleToTable(&mIdTable, s->mIDList->mAtom, ruleValue);
+        RULE_HASH_STAT_INCREMENT(mIdSelectors);
+      } else if (s->mClassList) {
+        AppendRuleToTable(&mClassTable, s->mClassList->mAtom, ruleValue);
+        RULE_HASH_STAT_INCREMENT(mClassSelectors);
+      } else {
+        AppendRuleToTagTable(&mTagTable, s->mLowercaseTag, ruleValue);
+        RULE_HASH_STAT_INCREMENT(mTagSelectors);
+        if (s->mCasedTag && s->mCasedTag != s->mLowercaseTag) {
+          AppendRuleToTagTable(&mTagTable, s->mCasedTag, ruleValue);
+          RULE_HASH_STAT_INCREMENT(mTagSelectors);
+        }
+      }
+    }
   } else { // universal tag selector
     AppendUniversalRule(aRuleInfo);
     RULE_HASH_STAT_INCREMENT(mUniversalSelectors);
@@ -514,6 +576,17 @@ LookForTargetPseudo(nsCSSSelector* aSelector,
   return true;
 }
 
+static inline bool
+HasTopLevelHasPseudo(nsCSSSelector* aSelector)
+{
+  for (nsPseudoClassList* p = aSelector->mPseudoClassList; p; p = p->mNext) {
+    if (p->mType == CSSPseudoClassType::has) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static inline void
 ContentEnumFunc(const RuleValue& value,
                 nsCSSSelector* aSelector,
@@ -571,9 +644,24 @@ ContentEnumFunc(const RuleValue& value,
     selector = selector->mNext;
   }
 
+  // The document element has no element ancestor or sibling. Reject the
+  // combinator before matching :has() can register a document-wide dependency.
+  if (selector->mNext &&
+      data->mElement->GetParentNode() == data->mElement->OwnerDoc()) {
+    return;
+  }
+
+  const bool deferHas =
+    selector->mNext &&
+    !selector->HasPartPseudo() &&
+    !data->mTreeMatchContext.mForAssignedSlot &&
+    HasTopLevelHasPseudo(selector);
   SelectorMatchesFlags selectorFlags = SelectorMatchesFlags::NONE;
   if (aSelector->IsPseudoElement()) {
     selectorFlags |= SelectorMatchesFlags::HAS_PSEUDO_ELEMENT;
+  }
+  if (deferHas) {
+    selectorFlags |= SelectorMatchesFlags::DEFER_HAS;
   }
   if (nsCSSRuleUtils::SelectorMatches(data->mElement,
                                       selector,
@@ -596,6 +684,17 @@ ContentEnumFunc(const RuleValue& value,
                    data->mTreeMatchContext,
                    nodeContext.mIsRelevantLink ? SelectorMatchesTreeFlags(0)
                                                : eLookForRelevantLink)) {
+      if (deferHas) {
+        for (nsPseudoClassList* p = selector->mPseudoClassList; p; p = p->mNext) {
+          if (p->mType == CSSPseudoClassType::has &&
+              !nsCSSRuleUtils::RelativeSelectorListMatches(
+                data->mElement,
+                p->u.mSelectorList,
+                data->mTreeMatchContext)) {
+            return;
+          }
+        }
+      }
       css::Declaration* declaration = value.mRule->GetDeclaration();
       declaration->SetImmutable();
       data->mRuleWalker->Forward(declaration);
@@ -688,6 +787,7 @@ RuleHash::EnumerateAllRules(Element* aElement,
 #endif
     bool isForAssignedSlot = aData->mTreeMatchContext.mForAssignedSlot;
     // Merge the lists while there are still multiple lists to merge.
+    int32_t lastRuleIndex = -1;
     while (valueCount > 1) {
       int32_t valueIndex = 0;
       int32_t lowestRuleIndex = mEnumList[valueIndex].mCurValue->mIndex;
@@ -699,8 +799,11 @@ RuleHash::EnumerateAllRules(Element* aElement,
         }
       }
       const RuleValue* cur = mEnumList[valueIndex].mCurValue;
-      aData->mTreeMatchContext.mForAssignedSlot = isForAssignedSlot;
-      ContentEnumFunc(*cur, cur->mSelector, aData, aNodeContext, filter);
+      if (cur->mIndex != lastRuleIndex) {
+        lastRuleIndex = cur->mIndex;
+        aData->mTreeMatchContext.mForAssignedSlot = isForAssignedSlot;
+        ContentEnumFunc(*cur, cur->mSelector, aData, aNodeContext, filter);
+      }
       cur++;
       if (cur == mEnumList[valueIndex].mEnd) {
         mEnumList[valueIndex] = mEnumList[--valueCount];
@@ -714,8 +817,11 @@ RuleHash::EnumerateAllRules(Element* aElement,
                               *end = mEnumList[0].mEnd;
          value != end;
          ++value) {
-      aData->mTreeMatchContext.mForAssignedSlot = isForAssignedSlot;
-      ContentEnumFunc(*value, value->mSelector, aData, aNodeContext, filter);
+      if (value->mIndex != lastRuleIndex) {
+        lastRuleIndex = value->mIndex;
+        aData->mTreeMatchContext.mForAssignedSlot = isForAssignedSlot;
+        ContentEnumFunc(*value, value->mSelector, aData, aNodeContext, filter);
+      }
     }
   }
 }
@@ -823,6 +929,7 @@ RuleCascadeData::RuleCascadeData(bool aQuirksMode)
   : mRuleHash(aQuirksMode)
   , mStateSelectors()
   , mSelectorDocumentStates(0)
+  , mHasHostDependency(HasHostDependency::None)
   , mHasDependentStates(0)
   , mHasDependentAttributes()
   , mHasDependentClasses()
@@ -1006,6 +1113,24 @@ RestyleHintForOp(char16_t oper)
   return eRestyle_Self;
 }
 
+void
+RuleCascadeData::RestyleHasHost(ElementDependentRuleProcessorData* aData)
+{
+  // The host rule walk supplies the owner of the shadow stylesheet.
+  nsIContent* host = aData->mTreeMatchContext.mScopedRoot;
+  for (nsIContent* ancestor = host; ancestor;
+       ancestor = ancestor->GetFlattenedTreeParent()) {
+    if (ancestor == aData->mElement) {
+      aData->mPresContext->RestyleManager()->PostRestyleEvent(
+        host->AsElement(), eRestyle_Subtree, nsChangeHint(0));
+      break;
+    }
+    if (mHasHostDependency != HasHostDependency::HostContext) {
+      break;
+    }
+  }
+}
+
 /**
  * Look up the content node in the state rule list, which points to
  * any (CSS2 definition) simple selector (whether or not it is the
@@ -1025,6 +1150,11 @@ RuleCascadeData::HasStateDependentStyle(
   nsRestyleHint& aHint)
 {
   bool isPseudoElement = aPseudoType != CSSPseudoElementType::NotPseudo;
+  if (!isPseudoElement && mHasHostDependency != HasHostDependency::None &&
+      aData->mTreeMatchContext.mOnlyMatchHostPseudo &&
+      HasHasDependentState(aStateMask)) {
+    RestyleHasHost(aData);
+  }
 
   StateSelector *iter = mStateSelectors.Elements(),
                      *end = iter + mStateSelectors.Length();
@@ -1228,6 +1358,13 @@ RuleCascadeData::HasAttributeDependentStyle(
   AttributeEnumData* aEnumData,
   mozilla::RestyleHintData& aRestyleHintDataResult)
 {
+  if (aData->mAttrHasChanged && mHasHostDependency != HasHostDependency::None &&
+      aData->mTreeMatchContext.mOnlyMatchHostPseudo &&
+      HasHasDependentAttribute(aData->mElement, aData->mNameSpaceID,
+                               aData->mAttribute, aData->mModType,
+                               aData->mOtherValue)) {
+    RestyleHasHost(aData);
+  }
   // Since we get both before and after notifications for attributes, we
   // don't have to ignore aData->mAttribute while matching.  Just check
   // whether we have selectors relevant to aData->mAttribute that we
@@ -1490,6 +1627,14 @@ RuleCascadeData::RecordHasSelectorDependencies(nsCSSSelector* aSelector)
            pseudoClass;
            pseudoClass = pseudoClass->mNext) {
         switch (pseudoClass->mType) {
+          case CSSPseudoClassType::host:
+            if (mHasHostDependency == HasHostDependency::None) {
+              mHasHostDependency = HasHostDependency::Host;
+            }
+            break;
+          case CSSPseudoClassType::hostContext:
+            mHasHostDependency = HasHostDependency::HostContext;
+            break;
           case CSSPseudoClassType::mozLocaleDir:
             mSelectorDocumentStates |= NS_DOCUMENT_STATE_RTL_LOCALE;
             break;
@@ -1644,9 +1789,19 @@ RuleCascadeData::AddSelector(
         for (nsCSSSelectorList* l = pseudoClass->u.mSelectorList; l;
              l = l->mNext) {
           nsCSSSelector* s = l->mSelectors;
+          if (!s) {
+            continue;
+          }
           if (!AddSelector(aSelectorInTopLevel, s, aRightmostSelector,
                            childNegated)) {
             return false;
+          }
+          // A change left of an inner combinator affects descendants or
+          // later siblings of the changed element, even inside :not().
+          for (s = s->mNext; s; s = s->mNext) {
+            if (!AddSelector(s, s, nullptr)) {
+              return false;
+            }
           }
         }
       }
