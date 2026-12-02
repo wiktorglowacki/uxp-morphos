@@ -459,6 +459,7 @@ nsHtml5TreeOperation::CreateHTMLElement(
   bool willExecuteScript = false;
   bool isCustomElement = false;
   nsString isValue;
+  isValue.SetIsVoid(true);
   dom::CustomElementDefinition* definition = nullptr;
 
   // Avoid overhead by checking if custom elements pref is enabled or not.
@@ -470,11 +471,12 @@ nsHtml5TreeOperation::CreateHTMLElement(
       }
     }
 
-    isCustomElement = (aCreator == NS_NewCustomElement || !isValue.IsEmpty());
+    isCustomElement = (aCreator == NS_NewCustomElement || !isValue.IsVoid());
     if (isCustomElement && aFromParser != dom::FROM_PARSER_FRAGMENT) {
       RefPtr<nsIAtom> tagAtom = nodeInfo->NameAtom();
       RefPtr<nsIAtom> typeAtom =
-        isValue.IsEmpty() ? tagAtom : NS_Atomize(isValue);
+        isValue.IsVoid() || nsContentUtils::IsCustomElementName(tagAtom)
+          ? tagAtom : NS_Atomize(isValue);
 
       MOZ_ASSERT(nodeInfo->NameAtom()->Equals(nodeInfo->LocalName()));
       definition = nsContentUtils::LookupCustomElementDefinition(document,
@@ -499,7 +501,7 @@ nsHtml5TreeOperation::CreateHTMLElement(
 
     nsCOMPtr<dom::Element> newElement;
     NS_NewHTMLElement(getter_AddRefs(newElement), nodeInfo.forget(),
-                      aFromParser, (isValue.IsEmpty() ? nullptr : &isValue),
+                      aFromParser, (isValue.IsVoid() ? nullptr : &isValue),
                       definition);
 
     MOZ_ASSERT(newElement, "Element creation created null pointer.");
@@ -524,7 +526,7 @@ nsHtml5TreeOperation::CreateHTMLElement(
 
     if (isCustomElement) {
       NS_NewHTMLElement(getter_AddRefs(newElement), nodeInfo.forget(),
-                        aFromParser, (isValue.IsEmpty() ? nullptr : &isValue),
+                        aFromParser, (isValue.IsVoid() ? nullptr : &isValue),
                         definition);
     } else {
       newElement = aCreator(nodeInfo.forget(), aFromParser);

@@ -262,8 +262,6 @@ NS_NewHTMLElement(Element** aResult, already_AddRefed<mozilla::dom::NodeInfo>&& 
   RefPtr<mozilla::dom::NodeInfo> nodeInfo = aNodeInfo;
 
   nsIAtom *name = nodeInfo->NameAtom();
-  RefPtr<nsIAtom> tagAtom = nodeInfo->NameAtom();
-  RefPtr<nsIAtom> typeAtom = aIs ? NS_Atomize(*aIs) : tagAtom;
 
   NS_ASSERTION(nodeInfo->NamespaceEquals(kNameSpaceID_XHTML),
                "Trying to HTML elements that don't have the XHTML namespace");
@@ -272,6 +270,10 @@ NS_NewHTMLElement(Element** aResult, already_AddRefed<mozilla::dom::NodeInfo>&& 
 
   bool isCustomElementName = (tag == eHTMLTag_userdefined &&
                               nsContentUtils::IsCustomElementName(name));
+  RefPtr<nsIAtom> typeAtom = name;
+  if (aIs && !isCustomElementName) {
+    typeAtom = NS_Atomize(*aIs);
+  }
   bool isCustomElement = isCustomElementName || aIs;
   MOZ_ASSERT_IF(aDefinition, isCustomElement);
 
@@ -351,7 +353,9 @@ NS_NewHTMLElement(Element** aResult, already_AddRefed<mozilla::dom::NodeInfo>&& 
                             nodeInfo->NameAtom(),
                             definition->mConstructor, rv);
       if (rv.MaybeSetPendingException(cx)) {
-        NS_IF_ADDREF(*aResult = NS_NewHTMLUnknownElement(nodeInfo.forget(), aFromParser));
+        NS_ADDREF(*aResult = NS_NewHTMLUnknownElement(nodeInfo.forget(), aFromParser));
+        (*aResult)->SetCustomElementData(
+          new CustomElementData(definition->mType, CustomElementData::State::eFailed));
       }
       return NS_OK;
     }

@@ -450,9 +450,12 @@ nsTArray<nsCOMPtr<Element>>
 CandidateFinder::OrderedCandidates()
 {
   if (mCandidates.Count() == 1) {
-    // Fast path for one candidate.
+    // Fast path for one candidate if it is composed in mDoc.
     for (auto iter = mCandidates.Iter(); !iter.Done(); iter.Next()) {
-      nsTArray<nsCOMPtr<Element>> rval({ Move(iter.Data()) });
+      nsTArray<nsCOMPtr<Element>> rval;
+      if (iter.Data()->GetComposedDoc() == mDoc) {
+        rval.AppendElement(Move(iter.Data()));
+      }
       iter.Remove();
       return rval;
     }
@@ -1050,6 +1053,7 @@ CustomElementRegistry::Upgrade(Element* aElement,
 
   // Step 9.
   aElement->SetCustomElementDefinition(aDefinition);
+  aElement->NotifyStateChange(NS_EVENT_STATE_DEFINED);
 }
 
 //-----------------------------------------------------

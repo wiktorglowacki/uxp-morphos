@@ -5,6 +5,7 @@
 
 #include "nsCSSRuleUtils.h"
 
+#include "mozilla/dom/CustomElementRegistry.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/HTMLSlotElement.h"
 #include "mozilla/dom/ShadowRoot.h"
@@ -1473,6 +1474,19 @@ nsCSSRuleUtils::SelectorMatches(Element* aElement,
             }
           } else {
             // Selectors specifying other directions never match.
+            return false;
+          }
+        } break;
+
+        case CSSPseudoClassType::defined: {
+          if (aNodeMatchContext.mStateMask.HasState(NS_EVENT_STATE_DEFINED)) {
+            if (aDependence) {
+              *aDependence = true;
+            }
+            break;
+          }
+          CustomElementData* data = aElement->GetCustomElementData();
+          if (data && data->mState != CustomElementData::State::eCustom) {
             return false;
           }
         } break;

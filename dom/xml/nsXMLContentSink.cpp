@@ -459,7 +459,26 @@ nsXMLContentSink::CreateElement(const char16_t** aAtts, uint32_t aAttsCount,
 
   RefPtr<mozilla::dom::NodeInfo> ni = aNodeInfo;
   RefPtr<Element> content;
-  rv = NS_NewElement(getter_AddRefs(content), ni.forget(), aFromParser);
+  nsAutoString isValue;
+  isValue.SetIsVoid(true);
+  if (aAtts && ni->NamespaceEquals(kNameSpaceID_XHTML) &&
+      nsContentUtils::IsCustomElementsEnabled()) {
+    nsCOMPtr<nsIAtom> prefix, localName;
+    for (uint32_t i = 0; i < aAttsCount && aAtts[i * 2] && aAtts[i * 2 + 1]; ++i) {
+      if (!nsDependentString(aAtts[i * 2]).EqualsLiteral("is")) {
+        continue;
+      }
+      int32_t nameSpaceID;
+      nsContentUtils::SplitExpatName(aAtts[i * 2], getter_AddRefs(prefix),
+                                     getter_AddRefs(localName), &nameSpaceID);
+      if (nameSpaceID == kNameSpaceID_None && localName == nsGkAtoms::is) {
+        isValue.Assign(aAtts[i * 2 + 1]);
+        break;
+      }
+    }
+  }
+  rv = NS_NewElement(getter_AddRefs(content), ni.forget(), aFromParser,
+                     isValue.IsVoid() ? nullptr : &isValue);
   NS_ENSURE_SUCCESS(rv, rv);
 
   if (aNodeInfo->Equals(nsGkAtoms::script, kNameSpaceID_XHTML)

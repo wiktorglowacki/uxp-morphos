@@ -296,6 +296,9 @@ private:
 // Autofilled input element (for :autofill pseudo-class)
 #define NS_EVENT_STATE_AUTOFILL NS_DEFINE_EVENT_STATE_MACRO(55)
 
+// Selector invalidation when a custom element upgrades.
+#define NS_EVENT_STATE_DEFINED NS_DEFINE_EVENT_STATE_MACRO(56)
+
 #define DIR_ATTR_STATES (NS_EVENT_STATE_HAS_DIR_ATTR |          \
                          NS_EVENT_STATE_DIR_ATTR_LTR |          \
                          NS_EVENT_STATE_DIR_ATTR_RTL |          \
