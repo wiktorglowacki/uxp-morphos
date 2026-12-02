@@ -3252,8 +3252,8 @@ template <XDRMode mode>
 bool js::XDRBigInt(XDRState<mode>* xdr, MutableHandleBigInt bi) {
   ExclusiveContext* cx = xdr->cx();
 
-  uint8_t sign;
-  uint32_t length;
+  uint8_t sign = 0;
+  uint32_t length = 0;
 
   if (mode == XDR_ENCODE) {
     sign = static_cast<uint8_t>(bi->isNegative());
@@ -3267,31 +3267,50 @@ bool js::XDRBigInt(XDRState<mode>* xdr, MutableHandleBigInt bi) {
     length = static_cast<uint32_t>(sz);
   }
 
-  if(!xdr->codeUint8(&sign))
-      return false;
-  if(!xdr->codeUint32(&length))
-      return false;
+  if (!xdr->codeUint8(&sign))
+    return false;
+  if (!xdr->codeUint32(&length))
+    return false;
 
-  MOZ_RELEASE_ASSERT(length % sizeof(BigInt::Digit) == 0);
+  if (length % sizeof(BigInt::Digit) != 0) {
+    return xdr->fail(JS::TranscodeResult_Failure_BadDecode);
+  }
+
   uint32_t digitLength = length / sizeof(BigInt::Digit);
-  auto buf = cx->make_pod_array<BigInt::Digit>(digitLength);
-  if (!buf) {
-    return xdr->fail(JS::TranscodeResult_Throw);
+  if (mode == XDR_DECODE) {
+    if (sign > 1 || (digitLength == 0 && sign != 0) ||
+        digitLength > BigInt::MaxDigitLength) {
+      return xdr->fail(JS::TranscodeResult_Failure_BadDecode);
+    }
+  }
+
+  if (digitLength == 0) {
+    if (mode == XDR_DECODE) {
+      BigInt* res = BigInt::zero(cx);
+      if (!res) {
+        return xdr->fail(JS::TranscodeResult_Throw);
+      }
+      bi.set(res);
+    }
+    return true;
   }
 
   if (mode == XDR_ENCODE) {
-    std::uninitialized_copy_n(bi->digits().Elements(), digitLength, buf.get());
+    return xdr->codeBytes(const_cast<BigInt::Digit*>(bi->digits().Elements()),
+                          length);
   }
 
-  if(!xdr->codeBytes(buf.get(), length))
-      return false;
-
   if (mode == XDR_DECODE) {
-    BigInt* res = BigInt::createUninitialized(cx, digitLength, sign);
+    BigInt* res = BigInt::createUninitialized(cx, digitLength, sign != 0);
     if (!res) {
       return xdr->fail(JS::TranscodeResult_Throw);
     }
-    std::uninitialized_copy_n(buf.get(), digitLength, bi->digits().Elements());
+    if (!xdr->codeBytes(res->digits().Elements(), length)) {
+      return false;
+    }
+    if (res->digits()[digitLength - 1] == 0) {
+      return xdr->fail(JS::TranscodeResult_Failure_BadDecode);
+    }
     bi.set(res);
   }
 
