@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "nsLookAndFeel.h"
+#include "MorphOSMUI.h"
 #include "nsStyleConsts.h"
 
 // SDK headers last: exec/types.h defines NULL/TRUE/FALSE.
@@ -330,6 +331,9 @@ nsLookAndFeel::GetIntImpl(IntID aID, int32_t &aResult)
     case eIntID_SelectTextfieldsOnKeyFocus:
       aResult = 1;
       return NS_OK;
+    case eIntID_ColorPickerAvailable:
+      aResult = mozilla::widget::MorphOSMUI::IsActive() ? 1 : 0;
+      return NS_OK;
 
     // --- Deliberately not available.
 
@@ -347,8 +351,8 @@ nsLookAndFeel::GetIntImpl(IntID aID, int32_t &aResult)
     // no overlay scrollbars and no fade, a click in the trough pages instead
     // of jumping, popups stay inside the screen's work area, disabled menu
     // items can be reached with the keyboard, chosen items do not blink, no
-    // menu-bar dragging, no swipe animation, no native colour picker, no
-    // touch screen, no home button, no accessibility theme.
+    // menu-bar dragging, no swipe animation, no touch screen, no home
+    // button, no accessibility theme.
     case eIntID_UseOverlayScrollbars:
     case eIntID_AllowOverlayScrollbarsOverlap:
     case eIntID_ShowHideScrollbars:
@@ -361,7 +365,6 @@ nsLookAndFeel::GetIntImpl(IntID aID, int32_t &aResult)
     case eIntID_ChosenMenuItemsShouldBlink:
     case eIntID_MenuBarDrag:
     case eIntID_SwipeAnimationEnabled:
-    case eIntID_ColorPickerAvailable:
     case eIntID_TouchEnabled:
     case eIntID_PhysicalHomeButton:
     case eIntID_UseAccessibilityTheme:

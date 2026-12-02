@@ -49,6 +49,7 @@ SOURCES['WindowGPUMorphOS.cpp'].flags += [
 ]
 
 UNIFIED_SOURCES += [
+    'nsColorPicker.cpp',
     'nsDragServiceMorphOS.cpp',
     'nsIdleServiceMorphOS.cpp',
     'nsWidgetFactory.cpp',

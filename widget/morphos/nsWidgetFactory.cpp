@@ -11,6 +11,7 @@
 #include "nsAppShellSingleton.h"
 #include "nsClipboard.h"
 #include "nsClipboardHelper.h"
+#include "nsColorPicker.h"
 #include "nsComponentManagerUtils.h"
 #include "nsDragServiceMorphOS.h"
 #include "nsFilePicker.h"
@@ -52,6 +53,7 @@ NS_GENERIC_FACTORY_CONSTRUCTOR(nsNativeMenuServiceMorphOS)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsScreenManagerMorphOS)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsSound)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsClipboard)
+NS_GENERIC_FACTORY_CONSTRUCTOR(nsColorPicker)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsDragServiceMorphOS)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsTransferable)
 NS_GENERIC_FACTORY_CONSTRUCTOR(nsHTMLFormatConverter)
@@ -93,6 +95,7 @@ NS_DEFINE_NAMED_CID(NS_WINDOW_CID);
 NS_DEFINE_NAMED_CID(NS_CHILD_CID);
 NS_DEFINE_NAMED_CID(NS_APPSHELL_CID);
 NS_DEFINE_NAMED_CID(NS_FILEPICKER_CID);
+NS_DEFINE_NAMED_CID(NS_COLORPICKER_CID);
 NS_DEFINE_NAMED_CID(NS_SCREENMANAGER_CID);
 NS_DEFINE_NAMED_CID(NS_IDLE_SERVICE_CID);
 NS_DEFINE_NAMED_CID(NS_SOUND_CID);
@@ -115,6 +118,8 @@ static const mozilla::Module::CIDEntry kWidgetCIDs[] = {
   { &kNS_CHILD_CID, false, nullptr, nsWindowConstructor },
   { &kNS_APPSHELL_CID, false, nullptr, nsAppShellConstructor },
   { &kNS_FILEPICKER_CID, false, nullptr, nsFilePickerConstructor,
+    mozilla::Module::MAIN_PROCESS_ONLY },
+  { &kNS_COLORPICKER_CID, false, nullptr, nsColorPickerConstructor,
     mozilla::Module::MAIN_PROCESS_ONLY },
   { &kMorphOSRequesterCID, false, nullptr, nsPromptServiceMorphOSConstructor,
     mozilla::Module::MAIN_PROCESS_ONLY },
@@ -153,6 +158,8 @@ static const mozilla::Module::ContractIDEntry kWidgetContracts[] = {
   { "@mozilla.org/widgets/window/morphos;1", &kNS_WINDOW_CID },
   { "@mozilla.org/widget/appshell/morphos;1", &kNS_APPSHELL_CID },
   { "@mozilla.org/filepicker;1", &kNS_FILEPICKER_CID,
+    mozilla::Module::MAIN_PROCESS_ONLY },
+  { "@mozilla.org/colorpicker;1", &kNS_COLORPICKER_CID,
     mozilla::Module::MAIN_PROCESS_ONLY },
   { "@mozilla.org/widget/morphos-requester;1", &kMorphOSRequesterCID,
     mozilla::Module::MAIN_PROCESS_ONLY },

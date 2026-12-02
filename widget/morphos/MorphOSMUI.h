@@ -91,6 +91,7 @@ struct MorphOSMUIModalConfig
   void* refWindow = nullptr;
   nsCString title;
   nsCString body;
+  int32_t initialRGB = -1;
 
   // Optional 1 or 2 text inputs (Prompt / PromptPassword / PromptUsernameAndPassword).
   bool hasInput1 = false;
@@ -126,6 +127,7 @@ struct MorphOSMUIModalResult
   nsCString input1;
   nsCString input2;
   int32_t selectedIndex = -1;
+  int32_t rgb = -1;
 };
 
 class MorphOSMUI

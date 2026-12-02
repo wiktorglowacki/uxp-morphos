@@ -2477,6 +2477,24 @@ MorphOSMUI::RunModalDialog(const MorphOSMUIModalConfig& aCfg,
     DoMethod(rootGroup, OM_ADDMEMBER, text);
   }
 
+  Boopsiobject* colorAdjust = nullptr;
+  if (aCfg.initialRGB >= 0) {
+    // MUI uses the full 32-bit range for each color component.
+    const ULONG rgb = static_cast<ULONG>(aCfg.initialRGB);
+    struct TagItem colorTags[] = {
+      { MUIA_CycleChain, 1 },
+      { MUIA_Coloradjust_Red, ((rgb >> 16) & 0xff) * 0x01010101UL },
+      { MUIA_Coloradjust_Green, ((rgb >> 8) & 0xff) * 0x01010101UL },
+      { MUIA_Coloradjust_Blue, (rgb & 0xff) * 0x01010101UL },
+      { TAG_DONE, 0 }
+    };
+    colorAdjust = MuiNewObj(MUIC_Coloradjust, colorTags);
+    if (!colorAdjust) {
+      return failRoot();
+    }
+    DoMethod(rootGroup, OM_ADDMEMBER, colorAdjust);
+  }
+
   // Optional 1 or 2 string inputs.
   Boopsiobject* str1 = nullptr;
   Boopsiobject* str2 = nullptr;
@@ -2842,6 +2860,14 @@ MorphOSMUI::RunModalDialog(const MorphOSMUIModalConfig& aCfg,
     if (active >= 0 && static_cast<size_t>(active) < aCfg.selectItems.Length()) {
       aOut->selectedIndex = static_cast<int32_t>(active);
     }
+  }
+
+  if (colorAdjust && clickedButton != aCfg.cancelButton) {
+    ULONG red = 0, green = 0, blue = 0;
+    GetAttr(MUIA_Coloradjust_Red, colorAdjust, &red);
+    GetAttr(MUIA_Coloradjust_Green, colorAdjust, &green);
+    GetAttr(MUIA_Coloradjust_Blue, colorAdjust, &blue);
+    aOut->rgb = ((red >> 24) << 16) | ((green >> 24) << 8) | (blue >> 24);
   }
 
   SetAttrs(dlg, MUIA_Window_Open, FALSE, TAG_DONE);
