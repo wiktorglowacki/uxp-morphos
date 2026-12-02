@@ -3419,10 +3419,12 @@ pref("morphos.webgl.refuse-stalled-shaders", true);
 // run a fragment shader that reads N interpolated inputs"): two draw nothing
 // there, three stall the driver. A texture-coordinate varying counts too.
 // r500-rules (read once): on, off, or auto = on unless the screen's board is
-// an ATI one known not to be an R500 (QEMU's Radeon 9700 runs them all).
+// an ATI one known not to be an R500.
 pref("morphos.webgl.max-arith-varyings", 1);
 pref("morphos.webgl.r500-rules", "auto");
-// R500 varying budget and the GLSL preprocessor workaround; both on by default.
+// Strip unread fragment varyings and keep remaining declared varyings live on
+// all TinyGL boards (real R300/RV350 as well as R500 lock up when vertex
+// outputs exceed rasterized fragment inputs).
 pref("morphos.webgl.keep-varyings", true);
 pref("morphos.webgl.trust-r500fix", true);
 // Zero-readback VRAM-to-VRAM WebGL presentation into the Skia GPU lane

@@ -226,6 +226,20 @@ MorphOSTinyGLBoardID(unsigned long* aVendor, unsigned long* aProduct)
     return vendor && product;
 }
 
+unsigned long
+MorphOSTinyGLVramMiB(void)
+{
+    struct Screen* screen = LockPubScreen(NULL);
+    ULONG monitor = 0, vram = 0;
+    if (screen) {
+        if (GetAttr(SA_MonitorObject, (Object*)screen, &monitor) && monitor) {
+            GetAttr(MA_MemorySize, (Object*)monitor, &vram);
+        }
+        UnlockPubScreen(NULL, screen);
+    }
+    return vram ? ((vram >> 20) ? (vram >> 20) : 1UL) : 0UL;
+}
+
 /* The fix adds its port before it patches TinyGL and removes it after STOP
  * restores the hooks, so the port's presence is the answer; it is never kept
  * nor written to. */

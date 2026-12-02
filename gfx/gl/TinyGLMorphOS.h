@@ -48,6 +48,9 @@ void* MorphOSTinyGLLookup(const char* aName);
  * Safe to call twice. */
 int MorphOSTinyGLShutdown(void);
 int MorphOSTinyGLBoardID(unsigned long* aVendor, unsigned long* aProduct);
+/* Dedicated VRAM in MiB from the default public screen's monitor object, or
+ * 0 when unknown. */
+unsigned long MorphOSTinyGLVramMiB(void);
 /* 1 while the resident TinyGLR500Fix patch is in (its public port exists). */
 int MorphOSTinyGLR500FixActive(void);
 

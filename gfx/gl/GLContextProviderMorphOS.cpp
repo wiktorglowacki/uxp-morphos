@@ -74,9 +74,14 @@ MaxDrawingBufferSide()
         const int32_t pref = std::min<int32_t>(
             std::max<int32_t>(Preferences::GetInt("morphos.webgl.max-size", 1024), 64), 2048);
         const int screen = MorphOSTinyGLScreenSide();
-        const GLint side = screen > 0 ? std::min<int32_t>(pref, screen) : pref;
+        const unsigned long vramMiB = MorphOSTinyGLVramMiB();
+        const GLint vramSide =
+            (vramMiB > 0 && vramMiB <= 32) ? 512 :
+            (vramMiB > 32 && vramMiB <= 64) ? 768 : 2048;
+        GLint side = screen > 0 ? std::min<int32_t>(pref, screen) : pref;
+        side = std::min(side, vramSide);
         MorphOSTraceFile(kLog, "webgl: drawing-buffer side %d (morphos.webgl.max-size %d, "
-                         "screen %d)", (int)side, (int)pref, screen);
+                         "screen %d, vram %luMB)", (int)side, (int)pref, screen, vramMiB);
         return side;
     }();
     return sSide;
@@ -387,11 +392,12 @@ static void Stalled(const char* aWhat, double aMs);
 static void SyncReturnedInTime();
 static void StopDriverCalls();
 
-// Runs one driver call that waits for the GPU, and ends WebGL if it took
-// longer than the stall limit. Two clock reads per sync, none per draw.
+// Runs one driver call that waits for (or submits to) the GPU, and ends WebGL
+// if it took longer than the stall limit. Only true GPU syncs (aSyncsGPU)
+// clear the drawn-shader suspect list on a fast return.
 template <class Call>
 static void
-Watched(const char* aWhat, Call&& aCall)
+Watched(const char* aWhat, Call&& aCall, bool aSyncsGPU = true)
 {
     if (!sStallMs) {
         aCall();
@@ -401,7 +407,9 @@ Watched(const char* aWhat, Call&& aCall)
     aCall();
     const double ms = MonotonicMs() - start;
     if (ms <= sStallMs) {
-        SyncReturnedInTime();
+        if (aSyncsGPU) {
+            SyncReturnedInTime();
+        }
     } else if (!gMorphOSWebGLStalled) {
         Stalled(aWhat, ms);
     }
@@ -433,11 +441,14 @@ static const uint64_t kStallingShaders[] = { 0 };
 // The varying rule. On R500 hardware (e.g. X5000 RV570): a fragment shader
 // that reads ONE interpolated input draws, with TWO (any pair) draws nothing,
 // with THREE stalls the driver until a cold start; a varying used only as a
-// texture coordinate counts too. QEMU's R300 path runs all of them. With the
-// rule on, a program whose fragment shader reads more than
-// morphos.webgl.max-arith-varyings (read once, default 1, 0 off) inputs is
-// refused at link, before the driver links it. On for an R500 board only:
-// morphos.webgl.r500-rules (read once) on, off or auto (R500Rules).
+// texture coordinate counts too. Meanwhile, real R300/RV350 silicon (unlike
+// QEMU's emulated R300) also locks up whenever a vertex shader exports an
+// unread varying omitted from the fragment RS block, so StripUnreadVaryings
+// and KeepVaryingsLive run whenever sR500Rules || sKeepVaryings holds. With
+// sR500Rules on, a fallback program (without the keep-alive term) whose
+// fragment shader reads more than morphos.webgl.max-arith-varyings (read once,
+// default 1, 0 off) inputs is refused at link before the driver links it.
+// morphos.webgl.r500-rules (read once): on, off or auto (R500Rules).
 // The resident TinyGLR500Fix patch rewrites the rasterizer block on every
 // draw and cures these programs on the X5000: while its port exists at link
 // time and morphos.webgl.trust-r500fix (read once, default true) is on, the
@@ -449,10 +460,10 @@ static bool sTrustR500Fix = true;
 // auto: on unless the board is an ATI one known NOT to be an R500 (PCI device
 // 0x7100-0x72ff: R520, RV515/516, RV530/535, R580, RV570, RV560). The X5000's
 // monitor object answered 0x1002:0x7280 (2026-10-29, gfxcaps-card); QEMU's
-// Radeon 9700 is 0x1002:0x4e44. No answer (0:0) keeps the rule on so an
-// unidentified R500 never stalls the machine, while morphos.webgl.keep-varyings
-// (on by default) and the non-destructive give-back retry still let multi-varying
-// shaders link and run on non-R500 boards.
+// Radeon 9700 is 0x1002:0x4e44 and PowerBook G4 RV350 is 0x1002:0x4e50. No
+// answer (0:0) keeps the rule on so an unidentified R500 never stalls the
+// machine, while morphos.webgl.keep-varyings (on by default) strips unread
+// varyings and keeps declared varyings live across R300/R400 and R500 alike.
 static bool
 R500Rules(const char* aPref, unsigned long aVendor, unsigned long aProduct)
 {
@@ -701,11 +712,11 @@ VaryingDeclarations(const GlslScan& aScan)
     return found;
 }
 
-// R500 rules: a fragment shader's `varying` declarations whose names appear
-// nowhere else as a whole identifier are removed from the text. TinyGL builds
-// the rasterizer block only for the inputs the fragment program reads but keeps
-// the declared one in the vertex program, so the RV570 reads the vertex stream
-// out of step (every second triangle lost; five written, three read stalls).
+// Unread varying strip (sR500Rules || sKeepVaryings): a fragment shader's
+// `varying` declarations whose names appear nowhere else as a whole identifier
+// are removed from the text. TinyGL builds the rasterizer block only for the
+// inputs the fragment program reads but keeps the declared one in the vertex
+// program, locking up real R300/RV350 silicon and putting RV570 out of step.
 // With the declaration gone its linker drops the vertex output too.
 // ANGLE declares every varying of the WebGL source, read or not. Handles
 // `[invariant] [centroid] varying [precision] type a[N], b;`; comments do not
@@ -760,8 +771,8 @@ StripUnreadVaryings(std::string& aSource)
 
 // The keep-alive term. The strip above cannot see a varying read only in dead
 // code: TinyGL's fragment compiler drops that read, the vertex program still
-// writes it, and the R500 rasterizer block misses a vertex output again,
-// hanging the GPU. With R500 rules and morphos.webgl.keep-varyings (read once,
+// writes it, and the R300/R500 rasterizer block misses a vertex output again,
+// hanging the GPU. With morphos.webgl.keep-varyings (read once,
 // default true) a fragment shader that still declares varyings gets its `main`
 // renamed in place and a new main appended that calls it, then writes the sum
 // of every declared varying to the output in a branch never taken
@@ -1102,7 +1113,7 @@ TraceText(const char* aTitle, unsigned aName, const char* aText)
 // Scratch kept between draws (CPU copy and GPU buffer each), and the
 // per-context VRAM budget for cached widened element VBOs.
 static const size_t kKeepScratchBytes = size_t(1) << 20;
-static const size_t kMaxWideCacheBytes = size_t(8) << 20;
+static size_t sMaxWideCacheBytes = size_t(8) << 20;
 
 struct Shadow {          // CPU copy of one buffer object's data
     uint8_t* data = nullptr;
@@ -4240,8 +4251,8 @@ DrawElementsMorphOS(GLenum aMode, GLsizei aCount, GLenum aType, const GLvoid* aI
             s->wideCacheBytes >= oldBytes ? s->wideCacheBytes - oldBytes : 0;
         if (shadow->drawsSinceWrite >= 1 && fullCount > 0 &&
             uint64_t(shadow->size) * 2 <= kKeepScratchBytes &&
-            wideBytes <= kMaxWideCacheBytes &&
-            baseCacheBytes <= kMaxWideCacheBytes - wideBytes) {
+            wideBytes <= sMaxWideCacheBytes &&
+            baseCacheBytes <= sMaxWideCacheBytes - wideBytes) {
             uint32_t* wideBuf = s->IndexScratch(fullCount);
             if (wideBuf) {
                 uint32_t wMin = UINT32_MAX, wMax = 0;
@@ -4456,9 +4467,9 @@ ReadPixelsMorphOS(GLint aX, GLint aY, GLsizei aWidth, GLsizei aHeight, GLenum aF
 // shader for desktop GLSL below 4.00 (TranslatorGLSL.cpp), for constant
 // sampler array indexing. TinyGL has no such extension and puts a warning
 // into every compile and link log (X5000 phase 2 run); the line is emptied.
-// On R500 rules a fragment shader also loses the varyings it never reads
-// (StripUnreadVaryings) and gets the keep-alive term (KeepVaryingsLive).
-// The driver gets the result as one string.
+// When sR500Rules || sKeepVaryings holds, a fragment shader also loses the
+// varyings it never reads (StripUnreadVaryings) and, with sKeepVaryings on,
+// gets the keep-alive term (KeepVaryingsLive). The driver gets one string.
 static void GLAPIENTRY
 ShaderSourceMorphOS(GLuint aShader, GLsizei aCount, const GLchar* const* aStrings,
                     const GLint* aLengths)
@@ -4480,7 +4491,7 @@ ShaderSourceMorphOS(GLuint aShader, GLsizei aCount, const GLchar* const* aString
     if (at != std::string::npos) {
         source.erase(at, sizeof(kGpuShader5) - 2);   // keeps the '\n': line numbers stay
     }
-    if (sShim && sR500Rules) {
+    if (sShim && (sR500Rules || sKeepVaryings)) {
         const auto type = sShim->shaderType.find(aShader);
         if (type != sShim->shaderType.end() && type->second == LOCAL_GL_FRAGMENT_SHADER) {
             std::string names;
@@ -4489,7 +4500,9 @@ ShaderSourceMorphOS(GLuint aShader, GLsizei aCount, const GLchar* const* aString
             }
             if (!names.empty()) {
                 MorphOSTraceFile(kLog, "webgl: fragment shader %u: unread varyings removed "
-                                 "(R500 rules):%s", (unsigned)aShader, names.c_str());
+                                 "(%s):%s", (unsigned)aShader,
+                                 sR500Rules ? "R500 rules" : "morphos.webgl.keep-varyings",
+                                 names.c_str());
             }
             const std::string preTerm = source;
             const unsigned kept = sKeepVaryings ? KeepVaryingsLive(source) : 0;
@@ -4497,8 +4510,8 @@ ShaderSourceMorphOS(GLuint aShader, GLsizei aCount, const GLchar* const* aString
                 sShim->preTermSource[aShader] = preTerm;
                 sShim->termSource[aShader] = source;
                 MorphOSTraceFile(kLog, "webgl: fragment shader %u: %u varyings kept live "
-                                 "(R500 rules, morphos.webgl.keep-varyings)", (unsigned)aShader,
-                                 kept);
+                                 "(%smorphos.webgl.keep-varyings)", (unsigned)aShader, kept,
+                                 sR500Rules ? "R500 rules, " : "");
             }
         }
     }
@@ -4685,7 +4698,7 @@ FlushMorphOS()
         return;
     }
     CallLine("glFlush()");
-    Watched("glFlush", [] { sFlush(); });
+    Watched("glFlush", [] { sFlush(); }, false);
 }
 
 static void GLAPIENTRY
@@ -5382,6 +5395,12 @@ GLContextProviderMorphOS::CreateHeadless(CreateContextFlags aFlags,
             "morphos.webgl.vertex-budget-kb", 2048)), kMaxVertexBudgetKiB)) << 10;
         sUploadBudget = uint64_t(std::min(std::max(0, Preferences::GetInt(
             "morphos.webgl.upload-budget-kb", 512)), kMaxUploadBudgetKiB)) << 10;
+        const unsigned long vramMiB = MorphOSTinyGLVramMiB();
+        sMaxWideCacheBytes =
+            (vramMiB >= 1 && vramMiB <= 32) ? (size_t(1) << 20) :
+            (vramMiB >= 33 && vramMiB <= 64) ? (size_t(2) << 20) :
+            (vramMiB >= 65 && vramMiB <= 128) ? (size_t(4) << 20) :
+            (size_t(8) << 20);
         sMaxVerticesPerDraw =
             uint32_t(std::max(0, Preferences::GetInt("morphos.webgl.max-vertices-per-draw", 0)));
         sArraysMaxVertices =
@@ -5416,9 +5435,10 @@ GLContextProviderMorphOS::CreateHeadless(CreateContextFlags aFlags,
                          "(morphos.webgl.trust-r500fix)", sR500Rules ? "on" : "off", r500Pref,
                          vendor, product, (int)sMaxArithVaryings,
                          sR500Rules && sMaxArithVaryings ? "refused at link" : "linked",
-                         sR500Rules ? "removed" : "kept",
-                         sR500Rules && sKeepVaryings ? "kept live, those programs linked"
-                                                     : "not kept live",
+                         (sR500Rules || sKeepVaryings) ? "removed" : "kept",
+                         sKeepVaryings ? (sR500Rules ? "kept live, those programs linked"
+                                                     : "kept live")
+                                       : "not kept live",
                          sKeepVaryings ? "on" : "off",
                          MorphOSTinyGLR500FixActive() ? "present" : "absent",
                          sTrustR500Fix ? "linked" : "still refused");
