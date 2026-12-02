@@ -108,6 +108,7 @@ public:
   virtual void MarkAsRead() = 0;
 
   virtual JSObject* ReadableStreamBody() = 0;
+  virtual AbortSignal* GetSignal() const = 0;
 };
 
 /*
@@ -248,9 +249,6 @@ public:
   {
     mBodyUsed = true;
   }
-
-  virtual AbortSignal*
-  GetSignal() const = 0;
 
 protected:
   nsCOMPtr<nsIGlobalObject> mOwner;

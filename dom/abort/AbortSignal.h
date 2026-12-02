@@ -21,6 +21,8 @@ class AbortSignalTimeoutToken;
 class AbortSignalTimeoutWorkerHolder;
 class AbortSignalWorkerTimeoutController;
 class AbortSignalWorkerTimeoutTask;
+class DOMException;
+class Promise;
 
 class AbortSignal final : public DOMEventTargetHelper
 {
@@ -47,7 +49,7 @@ public:
   NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(AbortSignal, DOMEventTargetHelper)
 
   AbortSignal(nsIGlobalObject* aGlobalObject, bool aAborted);
-  explicit AbortSignal(bool aAborted);
+  explicit AbortSignal(bool aAborted, nsresult aReason = NS_ERROR_DOM_ABORT_ERR);
 
   JSObject*
   WrapObject(JSContext* aCx, JS::Handle<JSObject*> aGivenProto) override;
@@ -57,7 +59,12 @@ public:
   bool
   Aborted() const;
 
-  void Abort();
+  void Abort(nsresult aReason = NS_ERROR_DOM_ABORT_ERR);
+  nsresult AbortReason() const { return mAbortReason; }
+  void GetReason(JSContext* aCx, JS::MutableHandle<JS::Value> aValue,
+                 ErrorResult& aRv);
+  void ThrowReason(JSContext* aCx, ErrorResult& aRv);
+  void RejectPromise(Promise* aPromise);
   void Timeout();
   void CancelTimeout(bool aCanPin = true);
 
@@ -80,6 +87,7 @@ private:
   ~AbortSignal();
 
   void OnTimeout();
+  DOMException* ReasonObject();
 
   // Raw pointers. Follower unregisters itself in the DTOR.
   nsTArray<Follower*> mFollowers;
@@ -91,6 +99,8 @@ private:
   UniquePtr<AbortSignalTimeoutWorkerHolder> mTimeoutWorkerHolder;
 
   bool mAborted;
+  nsresult mAbortReason = NS_ERROR_DOM_ABORT_ERR;
+  RefPtr<DOMException> mReasonObject;
 };
 
 } // dom namespace

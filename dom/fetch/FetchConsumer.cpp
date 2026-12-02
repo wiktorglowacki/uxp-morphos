@@ -541,7 +541,11 @@ FetchBodyConsumer<Derived>::ContinueConsumeBody(nsresult aStatus,
   });
 
   if (NS_WARN_IF(NS_FAILED(aStatus))) {
-    localPromise->MaybeReject(NS_ERROR_DOM_ABORT_ERR);
+    if (mFollowingSignal && mFollowingSignal->Aborted()) {
+      mFollowingSignal->RejectPromise(localPromise);
+    } else {
+      localPromise->MaybeReject(NS_ERROR_DOM_ABORT_ERR);
+    }
   }
 
   // Don't warn here since we warned above.

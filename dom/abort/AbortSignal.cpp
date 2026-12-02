@@ -12,6 +12,10 @@
 #include "mozilla/TimeStamp.h"
 #include "mozilla/dom/Event.h"
 #include "mozilla/dom/AbortSignalBinding.h"
+#include "mozilla/dom/DOMException.h"
+#include "mozilla/dom/Promise.h"
+#include "mozilla/dom/ScriptSettings.h"
+#include "mozilla/dom/ToJSValue.h"
 #include "nsComponentManagerUtils.h"
 #include "nsIObserver.h"
 #include "nsIObserverService.h"
@@ -326,11 +330,13 @@ NS_IMPL_CYCLE_COLLECTION_CLASS(AbortSignal)
 
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INHERITED(AbortSignal,
                                                   DOMEventTargetHelper)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mReasonObject)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN_INHERITED(AbortSignal,
                                                 DOMEventTargetHelper)
   tmp->CancelTimeout();
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mReasonObject)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(AbortSignal)
@@ -345,8 +351,9 @@ AbortSignal::AbortSignal(nsIGlobalObject* aGlobalObject,
   , mAborted(aAborted)
 {}
 
-AbortSignal::AbortSignal(bool aAborted)
+AbortSignal::AbortSignal(bool aAborted, nsresult aReason)
   : mAborted(aAborted)
+  , mAbortReason(aReason)
 {}
 
 AbortSignal::~AbortSignal()
@@ -399,7 +406,70 @@ AbortSignal::OnTimeout()
 {
   RefPtr<AbortSignal> pin(this);
   CancelTimeout();
-  Abort();
+  Abort(NS_ERROR_DOM_TIMEOUT_ERR);
+}
+
+DOMException*
+AbortSignal::ReasonObject()
+{
+  MOZ_ASSERT(mAborted);
+  if (!mReasonObject) {
+    mReasonObject = DOMException::Create(mAbortReason);
+  }
+  return mReasonObject;
+}
+
+void
+AbortSignal::GetReason(JSContext* aCx, JS::MutableHandle<JS::Value> aValue,
+                       ErrorResult& aRv)
+{
+  aRv.MightThrowJSException();
+  if (!mAborted) {
+    aValue.setUndefined();
+    return;
+  }
+
+  DOMException* reason = ReasonObject();
+  if (nsIGlobalObject* owner = GetOwnerGlobal()) {
+    if (JSObject* ownerGlobal = owner->GetGlobalJSObject()) {
+      bool ok;
+      {
+        JSAutoCompartment ac(aCx, ownerGlobal);
+        ok = ToJSValue(aCx, reason, aValue);
+      }
+      if (!ok || !JS_WrapValue(aCx, aValue)) {
+        aRv.StealExceptionFromJSContext(aCx);
+      }
+      return;
+    }
+  }
+
+  if (!ToJSValue(aCx, reason, aValue)) {
+    aRv.StealExceptionFromJSContext(aCx);
+  }
+}
+
+void
+AbortSignal::ThrowReason(JSContext* aCx, ErrorResult& aRv)
+{
+  JS::Rooted<JS::Value> value(aCx);
+  GetReason(aCx, &value, aRv);
+  if (!aRv.Failed()) {
+    aRv.ThrowJSException(aCx, value);
+  }
+}
+
+void
+AbortSignal::RejectPromise(Promise* aPromise)
+{
+  AutoJSAPI jsapi;
+  if (!jsapi.Init(aPromise->GetParentObject())) {
+    aPromise->MaybeReject(mAbortReason);
+    return;
+  }
+  ErrorResult rv;
+  ThrowReason(jsapi.cx(), rv);
+  aPromise->MaybeReject(rv);
 }
 
 JSObject*
@@ -482,13 +552,14 @@ AbortSignal::Aborted() const
 }
 
 void
-AbortSignal::Abort()
+AbortSignal::Abort(nsresult aReason)
 {
   // Re-entrancy guard
   if (mAborted) {
     return;
   }
   mAborted = true;
+  mAbortReason = aReason;
 
   // We might be deleted as a result of cancelling our timer or aborting a
   // follower, so ensure we stay alive until dispatch completes.

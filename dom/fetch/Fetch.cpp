@@ -57,22 +57,52 @@ using namespace workers;
 // This class helps the proxying of AbortSignal changes cross threads.
 class AbortSignalProxy final : public AbortSignal::Follower
 {
+  class AbortSignalProxyWorkerHolder final : public WorkerHolder
+  {
+    AbortSignalProxy* mProxy;
+
+  public:
+    explicit AbortSignalProxyWorkerHolder(AbortSignalProxy* aProxy)
+      : WorkerHolder(WorkerHolder::AllowIdleShutdownStart)
+      , mProxy(aProxy)
+    {
+      MOZ_ASSERT(aProxy);
+    }
+
+    bool
+    Notify(Status aStatus) override
+    {
+      if (aStatus >= Canceling) {
+        RefPtr<AbortSignalProxy> pin(mProxy);
+        pin->Shutdown();
+      }
+      return true;
+    }
+  };
+
   // This is created and released on the main-thread.
   RefPtr<AbortSignal> mSignalMainThread;
+
+  // Guarantees Unfollow() runs on the worker thread if the worker shuts down
+  // before FetchDriver reaches OnResponseEnd.
+  UniquePtr<AbortSignalProxyWorkerHolder> mWorkerHolder;
 
   // This value is used only for the creation of AbortSignal on the
   // main-thread. They are not updated.
   const bool mAborted;
+  const nsresult mAbortReason;
 
   // This runnable propagates changes from the AbortSignal on workers to the
   // AbortSignal on main-thread.
   class AbortSignalProxyRunnable final : public Runnable
   {
     RefPtr<AbortSignalProxy> mProxy;
+    const nsresult mReason;
 
   public:
-    explicit AbortSignalProxyRunnable(AbortSignalProxy* aProxy)
+    AbortSignalProxyRunnable(AbortSignalProxy* aProxy, nsresult aReason)
       : mProxy(aProxy)
+      , mReason(aReason)
     {}
 
     NS_IMETHOD
@@ -80,7 +110,7 @@ class AbortSignalProxy final : public AbortSignal::Follower
     {
       MOZ_ASSERT(NS_IsMainThread());
       AbortSignal* signal = mProxy->GetOrCreateSignalForMainThread();
-      signal->Abort();
+      signal->Abort(mReason);
       return NS_OK;
     }
   };
@@ -88,17 +118,29 @@ class AbortSignalProxy final : public AbortSignal::Follower
 public:
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(AbortSignalProxy)
 
-  explicit AbortSignalProxy(AbortSignal* aSignal)
-    : mAborted(aSignal->Aborted())
+  static already_AddRefed<AbortSignalProxy>
+  Create(WorkerPrivate* aWorkerPrivate, AbortSignal* aSignal)
   {
-    Follow(aSignal);
+    MOZ_ASSERT(aWorkerPrivate);
+    aWorkerPrivate->AssertIsOnWorkerThread();
+    MOZ_ASSERT(aSignal);
+
+    RefPtr<AbortSignalProxy> proxy = new AbortSignalProxy(aSignal);
+    UniquePtr<AbortSignalProxyWorkerHolder> holder(
+      new AbortSignalProxyWorkerHolder(proxy));
+    if (NS_WARN_IF(!holder->HoldWorker(aWorkerPrivate, Canceling))) {
+      return nullptr;
+    }
+    proxy->mWorkerHolder = Move(holder);
+    proxy->Follow(aSignal);
+    return proxy.forget();
   }
 
   void
   Aborted() override
   {
     RefPtr<AbortSignalProxyRunnable> runnable =
-      new AbortSignalProxyRunnable(this);
+      new AbortSignalProxyRunnable(this, mFollowingSignal->AbortReason());
     NS_DispatchToMainThread(runnable);
   }
 
@@ -107,7 +149,7 @@ public:
   {
     MOZ_ASSERT(NS_IsMainThread());
     if (!mSignalMainThread) {
-      mSignalMainThread = new AbortSignal(mAborted);
+      mSignalMainThread = new AbortSignal(mAborted, mAbortReason);
     }
     return mSignalMainThread;
   }
@@ -121,12 +163,21 @@ public:
   void
   Shutdown()
   {
+    MOZ_ASSERT(!NS_IsMainThread());
+    mWorkerHolder = nullptr;
     Unfollow();
   }
 
 private:
+  explicit AbortSignalProxy(AbortSignal* aSignal)
+    : mAborted(aSignal->Aborted())
+    , mAbortReason(aSignal->AbortReason())
+  {}
+
   ~AbortSignalProxy()
   {
+    MOZ_ASSERT(!mWorkerHolder);
+    MOZ_ASSERT(!mFollowingSignal);
     NS_ReleaseOnMainThread(mSignalMainThread.forget());
   }
 };
@@ -159,7 +210,11 @@ public:
 
     RefPtr<AbortSignalProxy> signalProxy;
     if (aSignal) {
-      signalProxy = new AbortSignalProxy(aSignal);
+      signalProxy = AbortSignalProxy::Create(aWorkerPrivate, aSignal);
+      if (!signalProxy) {
+        proxy->CleanUp();
+        return nullptr;
+      }
     }
 
     RefPtr<WorkerFetchResolver> r =
@@ -247,7 +302,11 @@ public:
   void OnResponseEnd(FetchDriverObserver::EndReason aReason) override
   {
     if (aReason == eAborted) {
-      mPromise->MaybeReject(NS_ERROR_DOM_ABORT_ERR);
+      if (mSignal) {
+        mSignal->RejectPromise(mPromise);
+      } else {
+        mPromise->MaybeReject(NS_ERROR_DOM_ABORT_ERR);
+      }
     }
 
     mFetchObserver = nullptr;
@@ -353,7 +412,7 @@ FetchRequest(nsIGlobalObject* aGlobal, const RequestOrUSVString& aInput,
   
   if (signal && signal->Aborted()) {
     // An already aborted signal should reject immediately.
-    aRv.Throw(NS_ERROR_DOM_ABORT_ERR);
+    signal->ThrowReason(cx, aRv);
     return nullptr;
   }
 
@@ -585,8 +644,22 @@ public:
   WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override
   {
     if (mReason == FetchDriverObserver::eAborted) {
-      RefPtr<Promise> promise = mResolver->mPromiseProxy->WorkerPromise();
-      promise->MaybeReject(NS_ERROR_DOM_ABORT_ERR);
+      bool cleanedUp = false;
+      {
+        MutexAutoLock lock(mResolver->mPromiseProxy->Lock());
+        cleanedUp = mResolver->mPromiseProxy->CleanedUp();
+      }
+      if (!cleanedUp) {
+        RefPtr<Promise> promise = mResolver->mPromiseProxy->WorkerPromise();
+        if (promise) {
+          AbortSignal* signal = mResolver->GetAbortSignalForTargetThread();
+          if (signal) {
+            signal->RejectPromise(promise);
+          } else {
+            promise->MaybeReject(NS_ERROR_DOM_ABORT_ERR);
+          }
+        }
+      }
     }
 
     WorkerRunInternal(aWorkerPrivate);
@@ -999,7 +1072,7 @@ FetchBody<Derived>::ConsumeBody(JSContext* aCx, FetchConsumeType aType, ErrorRes
 {
   RefPtr<AbortSignal> signal = DerivedClass()->GetSignal();
   if (signal && signal->Aborted()) {
-    aRv.Throw(NS_ERROR_DOM_ABORT_ERR);
+    signal->ThrowReason(aCx, aRv);
     return nullptr;
   }
 

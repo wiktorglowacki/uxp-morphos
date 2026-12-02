@@ -193,6 +193,12 @@ FetchStream::RequestDataCallback(JSContext* aCx,
                         stream->mState == eChecking ||
                         stream->mState == eReading);
 
+  AbortSignal* signal = stream->mStreamHolder->GetSignal();
+  if (signal && signal->Aborted()) {
+    stream->ErrorPropagation(aCx, lock, aStream, signal->AbortReason());
+    return;
+  }
+
   if (stream->mState == eReading) {
     // We are already reading data.
     return;
@@ -428,6 +434,38 @@ FetchStream::ErrorPropagation(JSContext* aCx,
     return;
   }
 
+  RefPtr<AbortSignal> signal = mStreamHolder ? mStreamHolder->GetSignal() : nullptr;
+  if (signal && signal->Aborted()) {
+    JS::Rooted<JSObject*> stream(
+      aCx, aStream ? aStream.get()
+                   : (mStreamHolder ? mStreamHolder->ReadableStreamBody() : nullptr));
+    if (mState == eInitializing && mStreamHolder) {
+      mStreamHolder->MarkAsRead();
+    }
+    if (mInputStream) {
+      mInputStream->CloseWithStatus(NS_BASE_STREAM_CLOSED);
+    }
+    ReleaseObjects(aProofOfLock);
+
+    MutexAutoUnlock unlock(mMutex);
+    if (stream) {
+      JSAutoCompartment ac(aCx, stream);
+      if (JS::ReadableStreamIsReadable(stream)) {
+        IgnoredErrorResult rv;
+        JS::Rooted<JS::Value> reason(aCx);
+        signal->GetReason(aCx, &reason, rv);
+        if (rv.Failed() || !JS_WrapValue(aCx, &reason)) {
+          JS_ClearPendingException(aCx);
+          reason.setUndefined();
+        }
+        if (!JS::ReadableStreamError(aCx, stream, reason)) {
+          JS_ClearPendingException(aCx);
+        }
+      }
+    }
+    return;
+  }
+
   // Let's close the stream.
   if (aError == NS_BASE_STREAM_CLOSED) {
     CloseAndReleaseObjects(aCx, aProofOfLock, aStream);
@@ -470,6 +508,12 @@ FetchStream::OnInputStreamReady(nsIAsyncInputStream* aStream)
   
   JSContext* cx = aes.cx();
   JS::Rooted<JSObject*> stream(cx, mStreamHolder->ReadableStreamBody());
+
+  AbortSignal* signal = mStreamHolder->GetSignal();
+  if (signal && signal->Aborted()) {
+    ErrorPropagation(cx, *lock, stream, signal->AbortReason());
+    return NS_OK;
+  }
 
   uint64_t size = 0;
   nsresult rv = mInputStream->Available(&size);
