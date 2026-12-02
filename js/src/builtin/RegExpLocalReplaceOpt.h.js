@@ -21,23 +21,24 @@ function FUNC_NAME(rx, S, lengthS, replaceValue
 #endif
                   )
 {
-    // 21.2.5.2.2 RegExpBuiltinExec, step 4.
-    var lastIndex = ToLength(rx.lastIndex);
-
-    // 21.2.5.2.2 RegExpBuiltinExec, step 5.
-    // Side-effects in step 4 can recompile the RegExp, so we need to read the
-    // flags again and handle the case when global was enabled even though this
-    // function is optimized for non-global RegExps.
+    // IsRegExpMethodOptimizable ensures rx.lastIndex is a data property.
+    var rawLastIndex = rx.lastIndex;
     var flags = UnsafeGetInt32FromReservedSlot(rx, REGEXP_FLAGS_SLOT);
-
-    // 21.2.5.2.2 RegExpBuiltinExec, steps 6-7.
     var globalOrSticky = !!(flags & (REGEXP_GLOBAL_FLAG | REGEXP_STICKY_FLAG));
+    var lastIndex = 0;
+    if (globalOrSticky || typeof rawLastIndex !== "number") {
+        // 21.2.5.2.2 RegExpBuiltinExec, step 4.
+        lastIndex = ToLength(rawLastIndex);
+
+        // Side-effects in step 4 can recompile the RegExp.
+        flags = UnsafeGetInt32FromReservedSlot(rx, REGEXP_FLAGS_SLOT);
+        globalOrSticky = !!(flags & (REGEXP_GLOBAL_FLAG | REGEXP_STICKY_FLAG));
+    }
 
     if (globalOrSticky) {
         // 21.2.5.2.2 RegExpBuiltinExec, step 12.a.
         if (lastIndex > lengthS) {
-            if (globalOrSticky)
-                rx.lastIndex = 0;
+            rx.lastIndex = 0;
 
             // Steps 12-16.
             return S;
@@ -48,10 +49,26 @@ function FUNC_NAME(rx, S, lengthS, replaceValue
     }
 
     // Step 11.a.
-    var result = RegExpMatcher(rx, S, lastIndex);
+    var position, nextSourcePosition;
+#if !defined(FUNCTIONAL) && !defined(SUBSTITUTION)
+    if (lengthS < 0x7fff) {
+        // A literal replacement needs only the bounds of the match.
+        var bounds = RegExpSearcher(rx, S, lastIndex);
+        position = bounds === -1 ? -1 : bounds & 0x7fff;
+        nextSourcePosition = (bounds >> 15) & 0x7fff;
+    } else
+#endif
+    {
+        var result = RegExpMatcher(rx, S, lastIndex);
+        position = result === null ? -1 : result.index;
+        if (result !== null) {
+            var matched = result[0];
+            nextSourcePosition = position + matched.length;
+        }
+    }
 
     // Step 11.b.
-    if (result === null) {
+    if (position === -1) {
         // 21.2.5.2.2 RegExpBuiltinExec, steps 12.a.i, 12.c.i.
         if (globalOrSticky)
             rx.lastIndex = 0;
@@ -66,19 +83,6 @@ function FUNC_NAME(rx, S, lengthS, replaceValue
     // Steps 14.a-b.
     var nCaptures = std_Math_max(result.length - 1, 0);
 #endif
-
-    // Step 14.c.
-    var matched = result[0];
-
-    // Step 14.d.
-    var matchLength = matched.length;
-
-    // Step 14.e-f.
-    var position = result.index;
-
-    // Step 14.l.iii (reordered)
-    // To set rx.lastIndex before RegExpGetComplexReplacement.
-    var nextSourcePosition = position + matchLength;
 
     // 21.2.5.2.2 RegExpBuiltinExec, step 15.
     if (globalOrSticky)
