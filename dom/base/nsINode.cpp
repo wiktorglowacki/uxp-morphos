@@ -2877,24 +2877,15 @@ struct SelectorMatchInfo {
 };
 } // namespace
 
-// Given an id, find elements with that id under aRoot that match aMatchInfo if
-// any is provided.  If no SelectorMatchInfo is provided, just find the ones
-// with the given id.  aRoot must be in the document.
+// Find descendants with the given ID, in tree order.
 template<bool onlyFirstMatch, class T>
 inline static void
-FindMatchingElementsWithId(const nsAString& aId, nsINode* aRoot,
+FindMatchingElementsWithId(const nsAString& aId, DocumentOrShadowRoot& aTree,
+                           nsINode* aRoot,
                            SelectorMatchInfo* aMatchInfo,
                            T& aList)
 {
-  MOZ_ASSERT(aRoot->IsInUncomposedDoc(),
-             "Don't call me if the root is not in the document");
-  MOZ_ASSERT(aRoot->IsElement() || aRoot->IsNodeOfType(nsINode::eDOCUMENT),
-             "The optimization below to check ContentIsDescendantOf only for "
-             "elements depends on aRoot being either an element or a "
-             "document if it's in the document.  Note that document fragments "
-             "can't be IsInUncomposedDoc(), so should never show up here.");
-
-  const nsTArray<Element*>* elements = aRoot->OwnerDoc()->GetAllElementsForId(aId);
+  const nsTArray<Element*>* elements = aTree.GetAllElementsForId(aId);
   if (!elements) {
     // Nothing to do; we're done
     return;
@@ -2904,6 +2895,12 @@ FindMatchingElementsWithId(const nsAString& aId, nsINode* aRoot,
   // document and |elements| is long, for some value of "long"?
   for (size_t i = 0; i < elements->Length(); ++i) {
     Element* element = (*elements)[i];
+    // The shadow ID table also contains anonymous children outside the DOM.
+    if (aRoot->IsInShadowTree() &&
+        (element->IsInNativeAnonymousSubtree() ||
+         !nsContentUtils::IsInSameAnonymousTree(aRoot, element))) {
+      continue;
+    }
     if (!aRoot->IsElement() ||
         (element != aRoot &&
            nsContentUtils::ContentIsDescendantOf(element, aRoot))) {
@@ -2937,25 +2934,26 @@ FindMatchingElements(nsINode* aRoot, nsCSSSelectorList* aSelectorList, T &aList,
   doc->FlushPendingLinkUpdates();
   AddScopeElements(matchingContext, aRoot);
 
-  // Fast-path selectors involving IDs.  We can only do this if aRoot
-  // is in the document and the document is not in quirks mode, since
-  // ID selectors are case-insensitive in quirks mode.  Also, only do
-  // this if aSelectorList only has one selector, because otherwise
-  // ordering the elements correctly is a pain.
-  NS_ASSERTION(aRoot->IsElement() || aRoot->IsNodeOfType(nsINode::eDOCUMENT) ||
-               !aRoot->IsInUncomposedDoc(),
-               "The optimization below to check ContentIsDescendantOf only for "
-               "elements depends on aRoot being either an element or a "
-               "document if it's in the document.");
-  if (aRoot->IsInUncomposedDoc() &&
-      doc->GetCompatibilityMode() != eCompatibility_NavQuirks &&
-      !aSelectorList->mNext &&
-      aSelectorList->mSelectors->mIDList) {
-    nsIAtom* id = aSelectorList->mSelectors->mIDList->mAtom;
-    SelectorMatchInfo info = { aSelectorList, matchingContext };
-    FindMatchingElementsWithId<onlyFirstMatch, T>(nsDependentAtomString(id),
-                                                  aRoot, &info, aList);
-    return;
+  // The ID index is case-sensitive and yields matches in tree order.
+  if (!aSelectorList->mNext && aSelectorList->mSelectors->mIDList &&
+      doc->GetCompatibilityMode() != eCompatibility_NavQuirks) {
+    DocumentOrShadowRoot* tree = nullptr;
+    if (aRoot->IsInUncomposedDoc()) {
+      tree = doc;
+    } else if (aRoot->IsInShadowTree() && !aRoot->IsInNativeAnonymousSubtree()) {
+      ShadowRoot* shadow = aRoot->AsContent()->GetContainingShadow();
+      if (shadow &&
+          nsContentUtils::IsInSameAnonymousTree(aRoot, shadow)) {
+        tree = shadow;
+      }
+    }
+    if (tree) {
+      nsIAtom* id = aSelectorList->mSelectors->mIDList->mAtom;
+      SelectorMatchInfo info = { aSelectorList, matchingContext };
+      FindMatchingElementsWithId<onlyFirstMatch, T>(nsDependentAtomString(id),
+                                                    *tree, aRoot, &info, aList);
+      return;
+    }
   }
 
   Collector results;
@@ -3057,7 +3055,7 @@ nsINode::GetElementById(const nsAString& aId)
              "Bogus this object for GetElementById call");
   if (IsInUncomposedDoc()) {
     ElementHolder holder;
-    FindMatchingElementsWithId<true>(aId, this, nullptr, holder);
+    FindMatchingElementsWithId<true>(aId, *OwnerDoc(), this, nullptr, holder);
     return holder.mElement;
   }
 

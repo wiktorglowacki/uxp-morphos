@@ -1609,6 +1609,8 @@ Element::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
                   aBindingParent == aParent->GetBindingParent(),
                   "We should be passed the right binding parent");
 
+  const bool wasInShadowTree = IsInShadowTree();
+
   // First set the binding parent
   nsXULElement* xulElem = nsXULElement::FromContent(this);
   if (xulElem) {
@@ -1803,7 +1805,7 @@ Element::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
     nsNodeUtils::NativeAnonymousChildListChange(this, false);
   }
 
-  if (HasID()) {
+  if (HasID() && !wasInShadowTree) {
     AddToIdTable(DoGetID());
   }
 
@@ -1905,7 +1907,11 @@ Element::UnbindFromTree(bool aDeep, bool aNullParent)
                   "Shallow unbind won't clear document and binding parent on "
                   "kids!");
 
-  RemoveFromIdTable();
+  // Detaching a host keeps its descendants in the same shadow root.
+  const bool leavingTree = aNullParent || !mParent->IsInShadowTree();
+  if (leavingTree) {
+    RemoveFromIdTable();
+  }
 
   // Make sure to unbind this node before doing the kids
   nsIDocument* document =
@@ -1990,7 +1996,7 @@ Element::UnbindFromTree(bool aDeep, bool aNullParent)
   // are in the uncomposed document.
   ResetEditableDescendantCount();
 
-  if (aNullParent || !mParent->IsInShadowTree()) {
+  if (leavingTree) {
     UnsetFlags(NODE_IS_IN_SHADOW_TREE);
 
     // Begin keeping track of our subtree root.
@@ -2030,11 +2036,13 @@ Element::UnbindFromTree(bool aDeep, bool aNullParent)
 
   // Unset this since that's what the old code effectively did.
   UnsetFlags(NODE_FORCE_XBL_BINDINGS);
-  bool clearBindingParent = true;
+  bool clearBindingParent = leavingTree;
 
   nsXULElement* xulElem = nsXULElement::FromContent(this);
   if (xulElem) {
-    xulElem->SetXULBindingParent(nullptr);
+    if (leavingTree) {
+      xulElem->SetXULBindingParent(nullptr);
+    }
     clearBindingParent = false;
   }
 
@@ -2043,7 +2051,7 @@ Element::UnbindFromTree(bool aDeep, bool aNullParent)
     if (clearBindingParent) {
       slots->mBindingParent = nullptr;
     }
-    if (aNullParent || !mParent->IsInShadowTree()) {
+    if (leavingTree) {
       slots->mContainingShadow = nullptr;
     }
   }

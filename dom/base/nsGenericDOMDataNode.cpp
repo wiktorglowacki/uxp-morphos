@@ -607,8 +607,8 @@ nsGenericDOMDataNode::UnbindFromTree(bool aDeep, bool aNullParent)
 
   nsDataSlots *slots = GetExistingDataSlots();
   if (slots) {
-    slots->mBindingParent = nullptr;
     if (aNullParent || !mParent->IsInShadowTree()) {
+      slots->mBindingParent = nullptr;
       slots->mContainingShadow = nullptr;
     }
   }
