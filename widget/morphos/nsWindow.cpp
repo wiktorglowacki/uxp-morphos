@@ -28,6 +28,7 @@
 #include "nsIDragService.h"
 #include "nsNativeMenuMorphOS.h"
 #include "nsScreenManagerMorphOS.h"
+#include "nsComponentManagerUtils.h"
 #include "nsServiceManagerUtils.h"
 #include "mozilla/Unused.h"
 #include "nsDebug.h"
@@ -742,6 +743,8 @@ nsWindow::nsWindow()
 
 nsWindow::~nsWindow()
 {
+  CancelDeferredResize();
+  mLiveResizeTimer = nullptr;
   Destroy();
   mSurface.Free();
   UnregisterWindow();
@@ -861,6 +864,10 @@ nsWindow::PaintDirtyRegion()
 {
   if (mIsDestroyed || mDirtyRegion.IsEmpty()) {
     return;
+  }
+
+  if (mResizeRetryDelayMs && !mLiveResizeTimer) {
+    ScheduleDeferredResize(true);
   }
 
   // Reset before painting: PaintWindow invalidates new areas as it goes.
@@ -1229,7 +1236,7 @@ nsWindow::Create(nsIWidget* aParent, nsNativeWidget aNativeParent,
   }
 
   UpdateNativeSizeConstraints();
-  ReallocateSurface();
+  PrepareNativeResize();
   if (isPopup && aInitData && aInitData->mSupportTranslucency) {
     SetTransparencyMode(eTransparencyTransparent);
   }
@@ -1286,6 +1293,8 @@ nsWindow::Destroy()
   MorphOSTrace("window-destroy");
   mIsDestroyed = true;
   mCreated = false;
+  CancelDeferredResize();
+  mLiveResizeTimer = nullptr;
   InvalidateNativeSnapshot();
 
   // Need to clean our LayerManager up while still alive.
@@ -1688,7 +1697,7 @@ nsWindow::ResumeAllAfterScreenOpen()
                           newWin->BorderBottom, 0));
 
     window->UpdateNativeSizeConstraints();
-    window->ReallocateSurface();
+    const bool surfaceReady = window->PrepareNativeResize();
     if (window->mSuspendedTransparent) {
       window->SetTransparencyMode(eTransparencyTransparent);
     }
@@ -1697,10 +1706,10 @@ nsWindow::ResumeAllAfterScreenOpen()
 
     ResumedWindow item = {
       window,
-      (window->mBounds.width != oldW || window->mBounds.height != oldH),
+      surfaceReady && (window->mBounds.width != oldW || window->mBounds.height != oldH),
       window->mBounds.width,
       window->mBounds.height,
-      window->mIsShown
+      surfaceReady && window->mIsShown
     };
     resumed.AppendElement(item);
   }
@@ -2129,6 +2138,7 @@ nsWindow::Resize(double aX, double aY, double aWidth, double aHeight,
   }
 
   if (sizeChanged) {
+    CancelDeferredResize();
     // Adoption releases the old buffer; that is the only point where the
     // window and the surface disagree, and it no longer spans the native calls.
     ReallocateSurface(preparedValid ? &prepared : nullptr);
@@ -2715,10 +2725,11 @@ nsWindow::ApplyMUIFullscreenGeometry(bool aFullScreen,
     }
 
     const LayoutDeviceIntRect oldBounds = mBounds;
+    CancelDeferredResize();
     OverlayDetach(true);
 
     // Mark borderless fullscreen BEFORE closing mMuiWindow so OnMUIHide()
-    // leaves our live fullscreen window and surface untouched.
+    // and OnMUICleanup() leave our live fullscreen window and surface untouched.
     mFullscreenBorderless = true;
     mWindow = newWin;
     mBounds.SetRect(newWin->LeftEdge + newWin->BorderLeft,
@@ -2812,6 +2823,7 @@ nsWindow::ApplyMUIFullscreenGeometry(bool aFullScreen,
     return false;
   }
 
+  CancelDeferredResize();
   OverlayDetach(true);
 
   mFullscreenBorderless = false;
@@ -3920,7 +3932,8 @@ nsWindow::OnNativeResize()
   UpdateNativeSizeConstraints();
   mPendingMaximize = false;
   UpdateSizeModeFromNative();
-  if (width == mBounds.width && height == mBounds.height) {
+  if (width == mBounds.width && height == mBounds.height &&
+      !mResizeRetryDelayMs) {
     return;
   }
 
@@ -3931,8 +3944,9 @@ nsWindow::OnNativeResize()
     mNormalBounds = mBounds;
     mHasNormalBounds = true;
   }
-  ReallocateSurface();
-  mDirtyRegion.SetEmpty();
+  if (!PrepareNativeResize()) {
+    return;
+  }
 
   // Open question 7: Intuition may resize the window once after creation;
   // this notification is also what makes Gecko reflow to the final size.
@@ -5398,6 +5412,91 @@ nsWindow::BlitRegion(const LayoutDeviceIntRegion& aRegion)
   BlitRegionLocked(aRegion);
 }
 
+static const uint32_t kLiveResizeDebounceMs = 60;
+
+/* static */ void
+nsWindow::LiveResizeTimerCallback(nsITimer* aTimer, void* aClosure)
+{
+  nsWindow* self = static_cast<nsWindow*>(aClosure);
+  if (self) {
+    self->FlushDeferredResize();
+  }
+}
+
+bool
+nsWindow::PrepareNativeResize()
+{
+  if (!ReallocateSurface() && mScreen &&
+      mBounds.width > 0 && mBounds.height > 0) {
+    ScheduleDeferredResize(true);
+    return false;
+  }
+  CancelDeferredResize();
+  mDirtyRegion.SetEmpty();
+  return true;
+}
+
+void
+nsWindow::ScheduleDeferredResize(bool aRetry)
+{
+  if (mIsDestroyed || !mWindow || (mFullscreenBorderless && !aRetry)) {
+    return;
+  }
+  // Keep the old surface drawable while memory is tight.
+  mResizeRetryDelayMs = aRetry
+    ? std::min(4000u, std::max(250u, 2u * mResizeRetryDelayMs)) : 0;
+  if (!mLiveResizeTimer) {
+    mLiveResizeTimer = do_CreateInstance(NS_TIMER_CONTRACTID);
+  }
+  if (mLiveResizeTimer) {
+    if (NS_SUCCEEDED(mLiveResizeTimer->InitWithFuncCallback(
+          LiveResizeTimerCallback, this,
+          aRetry ? mResizeRetryDelayMs : kLiveResizeDebounceMs,
+          nsITimer::TYPE_ONE_SHOT))) {
+      return;
+    }
+    mLiveResizeTimer->Cancel();
+    mLiveResizeTimer = nullptr;
+  }
+  if (!aRetry) {
+    FlushDeferredResize();
+  }
+}
+
+void
+nsWindow::CancelDeferredResize()
+{
+  mResizeRetryDelayMs = 0;
+  if (mLiveResizeTimer) {
+    mLiveResizeTimer->Cancel();
+  }
+}
+
+void
+nsWindow::FlushDeferredResize()
+{
+  if (mIsDestroyed || !mWindow || (mFullscreenBorderless && !mResizeRetryDelayMs)) {
+    return;
+  }
+
+  RefPtr<nsWindow> kungFuDeathGrip(this);
+  if (mBounds.width <= 0 || mBounds.height <= 0) {
+    return;
+  }
+
+  if (mResizeRetryDelayMs || !mSurface.IsValid() ||
+      mSurface.Width() != mBounds.width ||
+      mSurface.Height() != mBounds.height) {
+    if (!PrepareNativeResize()) {
+      return;
+    }
+    NotifyWindowResized(mBounds.width, mBounds.height);
+  }
+  if (!mIsDestroyed && mBounds.width > 0 && mBounds.height > 0) {
+    Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+  }
+}
+
 void
 nsWindow::OnMUIShow(struct Window* aWindow, struct Screen* aScreen,
                     int32_t aLeft, int32_t aTop,
@@ -5408,7 +5507,8 @@ nsWindow::OnMUIShow(struct Window* aWindow, struct Screen* aScreen,
   }
 
   RefPtr<nsWindow> kungFuDeathGrip(this);
-  const bool screenChanged = (mScreen != aScreen);
+  const bool screenChanged = (mScreen && mScreen != aScreen);
+  const bool needsScreenRefresh = (aScreen && (!mScreen || screenChanged));
   const int32_t oldW = mBounds.width;
   const int32_t oldH = mBounds.height;
 
@@ -5431,11 +5531,12 @@ nsWindow::OnMUIShow(struct Window* aWindow, struct Screen* aScreen,
     mOverlayUnavailable = false;
   }
 
-  if (aScreen) {
+  if (needsScreenRefresh) {
     nsScreenManagerMorphOS::RefreshScreens(aScreen);
   }
 
   if (screenChanged) {
+    CancelDeferredResize();
     InvalidateNativeSnapshot();
     OverlayDetach(true);
     if (mLayerManager) {
@@ -5446,11 +5547,19 @@ nsWindow::OnMUIShow(struct Window* aWindow, struct Screen* aScreen,
     mAlphaSurface.Free();
   }
 
-  ReallocateSurface();
+  // Allocate immediately on first show / reopen / screen jump, but leave an
+  // already-valid surface intact across live-resize MUIM_Hide -> MUIM_Show so
+  // BlitRegionToMUI paints smoothly until the 60 ms resize debounce settles.
+  if (!mSurface.IsValid()) {
+    ReallocateSurface();
+    mPendingShowResized = true;
+  }
   ApplyNativeCursor(true);
 
-  if (mBounds.width != oldW || mBounds.height != oldH) {
-    mDirtyRegion.SetEmpty();
+  if (mBounds.width != oldW || mBounds.height != oldH ||
+      !mSurface.IsValid() ||
+      mSurface.Width() != mBounds.width ||
+      mSurface.Height() != mBounds.height) {
     mPendingShowResized = true;
   }
   mPendingShowNotify = true;
@@ -5473,7 +5582,8 @@ nsWindow::OnMUIShowNotify()
 
   // Ensure Gecko leaves minimized state before repainting so tabbrowser
   // reactivates docShellIsActive before the full-window Invalidate() runs.
-  if (mMuiIconified || mSizeMode == nsSizeMode_Minimized) {
+  const bool wasIconified = (mMuiIconified || mSizeMode == nsSizeMode_Minimized);
+  if (wasIconified) {
     mMuiIconified = false;
     mSizeMode = (mSizeModeBeforeMinimize == nsSizeMode_Maximized)
       ? nsSizeMode_Maximized : nsSizeMode_Normal;
@@ -5482,10 +5592,33 @@ nsWindow::OnMUIShowNotify()
     }
   }
 
-  if (!mIsDestroyed && !mSurface.IsValid()) {
-    ReallocateSurface();
+  const nsSizeMode prevSizeMode = mSizeMode;
+  const bool wasPendingMaximize = mPendingMaximize;
+  mPendingMaximize = false;
+  UpdateSizeModeFromNative();
+  const bool sizeModeChanged = wasPendingMaximize || (mSizeMode != prevSizeMode);
+
+  if (mWindowType == eWindowType_toplevel && mSizeMode == nsSizeMode_Normal &&
+      !mHasFullscreenGeometry && !mMuiIconified) {
+    mNormalBounds = mBounds;
+    mHasNormalBounds = true;
   }
-  if (!mIsDestroyed && resized) {
+
+  const bool surfaceMismatch = !mSurface.IsValid() ||
+    mSurface.Width() != mBounds.width || mSurface.Height() != mBounds.height;
+
+  // Debounce live-drag resizes on an already-open window so WindowGPU/GrContext
+  // and Gecko reflow run once when dragging pauses instead of on every pixel.
+  if (!mIsDestroyed && !wasIconified && !sizeModeChanged &&
+      mSurface.IsValid() && surfaceMismatch) {
+    ScheduleDeferredResize();
+    return;
+  }
+
+  if (mIsDestroyed || !PrepareNativeResize()) {
+    return;
+  }
+  if (resized || surfaceMismatch) {
     NotifyWindowResized(mBounds.width, mBounds.height);
   }
   if (!mIsDestroyed && mBounds.width > 0 && mBounds.height > 0) {
@@ -5511,6 +5644,25 @@ nsWindow::OnMUIHide()
     CheckForRollup(LayoutDeviceIntPoint(0, 0), true);
   }
 
+  // MUI calls MUIM_Hide -> MUIM_Show on every live-resize frame without
+  // MUIM_Cleanup: detach the window-bound VLayer and drop mWindow, but keep
+  // mLayerManager, mSurface, and mScreen alive until OnMUICleanup().
+  OverlayDetach(true);
+  mOverlayProbed = false;
+  mOverlayUnavailable = false;
+  mPendingBlitRegion.SetEmpty();
+  mHasPendingBlit = false;
+  mWindow = nullptr;
+}
+
+void
+nsWindow::OnMUICleanup()
+{
+  if (mFullscreenBorderless) {
+    return;
+  }
+
+  CancelDeferredResize();
   InvalidateNativeSnapshot();
   OverlayDetach(true);
   if (mLayerManager) {
@@ -5544,8 +5696,11 @@ nsWindow::OnMUIResized(int32_t aLeft, int32_t aTop,
   mAreaWidth = std::max<int32_t>(aWidth, 0);
   mAreaHeight = std::max<int32_t>(aHeight, 0);
 
+  const nsSizeMode prevSizeMode = mSizeMode;
+  const bool wasPendingMaximize = mPendingMaximize;
   mPendingMaximize = false;
   UpdateSizeModeFromNative();
+  const bool sizeModeChanged = wasPendingMaximize || (mSizeMode != prevSizeMode);
 
   const int32_t x = mWindow->LeftEdge + mAreaLeft;
   const int32_t y = mWindow->TopEdge + mAreaTop;
@@ -5564,9 +5719,17 @@ nsWindow::OnMUIResized(int32_t aLeft, int32_t aTop,
     mWidgetListener->WindowMoved(this, mBounds.x, mBounds.y);
   }
 
-  if (sizeChanged && !mIsDestroyed) {
-    ReallocateSurface();
-    mDirtyRegion.SetEmpty();
+  const bool surfaceMismatch = !mSurface.IsValid() ||
+    mSurface.Width() != mBounds.width || mSurface.Height() != mBounds.height;
+
+  if ((sizeChanged || surfaceMismatch) && !mIsDestroyed) {
+    if (mSurface.IsValid() && surfaceMismatch && !sizeModeChanged) {
+      ScheduleDeferredResize();
+      return;
+    }
+    if (!PrepareNativeResize()) {
+      return;
+    }
     NotifyWindowResized(mAreaWidth, mAreaHeight);
     if (!mIsDestroyed && mAreaWidth > 0 && mAreaHeight > 0) {
       Invalidate(LayoutDeviceIntRect(0, 0, mAreaWidth, mAreaHeight));
@@ -5744,7 +5907,7 @@ nsWindow::OnMUIIconifiedChanged(bool aIconified)
           ? nsSizeMode_Maximized : nsSizeMode_Normal;
       }
       if (!win->mSurface.IsValid() && win->mWindow && win->mScreen) {
-        win->ReallocateSurface();
+        win->PrepareNativeResize();
       }
       if (win->mWindow) {
         if (win->mWindow->WScreen) {
@@ -5810,7 +5973,9 @@ nsWindow::Paint(const LayoutDeviceIntRegion& aRegion)
      * its own and the ~46 ms residue had to be excluded from it. */
     AutoPaintWall damage(sDamageWall);
     region = aRegion;
-    region.And(region, LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+    const int32_t clipW = std::min<int32_t>(mBounds.width, mSurface.Width());
+    const int32_t clipH = std::min<int32_t>(mBounds.height, mSurface.Height());
+    region.And(region, LayoutDeviceIntRect(0, 0, clipW, clipH));
   }
   if (region.IsEmpty()) {
     MorphOSTrace("paint: empty region after clip (bounds %dx%d)", (int)mBounds.width,

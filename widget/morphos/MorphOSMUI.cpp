@@ -691,6 +691,36 @@ QueueGeometryAction(DeferredWindowAction::Kind aKind, nsWindow* aOwner,
   sPendingActions->AppendElement(action);
 }
 
+static void
+QueueShowNotify(nsWindow* aOwner)
+{
+  if (!aOwner || !sPendingActions) {
+    return;
+  }
+  bool hasShowNotify = false;
+  for (size_t i = sPendingActions->Length(); i > 0; --i) {
+    DeferredWindowAction& existing = (*sPendingActions)[i - 1];
+    if (existing.window != aOwner) {
+      continue;
+    }
+    // AreaShow already updated geometry on the owner; drop superseded
+    // Resized/ChangeWindow entries and coalesce duplicate ShowNotify actions.
+    if (existing.kind == DeferredWindowAction::Kind::Resized ||
+        existing.kind == DeferredWindowAction::Kind::ChangeWindow) {
+      sPendingActions->RemoveElementAt(i - 1);
+    } else if (existing.kind == DeferredWindowAction::Kind::ShowNotify) {
+      hasShowNotify = true;
+    }
+  }
+  if (hasShowNotify) {
+    return;
+  }
+  DeferredWindowAction action;
+  action.kind = DeferredWindowAction::Kind::ShowNotify;
+  action.window = aOwner;
+  sPendingActions->AppendElement(action);
+}
+
 // BlueFoxArea (Area.mui subclass) methods.
 static ULONG
 AreaNew(struct IClass* aCl, Boopsiobject* aObj, struct opSet* aMsg)
@@ -790,6 +820,9 @@ AreaCleanup(struct IClass* aCl, Boopsiobject* aObj, Msg aMsg)
     DoMethod(_win(aObj), MUIM_Window_RemEventHandler, &data->ehn);
     data->eventHandlerAdded = false;
   }
+  if (data->owner) {
+    data->owner->OnMUICleanup();
+  }
   return DoSuperMethodA(aCl, aObj, aMsg);
 }
 
@@ -809,17 +842,13 @@ AreaShow(struct IClass* aCl, Boopsiobject* aObj, Msg aMsg)
   ++sEventCounter;
 
   if (data->owner) {
-    // Bind native pointers, refresh screen metrics, and allocate surface now;
-    // defer Gecko resize/invalidate notifications until after MUI unwinds.
+    // Bind native pointers and ensure an initial surface exists; defer Gecko
+    // resize/invalidate notifications (and live-resize reallocations) until
+    // after MUI unwinds.
     data->owner->OnMUIShow(_window(aObj), _screen(aObj),
                            data->lastLeft, data->lastTop,
                            data->lastWidth, data->lastHeight);
-    if (sPendingActions) {
-      DeferredWindowAction action;
-      action.kind = DeferredWindowAction::Kind::ShowNotify;
-      action.window = data->owner;
-      sPendingActions->AppendElement(action);
-    }
+    QueueShowNotify(data->owner);
   }
   return TRUE;
 }

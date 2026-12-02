@@ -10,6 +10,7 @@ parts = []
 for signature in [r'static int32_t\nNativeSizeLimit\(.*?',
                   r'void\nnsWindow::UpdateNativeSizeConstraints\(\)',
                   r'void\nnsWindow::NotifyWindowResized\(int32_t aWidth, int32_t aHeight\)',
+                  r'bool\nnsWindow::PrepareNativeResize\(\)',
                   r'void\nnsWindow::OnNativeResize\(\)',
                   r'bool\nnsWindow::ReallocateSurface\(WindowSurfaceMorphOS\* aPrepared\)']:
     match = re.search(signature + r'\n\{.*?\n\}', source, re.S)
@@ -92,6 +93,10 @@ struct nsWindow {
   }
   void UpdateNativeSizeConstraints();
   void NotifyWindowResized(int32_t aWidth, int32_t aHeight);
+  uint32_t mResizeRetryDelayMs=0;
+  void ScheduleDeferredResize(bool) {}
+  void CancelDeferredResize() {}
+  bool PrepareNativeResize();
   void OnNativeResize();
   bool ReallocateSurface(WindowSurfaceMorphOS* aPrepared=nullptr);
 };

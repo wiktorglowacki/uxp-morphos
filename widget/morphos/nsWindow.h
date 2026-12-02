@@ -9,6 +9,7 @@
 #include "mozilla/EventForwards.h"
 #include "mozilla/RefPtr.h"
 #include "nsBaseWidget.h"
+#include "nsITimer.h"
 #include "ImageContainer.h"
 #include "WindowSurfaceMorphOS.h"
 
@@ -142,6 +143,7 @@ public:
                  int32_t aWidth, int32_t aHeight);
   void OnMUIShowNotify();
   void OnMUIHide();
+  void OnMUICleanup();
   void OnMUIResized(int32_t aLeft, int32_t aTop,
                     int32_t aWidth, int32_t aHeight);
   void OnMUIChangeWindow(int32_t aLeft, int32_t aTop,
@@ -239,6 +241,11 @@ private:
   void UnregisterAppWindow();
   void NotifyWindowResized(int32_t aWidth, int32_t aHeight);
   void OnNativeResize();
+  bool PrepareNativeResize();
+  void ScheduleDeferredResize(bool aRetry = false);
+  void CancelDeferredResize();
+  void FlushDeferredResize();
+  static void LiveResizeTimerCallback(nsITimer* aTimer, void* aClosure);
   void UpdateNativeSizeConstraints();
   // Returns false when a buffer of the new size could not be allocated; the
   // live surface and everything else then stays as it was.  aPrepared is a
@@ -308,6 +315,8 @@ private:
   bool mMuiIconified;
   bool mPendingShowNotify;
   bool mPendingShowResized;
+  nsCOMPtr<nsITimer> mLiveResizeTimer;
+  uint32_t mResizeRetryDelayMs = 0;
   nsCOMPtr<nsIWidget> mParent;
   mozilla::widget::WindowSurfaceMorphOS mSurface;
   mozilla::widget::WindowSurfaceMorphOS mAlphaSurface;
