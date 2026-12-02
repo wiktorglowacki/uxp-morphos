@@ -1415,6 +1415,8 @@ struct MOZ_STACK_CLASS JS_FRIEND_API(ErrorReport)
     bool init(JSContext* cx, JS::HandleValue exn,
               SniffingBehavior sniffingBehavior);
 
+    bool initForGlobalReport(JSContext* cx, JS::HandleValue exn);
+
     JSErrorReport* report()
     {
         return reportp;

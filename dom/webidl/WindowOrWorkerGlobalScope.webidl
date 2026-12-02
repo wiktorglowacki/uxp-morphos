@@ -16,6 +16,9 @@ interface mixin WindowOrWorkerGlobalScope {
   // .origin on Window or Worker globals
   [Replaceable] readonly attribute USVString origin;
 
+  [Throws, NeedsCallerType]
+  void reportError(any e);
+
   // base64 utility methods
   [Throws]
   DOMString btoa(DOMString btoa);

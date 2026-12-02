@@ -433,11 +433,12 @@ public:
                    JS::RootingContext* aRootingCx,
                    xpc::ErrorReport* aReport,
                    JS::Handle<JS::Value> aError,
-                   JS::Handle<JSObject*> aErrorStack)
+                   JS::Handle<JSObject*> aErrorStack, bool aBubbles)
     : mWindow(aWindow)
     , mReport(aReport)
     , mError(aRootingCx, aError)
     , mErrorStack(aRootingCx, aErrorStack)
+    , mBubbles(aBubbles)
   {}
 
   NS_IMETHOD Run() override
@@ -449,20 +450,21 @@ public:
     // First, notify the DOM that we have a script error, but only if
     // our window is still the current inner.
     JS::RootingContext* rootingCx = RootingCx();
-    if (win->IsCurrentInnerWindow() && win->GetDocShell() && !sHandlingScriptError) {
-      AutoRestore<bool> recursionGuard(sHandlingScriptError);
-      sHandlingScriptError = true;
+    if (win->IsCurrentInnerWindow() && win->GetDocShell() && !IsReportingFor(win)) {
+      AutoRestore<ScriptErrorEvent*> recursionGuard(sCurrent);
+      mPrevious = sCurrent;
+      sCurrent = this;
 
       RefPtr<nsPresContext> presContext;
       win->GetDocShell()->GetPresContext(getter_AddRefs(presContext));
 
       RootedDictionary<ErrorEventInit> init(rootingCx);
       init.mCancelable = true;
-      init.mFilename = mReport->mFileName;
-      init.mBubbles = true;
+      init.mBubbles = mBubbles;
 
       NS_NAMED_LITERAL_STRING(xoriginMsg, "Script error.");
       if (!mReport->mIsMuted) {
+        init.mFilename = mReport->mFileName;
         init.mMessage = mReport->mErrorMsg;
         init.mLineno = mReport->mLineNumber;
         init.mColno = mReport->mColumn;
@@ -492,15 +494,27 @@ public:
   }
 
 private:
+  static bool IsReportingFor(nsPIDOMWindowInner* aWindow)
+  {
+    for (auto* event = sCurrent; event; event = event->mPrevious) {
+      if (event->mWindow == aWindow) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   nsCOMPtr<nsPIDOMWindowInner>  mWindow;
   RefPtr<xpc::ErrorReport>      mReport;
   JS::PersistentRootedValue     mError;
   JS::PersistentRootedObject    mErrorStack;
 
-  static bool sHandlingScriptError;
+  bool mBubbles;
+  ScriptErrorEvent* mPrevious = nullptr;
+  static ScriptErrorEvent* sCurrent;
 };
 
-bool ScriptErrorEvent::sHandlingScriptError = false;
+ScriptErrorEvent* ScriptErrorEvent::sCurrent = nullptr;
 
 // This temporarily lives here to avoid code churn. It will go away entirely
 // soon.
@@ -509,9 +523,9 @@ namespace xpc {
 void
 DispatchScriptErrorEvent(nsPIDOMWindowInner *win, JS::RootingContext* rootingCx,
                          xpc::ErrorReport *xpcReport, JS::Handle<JS::Value> exception,
-                         JS::Handle<JSObject*> exceptionStack)
+                         JS::Handle<JSObject*> exceptionStack, bool aBubbles)
 {
-  nsContentUtils::AddScriptRunner(new ScriptErrorEvent(win, rootingCx, xpcReport, exception, exceptionStack));
+  nsContentUtils::AddScriptRunner(new ScriptErrorEvent(win, rootingCx, xpcReport, exception, exceptionStack, aBubbles));
 }
 
 } /* namespace xpc */

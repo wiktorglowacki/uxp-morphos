@@ -20,9 +20,15 @@ template <class T>
 struct already_AddRefed;
 
 namespace mozilla {
+class ErrorResult;
 namespace dom {
+enum class CallerType : uint32_t;
 
 class Exception;
+
+void ReportErrorOnGlobal(JSContext* aCx, JS::Handle<JS::Value> aError,
+                         nsPIDOMWindowInner* aWindow, CallerType aCallerType,
+                         ErrorResult& aRv);
 
 // If we're throwing a DOMException and message is empty, the default
 // message for the nsresult in question will be used.

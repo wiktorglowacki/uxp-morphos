@@ -6,6 +6,7 @@
 #include "WorkerScope.h"
 
 #include "jsapi.h"
+#include "mozilla/dom/Exceptions.h"
 #include "mozilla/EventListenerManager.h"
 #include "mozilla/Unused.h"
 #include "mozilla/dom/BindingDeclarations.h"
@@ -331,6 +332,13 @@ WorkerGlobalScope::ClearInterval(int32_t aHandle)
 {
   mWorkerPrivate->AssertIsOnWorkerThread();
   mWorkerPrivate->ClearTimeout(aHandle);
+}
+
+void
+WorkerGlobalScope::ReportError(JSContext* aCx, JS::Handle<JS::Value> aError,
+                               CallerType aCallerType, ErrorResult& aRv)
+{
+  ReportErrorOnGlobal(aCx, aError, nullptr, aCallerType, aRv);
 }
 
 void

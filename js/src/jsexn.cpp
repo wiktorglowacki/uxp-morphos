@@ -438,6 +438,19 @@ ErrorReport::~ErrorReport()
 }
 
 bool
+ErrorReport::initForGlobalReport(JSContext* cx, HandleValue exn)
+{
+    if (exn.isObject()) {
+        RootedObject obj(cx, &exn.toObject());
+        // Formatting an arbitrary object must not invoke its getters or cross
+        // a security wrapper. The DOM event still carries the original value.
+        if (!CheckedUnwrap(obj) || !ErrorFromException(cx, obj))
+            return populateUncaughtExceptionReportUTF8(cx, "Object");
+    }
+    return init(cx, exn, NoSideEffects);
+}
+
+bool
 ErrorReport::init(JSContext* cx, HandleValue exn,
                   SniffingBehavior sniffingBehavior)
 {

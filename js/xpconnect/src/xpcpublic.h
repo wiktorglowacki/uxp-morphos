@@ -591,7 +591,7 @@ class ErrorReport : public ErrorBase {
 void
 DispatchScriptErrorEvent(nsPIDOMWindowInner* win, JS::RootingContext* rootingCx,
                          xpc::ErrorReport* xpcReport, JS::Handle<JS::Value> exception,
-                         JS::Handle<JSObject*> exceptionStack);
+                         JS::Handle<JSObject*> exceptionStack, bool aBubbles = true);
 
 // Get a stack of the sort that can be passed to
 // xpc::ErrorReport::LogToConsoleWithStack from the given exception value.  Can

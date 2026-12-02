@@ -8,10 +8,12 @@
 #include "js/GCAPI.h"
 #include "js/TypeDecls.h"
 #include "jsapi.h"
+#include "jsfriendapi.h"
 #include "jsprf.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/dom/BindingUtils.h"
 #include "mozilla/dom/DOMException.h"
+#include "mozilla/dom/DOMExceptionBinding.h"
 #include "mozilla/dom/ScriptSettings.h"
 #include "nsIProgrammingLanguage.h"
 #include "nsPIDOMWindow.h"
@@ -20,9 +22,62 @@
 #include "XPCWrapper.h"
 #include "WorkerPrivate.h"
 #include "nsContentUtils.h"
+#include "xpcpublic.h"
 
 namespace mozilla {
 namespace dom {
+
+void
+ReportErrorOnGlobal(JSContext* aCx, JS::Handle<JS::Value> aError,
+                    nsPIDOMWindowInner* aWindow, CallerType aCallerType,
+                    ErrorResult& aRv)
+{
+  js::ErrorReport jsReport(aCx);
+  if (!jsReport.initForGlobalReport(aCx, aError)) {
+    aRv.NoteJSContextException(aCx);
+    return;
+  }
+  JSErrorReport* report = jsReport.report();
+
+  RefPtr<Exception> exception;
+  if (aError.isObject()) {
+    JS::RootedObject obj(aCx, &aError.toObject());
+    UNWRAP_OBJECT(DOMException, obj, exception);
+  }
+  nsAutoCString message, filename;
+  JSErrorReport domReport;
+  if (exception) {
+    // DOMException is a DOM reflector, not a SpiderMonkey ErrorObject.
+    // Read the native details without invoking shadowed JavaScript properties.
+    nsAutoString text, file;
+    exception->GetErrorMessage(text);
+    exception->GetFilename(aCx, file);
+    CopyUTF16toUTF8(text, message);
+    CopyUTF16toUTF8(file, filename);
+    domReport.initBorrowedMessage(message.get());
+    domReport.exnType = JSEXN_INTERNALERR; // The native message includes the name.
+    domReport.flags = JSREPORT_EXCEPTION;
+    domReport.isMuted = report->isMuted;
+    domReport.filename = filename.IsEmpty() ? report->filename : filename.get();
+    domReport.lineno = filename.IsEmpty() ? report->lineno : exception->LineNumber(aCx);
+    domReport.column = filename.IsEmpty() ? report->column : exception->ColumnNumber();
+    report = &domReport;
+  }
+
+  if (aWindow) {
+    RefPtr<xpc::ErrorReport> xpcReport = new xpc::ErrorReport();
+    xpcReport->Init(report,
+                    exception ? nullptr : jsReport.toStringResult().c_str(),
+                    aCallerType == CallerType::System, aWindow->WindowID());
+    xpc::DispatchScriptErrorEvent(aWindow, JS::RootingContext::get(aCx),
+                                  xpcReport, aError, nullptr, false);
+  } else {
+    JS_SetPendingException(aCx, aError);
+    workers::GetCurrentThreadWorkerPrivate()->ReportError(
+      aCx, exception ? JS::ConstUTF8CharsZ() : jsReport.toStringResult(), report);
+    JS_ClearPendingException(aCx);
+  }
+}
 
 // Throw the given exception value if it's safe.  If it's not safe, then
 // synthesize and throw a new exception value for NS_ERROR_UNEXPECTED.  The

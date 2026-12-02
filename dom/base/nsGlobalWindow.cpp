@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "nsGlobalWindow.h"
+#include "mozilla/dom/Exceptions.h"
 
 #include <algorithm>
 
@@ -9897,6 +9898,25 @@ nsGlobalWindow::Find(const nsAString& aString, bool aCaseSensitive,
                             (aString, aCaseSensitive, aBackwards, aWrapAround,
                              aWholeWord, aSearchInFrames, aShowDialog, aError),
                             aError, false);
+}
+
+void
+nsGlobalWindow::ReportError(JSContext* aCx, JS::Handle<JS::Value> aError,
+                            CallerType aCallerType, ErrorResult& aRv)
+{
+  MOZ_ASSERT(IsInnerWindow());
+  JSObject* global = GetGlobalJSObject();
+  if (!global) {
+    return;
+  }
+
+  JSAutoCompartment ac(aCx, global);
+  JS::RootedValue error(aCx, aError);
+  if (!JS_WrapValue(aCx, &error)) {
+    aRv.NoteJSContextException(aCx);
+    return;
+  }
+  ReportErrorOnGlobal(aCx, error, AsInner(), aCallerType, aRv);
 }
 
 void
