@@ -7,11 +7,20 @@
 #define mozilla_dom_AbortSignal_h
 
 #include "mozilla/DOMEventTargetHelper.h"
+#include "mozilla/UniquePtr.h"
+#include "nsCOMPtr.h"
+
+class nsITimer;
 
 namespace mozilla {
 namespace dom {
 
 class AbortSignal;
+class AbortSignalTimeoutCallback;
+class AbortSignalTimeoutToken;
+class AbortSignalTimeoutWorkerHolder;
+class AbortSignalWorkerTimeoutController;
+class AbortSignalWorkerTimeoutTask;
 
 class AbortSignal final : public DOMEventTargetHelper
 {
@@ -43,11 +52,14 @@ public:
   JSObject*
   WrapObject(JSContext* aCx, JS::Handle<JSObject*> aGivenProto) override;
 
+  void DisconnectFromOwner() override;
+
   bool
   Aborted() const;
 
   void Abort();
   void Timeout();
+  void CancelTimeout(bool aCanPin = true);
 
   IMPL_EVENT_HANDLER(abort);
   IMPL_EVENT_HANDLER(timeout);
@@ -62,10 +74,21 @@ public:
   RemoveFollower(Follower* aFollower);
 
 private:
-  ~AbortSignal() = default;
+  friend class AbortSignalTimeoutCallback;
+  friend class AbortSignalWorkerTimeoutTask;
+
+  ~AbortSignal();
+
+  void OnTimeout();
 
   // Raw pointers. Follower unregisters itself in the DTOR.
   nsTArray<Follower*> mFollowers;
+
+  nsCOMPtr<nsITimer> mTimeoutTimer;
+  RefPtr<AbortSignalTimeoutCallback> mTimeoutCallback;
+  RefPtr<AbortSignalTimeoutToken> mTimeoutWorkerToken;
+  RefPtr<AbortSignalWorkerTimeoutController> mTimeoutWorkerController;
+  UniquePtr<AbortSignalTimeoutWorkerHolder> mTimeoutWorkerHolder;
 
   bool mAborted;
 };
