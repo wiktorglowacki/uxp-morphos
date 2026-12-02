@@ -1729,6 +1729,55 @@ matchesSubtree(nsIContent* aRoot,
   return false;
 }
 
+/* static */ nsCSSRuleUtils::HasDependency
+nsCSSRuleUtils::GetHasDependency(nsINode* aNode)
+{
+  if (!aNode->HasProperties()) {
+    return HasDependency::None;
+  }
+  return static_cast<HasDependency>(reinterpret_cast<uintptr_t>(
+    aNode->GetProperty(nsGkAtoms::hasSelectorDependency)));
+}
+
+static void
+NoteHasDependency(nsINode* aNode, nsCSSRuleUtils::HasDependency aDependency)
+{
+  if (nsCSSRuleUtils::GetHasDependency(aNode) < aDependency) {
+    aNode->SetProperty(nsGkAtoms::hasSelectorDependency,
+                       reinterpret_cast<void*>(aDependency));
+  }
+}
+
+static bool
+NeedsDeepChildDependency(Element* aAnchor, nsCSSSelector* aFirst,
+                         bool aSingleCompound, TreeMatchContext& aContext)
+{
+  if (aContext.mForAssignedSlot || aContext.mRestrictToSlottedPseudo ||
+      aFirst->HasPartPseudo()) {
+    return true;
+  }
+  if (aSingleCompound && !aFirst->mPseudoClassList && !aFirst->mNegations) {
+    return false;
+  }
+
+  // With no eligible direct child, deeper mutations cannot make this branch
+  // match. A change to a direct child makes us check eligibility again.
+  nsAttrSelector* attr = aFirst->mAttrList;
+  if (!attr || attr->mNameSpace == kNameSpaceID_Unknown) {
+    return true;
+  }
+  for (Element* child = aAnchor->GetFirstElementChild(); child;
+       child = child->GetNextElementSibling()) {
+    nsIAtom* name = aContext.mIsHTMLDocument && child->IsHTMLElement()
+                    ? attr->mLowercaseAttr : attr->mCasedAttr;
+    if (child->IsActiveChildrenElement() ||
+        child->HasAttr(attr->mNameSpace, name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /* static */ bool
 nsCSSRuleUtils::RelativeSelectorListMatches(
   Element* aAnchor,
@@ -1738,18 +1787,43 @@ nsCSSRuleUtils::RelativeSelectorListMatches(
   MOZ_ASSERT(aAnchor);
   MOZ_ASSERT(aList);
 
-  // :has() reverses the usual direction of selector invalidation.  The
-  // restyle manager uses these conservative markers to promote changes in the
-  // anchor's descendants, or in following sibling subtrees, back to a subtree
-  // that contains the anchor.
   if (aTreeMatchContext.mForStyling) {
-    aAnchor->SetProperty(nsGkAtoms::hasSelectorDependency,
-                         reinterpret_cast<void*>(1));
     aAnchor->OwnerDoc()->SetHasHasSelectorDependency();
-    nsIContent* parent = aAnchor->GetParent();
-    if (parent) {
-      parent->SetProperty(nsGkAtoms::hasSelectorDependency,
-                          reinterpret_cast<void*>(1));
+    HasDependency dependency = HasDependency::None;
+    for (nsCSSSelectorList* rel = aList; rel; rel = rel->mNext) {
+      nsCSSSelector* first = rel->mSelectors;
+      while (first->mNext && first->mNext->mNext) {
+        first = first->mNext;
+      }
+      MOZ_ASSERT(first->mNext);
+      char16_t op = first->mNext->mOperator;
+      if (op == '+' || op == '~') {
+        if (nsIContent* parent = aAnchor->GetParent()) {
+          bool deepSibling =
+            first != rel->mSelectors ||
+            first->mPseudoClassList ||
+            first->mNegations ||
+            aTreeMatchContext.mForAssignedSlot ||
+            aTreeMatchContext.mRestrictToSlottedPseudo ||
+            first->HasPartPseudo();
+          NoteHasDependency(parent,
+                            deepSibling ? HasDependency::Subtree
+                                        : HasDependency::Children);
+        }
+        continue;
+      }
+      if (dependency < HasDependency::Subtree) {
+        if (op != '>' ||
+            NeedsDeepChildDependency(aAnchor, first, first == rel->mSelectors,
+                                     aTreeMatchContext)) {
+          dependency = HasDependency::Subtree;
+        } else {
+          dependency = HasDependency::Children;
+        }
+      }
+    }
+    if (dependency != HasDependency::None) {
+      NoteHasDependency(aAnchor, dependency);
     }
   }
 

@@ -271,7 +271,10 @@ RestyleManager::ContentStateChanged(nsIContent* aContent,
   ContentStateChangedInternal(aElement, aStateMask, &changeHint, &restyleHint);
 
   PostRestyleEvent(aElement, restyleHint, changeHint);
-  RestyleForHasPseudoClassChange(aElement);
+  if (aElement->OwnerDoc()->HasHasSelectorDependency() &&
+      StyleSet()->HasHasDependentState(aElement, aStateMask)) {
+    RestyleForHasPseudoClassChange(aElement);
+  }
 }
 
 // Forwarded nsIMutationObserver method, to handle restyling.
@@ -383,7 +386,11 @@ RestyleManager::AttributeChanged(Element* aElement,
                                            aOldValue,
                                            rsdata);
   PostRestyleEvent(aElement, rshint, hint, &rsdata);
-  RestyleForHasPseudoClassChange(aElement);
+  if (aElement->OwnerDoc()->HasHasSelectorDependency() &&
+      StyleSet()->HasHasDependentAttribute(
+        aElement, aNameSpaceID, aAttribute, aModType, aOldValue)) {
+    RestyleForHasPseudoClassChange(aElement);
+  }
 }
 
 bool
@@ -395,7 +402,10 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode)
 
   Element* affectedRoot = nullptr;
   for (nsINode* node = aNode; node; node = node->GetParentNode()) {
-    if (!node->GetProperty(nsGkAtoms::hasSelectorDependency)) {
+    auto dependency = nsCSSRuleUtils::GetHasDependency(node);
+    if (dependency == nsCSSRuleUtils::HasDependency::None ||
+        (dependency == nsCSSRuleUtils::HasDependency::Children &&
+         node != aNode && node != aNode->GetParentNode())) {
       continue;
     }
     if (node->IsElement()) {
@@ -409,7 +419,12 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode)
     return false;
   }
 
-  PostRestyleEvent(affectedRoot, eRestyle_Subtree, nsChangeHint(0));
+  nsRestyleHint hint = eRestyle_Subtree;
+  nsIContent* parent = affectedRoot->GetParent();
+  if (parent && (parent->GetFlags() & NODE_HAS_SLOW_SELECTOR_LATER_SIBLINGS)) {
+    hint = nsRestyleHint(hint | eRestyle_LaterSiblings);
+  }
+  PostRestyleEvent(affectedRoot, hint, nsChangeHint(0));
   return true;
 }
 
@@ -439,7 +454,8 @@ RestyleManager::RestyleForAppend(nsIContent* aContainer,
                                  nsIContent* aFirstNewContent)
 {
   // The container cannot be a document, but might be a ShadowRoot.
-  if (RestyleForHasPseudoClassChange(aContainer)) {
+  if (aContainer->OwnerDoc()->HasHasSelectorDependency() &&
+      RestyleForHasPseudoClassChange(aContainer)) {
     return;
   }
 
@@ -532,7 +548,8 @@ RestyleManager::RestyleForInsertOrChange(nsINode* aContainer,
                                          nsIContent* aChild)
 {
   // The container might be a document or a ShadowRoot.
-  if (RestyleForHasPseudoClassChange(aContainer)) {
+  if (aContainer->OwnerDoc()->HasHasSelectorDependency() &&
+      RestyleForHasPseudoClassChange(aContainer)) {
     return;
   }
 
@@ -626,7 +643,8 @@ RestyleManager::ContentRemoved(nsINode* aContainer,
                                nsIContent* aFollowingSibling)
 {
   // The container might be a document or a ShadowRoot.
-  if (RestyleForHasPseudoClassChange(aContainer)) {
+  if (aContainer->OwnerDoc()->HasHasSelectorDependency() &&
+      RestyleForHasPseudoClassChange(aContainer)) {
     return;
   }
 

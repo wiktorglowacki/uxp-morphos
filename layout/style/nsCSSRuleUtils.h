@@ -76,6 +76,9 @@ struct nsCSSRuleUtils
                                   bool aIsForgiving = false,
                                   bool aPreventComplexSelectors = false);
 
+  enum class HasDependency : uintptr_t { None, Children, Subtree };
+  static HasDependency GetHasDependency(nsINode* aNode);
+
   static bool RelativeSelectorListMatches(
     Element* aAnchor,
     nsCSSSelectorList* aList,

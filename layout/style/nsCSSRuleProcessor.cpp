@@ -257,6 +257,43 @@ nsCSSRuleProcessor::HasAttributeDependentStyle(
   return data.change;
 }
 
+bool
+nsCSSRuleProcessor::HasHasDependentState(nsPresContext* aPresContext,
+                                         EventStates aStateMask)
+{
+  if (RuleProcessorGroup* group = GetGroup(aPresContext)) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
+      CascadeLayerRuleProcessor* layerProcessor =
+        static_cast<CascadeLayerRuleProcessor*>(processor.get());
+      if (layerProcessor->HasHasDependentState(aStateMask)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool
+nsCSSRuleProcessor::HasHasDependentAttribute(nsPresContext* aPresContext,
+                                             Element* aElement,
+                                             int32_t aNameSpaceID,
+                                             nsIAtom* aAttribute,
+                                             int32_t aModType,
+                                             const nsAttrValue* aOldValue)
+{
+  if (RuleProcessorGroup* group = GetGroup(aPresContext)) {
+    for (const nsCOMPtr<nsIStyleRuleProcessor>& processor : group->mItems) {
+      CascadeLayerRuleProcessor* layerProcessor =
+        static_cast<CascadeLayerRuleProcessor*>(processor.get());
+      if (layerProcessor->HasHasDependentAttribute(
+            aElement, aNameSpaceID, aAttribute, aModType, aOldValue)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /* virtual */ bool
 nsCSSRuleProcessor::MediumFeaturesChanged(nsPresContext* aPresContext)
 {

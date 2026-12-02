@@ -311,6 +311,15 @@ class nsStyleSet final
                                            mozilla::RestyleHintData&
                                              aRestyleHintDataResult);
 
+  bool HasHasDependentState(mozilla::dom::Element* aElement,
+                            mozilla::EventStates aStateMask);
+
+  bool HasHasDependentAttribute(mozilla::dom::Element* aElement,
+                                int32_t aNameSpaceID,
+                                nsIAtom* aAttribute,
+                                int32_t aModType,
+                                const nsAttrValue* aOldValue);
+
   /*
    * Do any processing that needs to happen as a result of a change in
    * the characteristics of the medium, and return whether style rules

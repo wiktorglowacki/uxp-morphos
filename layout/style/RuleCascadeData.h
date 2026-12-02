@@ -16,10 +16,12 @@
 #include "nsContentUtils.h"
 #include "nsCSSRules.h"
 #include "nsExpirationTracker.h"
+#include "nsHashKeys.h"
 #include "nsIMediaList.h"
 #include "nsIStyleRuleProcessor.h"
 #include "nsRuleWalker.h"
 #include "nsTArray.h"
+#include "nsTHashtable.h"
 #include "nsRuleProcessorData.h"
 
 using namespace mozilla;
@@ -265,6 +267,10 @@ struct RuleCascadeData
     CSSPseudoElementType::Count)];
   nsTArray<StateSelector> mStateSelectors;
   EventStates mSelectorDocumentStates;
+  EventStates mHasDependentStates;
+  nsTHashtable<nsPtrHashKey<nsIAtom>> mHasDependentAttributes;
+  nsTHashtable<nsPtrHashKey<nsIAtom>> mHasDependentClasses;
+  nsTHashtable<nsPtrHashKey<nsIAtom>> mHasDependentIDs;
   PLDHashTable mClassSelectors;
   PLDHashTable mIdSelectors;
   nsTArray<nsCSSSelector*> mPossiblyNegatedClassSelectors;
@@ -308,13 +314,24 @@ struct RuleCascadeData
     AttributeEnumData* aEnumData,
     mozilla::RestyleHintData& aRestyleHintDataResult);
 
+  bool HasHasDependentState(EventStates aStateMask) const;
+
+  bool HasHasDependentAttribute(Element* aElement,
+                                int32_t aNameSpaceID,
+                                nsIAtom* aAttribute,
+                                int32_t aModType,
+                                const nsAttrValue* aOldValue) const;
+
+  void RecordHasSelectorDependencies(nsCSSSelector* aSelector);
+
   bool AddSelector(
     // The part between combinators at the top level of the selector
     nsCSSSelector* aSelectorInTopLevel,
     // The part we should look through (might be in :not or :-moz-any())
     nsCSSSelector* aSelectorPart,
     // The right-most selector at the top level
-    nsCSSSelector* aRightmostSelector);
+    nsCSSSelector* aRightmostSelector,
+    bool aIsNegated = false);
 
   bool AddRule(RuleSelectorPair* aRuleInfo);
 

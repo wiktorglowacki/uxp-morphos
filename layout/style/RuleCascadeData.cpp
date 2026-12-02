@@ -823,6 +823,10 @@ RuleCascadeData::RuleCascadeData(bool aQuirksMode)
   : mRuleHash(aQuirksMode)
   , mStateSelectors()
   , mSelectorDocumentStates(0)
+  , mHasDependentStates(0)
+  , mHasDependentAttributes()
+  , mHasDependentClasses()
+  , mHasDependentIDs()
   , mClassSelectors(aQuirksMode ? &AtomSelector_CIOps : &AtomSelector_CSOps,
                     sizeof(AtomSelectorEntry))
   , mIdSelectors(aQuirksMode ? &AtomSelector_CIOps : &AtomSelector_CSOps,
@@ -871,6 +875,9 @@ RuleCascadeData::SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const
   }
 
   n += mStateSelectors.ShallowSizeOfExcludingThis(aMallocSizeOf);
+  n += mHasDependentAttributes.ShallowSizeOfExcludingThis(aMallocSizeOf);
+  n += mHasDependentClasses.ShallowSizeOfExcludingThis(aMallocSizeOf);
+  n += mHasDependentIDs.ShallowSizeOfExcludingThis(aMallocSizeOf);
 
   n += SizeOfSelectorsHashTable(mIdSelectors, aMallocSizeOf);
   n += SizeOfSelectorsHashTable(mClassSelectors, aMallocSizeOf);
@@ -1288,6 +1295,153 @@ RuleCascadeData::HasAttributeDependentStyle(
   }
 }
 
+static bool
+HasHasDependentAtom(const nsTHashtable<nsPtrHashKey<nsIAtom>>& aTable,
+                    nsIAtom* aAtom,
+                    bool aQuirksMode)
+{
+  if (!aAtom || aTable.IsEmpty()) {
+    return false;
+  }
+  if (aTable.Contains(aAtom)) {
+    return true;
+  }
+  if (aQuirksMode) {
+    for (auto iter = aTable.ConstIter(); !iter.Done(); iter.Next()) {
+      if (CIMatchAtoms(aAtom, iter.Get()->GetKey())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool
+AttrValueContainsAtom(const nsAttrValue* aVal,
+                      nsIAtom* aAtom,
+                      bool aQuirksMode)
+{
+  if (!aVal || !aAtom) {
+    return false;
+  }
+  uint32_t count = aVal->GetAtomCount();
+  for (uint32_t i = 0; i < count; ++i) {
+    nsIAtom* cur = aVal->AtomAt(i);
+    if (cur == aAtom || (aQuirksMode && CIMatchAtoms(aAtom, cur))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool
+RuleCascadeData::HasHasDependentState(EventStates aStateMask) const
+{
+  return mHasDependentStates.HasAtLeastOneOfStates(aStateMask);
+}
+
+bool
+RuleCascadeData::HasHasDependentAttribute(Element* aElement,
+                                          int32_t aNameSpaceID,
+                                          nsIAtom* aAttribute,
+                                          int32_t aModType,
+                                          const nsAttrValue* aOldValue) const
+{
+  if (mHasDependentAttributes.Contains(aAttribute)) {
+    return true;
+  }
+
+  if (aAttribute == nsGkAtoms::id && !mHasDependentIDs.IsEmpty()) {
+    if (nsIAtom* newID = aElement->GetID()) {
+      if (HasHasDependentAtom(mHasDependentIDs, newID, mQuirksMode)) {
+        return true;
+      }
+    }
+    if (aModType != nsIDOMMutationEvent::ADDITION) {
+      if (!aOldValue) {
+        return true;
+      }
+      if (aOldValue->Type() == nsAttrValue::eAtom) {
+        if (HasHasDependentAtom(
+              mHasDependentIDs, aOldValue->GetAtomValue(), mQuirksMode)) {
+          return true;
+        }
+      } else if (!aOldValue->IsEmptyString()) {
+        nsAutoString oldStr;
+        aOldValue->ToString(oldStr);
+        if (!oldStr.IsEmpty()) {
+          nsCOMPtr<nsIAtom> oldAtom = NS_Atomize(oldStr);
+          if (HasHasDependentAtom(mHasDependentIDs, oldAtom, mQuirksMode)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  if (aAttribute == nsGkAtoms::_class &&
+      aNameSpaceID == kNameSpaceID_None &&
+      !mHasDependentClasses.IsEmpty()) {
+    const nsAttrValue* newClasses = aElement->GetClasses();
+    if (aModType == nsIDOMMutationEvent::ADDITION) {
+      if (newClasses) {
+        uint32_t count = newClasses->GetAtomCount();
+        for (uint32_t i = 0; i < count; ++i) {
+          if (HasHasDependentAtom(
+                mHasDependentClasses, newClasses->AtomAt(i), mQuirksMode)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    if (!aOldValue) {
+      return true;
+    }
+    nsAttrValue::ValueType oldType = aOldValue->Type();
+    if (oldType != nsAttrValue::eAtom &&
+        oldType != nsAttrValue::eAtomArray &&
+        !aOldValue->IsEmptyString()) {
+      return true;
+    }
+
+    if (aModType == nsIDOMMutationEvent::REMOVAL) {
+      uint32_t oldCount = aOldValue->GetAtomCount();
+      for (uint32_t i = 0; i < oldCount; ++i) {
+        if (HasHasDependentAtom(
+              mHasDependentClasses, aOldValue->AtomAt(i), mQuirksMode)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // MODIFICATION: only trigger when a :has()-watched class was actually
+    // added or removed (symmetric difference between newClasses and aOldValue).
+    if (newClasses) {
+      uint32_t newCount = newClasses->GetAtomCount();
+      for (uint32_t i = 0; i < newCount; ++i) {
+        nsIAtom* atom = newClasses->AtomAt(i);
+        if (HasHasDependentAtom(mHasDependentClasses, atom, mQuirksMode) &&
+            !AttrValueContainsAtom(aOldValue, atom, mQuirksMode)) {
+          return true;
+        }
+      }
+    }
+    uint32_t oldCount = aOldValue->GetAtomCount();
+    for (uint32_t i = 0; i < oldCount; ++i) {
+      nsIAtom* atom = aOldValue->AtomAt(i);
+      if (HasHasDependentAtom(mHasDependentClasses, atom, mQuirksMode) &&
+          !AttrValueContainsAtom(newClasses, atom, mQuirksMode)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 // This function should return the set of states that this selector
 // depends on; this is used to implement HasStateDependentStyle.  It
 // does NOT recur down into things like :not and :-moz-any.
@@ -1309,6 +1463,59 @@ ComputeSelectorStateDependence(nsCSSSelector& aSelector)
   return states;
 }
 
+void
+RuleCascadeData::RecordHasSelectorDependencies(nsCSSSelector* aSelector)
+{
+  for (nsCSSSelector* sel = aSelector; sel; sel = sel->mNext) {
+    for (nsCSSSelector* neg = sel; neg; neg = neg->mNegations) {
+      mHasDependentStates |= ComputeSelectorStateDependence(*neg);
+
+      for (nsAtomList* curID = neg->mIDList; curID; curID = curID->mNext) {
+        mHasDependentIDs.PutEntry(curID->mAtom);
+      }
+
+      for (nsAtomList* curClass = neg->mClassList; curClass;
+           curClass = curClass->mNext) {
+        mHasDependentClasses.PutEntry(curClass->mAtom);
+      }
+
+      for (nsAttrSelector* attr = neg->mAttrList; attr; attr = attr->mNext) {
+        mHasDependentAttributes.PutEntry(attr->mCasedAttr);
+        if (attr->mLowercaseAttr != attr->mCasedAttr) {
+          mHasDependentAttributes.PutEntry(attr->mLowercaseAttr);
+        }
+      }
+
+      for (nsPseudoClassList* pseudoClass = neg->mPseudoClassList;
+           pseudoClass;
+           pseudoClass = pseudoClass->mNext) {
+        switch (pseudoClass->mType) {
+          case CSSPseudoClassType::mozLocaleDir:
+            mSelectorDocumentStates |= NS_DOCUMENT_STATE_RTL_LOCALE;
+            break;
+          case CSSPseudoClassType::mozWindowInactive:
+            mSelectorDocumentStates |= NS_DOCUMENT_STATE_WINDOW_INACTIVE;
+            break;
+          case CSSPseudoClassType::lang:
+            mHasDependentAttributes.PutEntry(nsGkAtoms::lang);
+            break;
+          case CSSPseudoClassType::mozTableBorderNonzero:
+            mHasDependentAttributes.PutEntry(nsGkAtoms::border);
+            break;
+          default:
+            break;
+        }
+        if (nsCSSPseudoClasses::HasSelectorListArg(pseudoClass->mType)) {
+          for (nsCSSSelectorList* l = pseudoClass->u.mSelectorList; l;
+               l = l->mNext) {
+            RecordHasSelectorDependencies(l->mSelectors);
+          }
+        }
+      }
+    }
+  }
+}
+
 bool
 RuleCascadeData::AddSelector(
   // The part between combinators at the top level of the selector
@@ -1316,7 +1523,8 @@ RuleCascadeData::AddSelector(
   // The part we should look through (might be in :not or :-moz-any())
   nsCSSSelector* aSelectorPart,
   // The right-most selector at the top level
-  nsCSSSelector* aRightmostSelector)
+  nsCSSSelector* aRightmostSelector,
+  bool aIsNegated)
 {
   // It's worth noting that this loop over negations isn't quite
   // optimal for two reasons.  One, we could add something to one of
@@ -1328,6 +1536,8 @@ RuleCascadeData::AddSelector(
   // in the future if :not() is extended.
   for (nsCSSSelector* negation = aSelectorPart; negation;
        negation = negation->mNegations) {
+    const bool isNegated = aIsNegated || (negation != aSelectorPart);
+
     // Track both document states and attribute dependence in pseudo-classes.
     for (nsPseudoClassList* pseudoClass = negation->mPseudoClassList;
          pseudoClass;
@@ -1366,7 +1576,7 @@ RuleCascadeData::AddSelector(
     }
 
     // Build mIDSelectors
-    if (negation == aSelectorInTopLevel) {
+    if (!isNegated) {
       for (nsAtomList* curID = negation->mIDList; curID; curID = curID->mNext) {
         auto entry = static_cast<AtomSelectorEntry*>(
           mIdSelectors.Add(curID->mAtom, fallible));
@@ -1380,7 +1590,7 @@ RuleCascadeData::AddSelector(
     }
 
     // Build mClassSelectors
-    if (negation == aSelectorInTopLevel) {
+    if (!isNegated) {
       for (nsAtomList* curClass = negation->mClassList; curClass;
            curClass = curClass->mNext) {
         auto entry = static_cast<AtomSelectorEntry*>(
@@ -1418,10 +1628,24 @@ RuleCascadeData::AddSelector(
          pseudoClass;
          pseudoClass = pseudoClass->mNext) {
       if (nsCSSPseudoClasses::HasSelectorListArg(pseudoClass->mType)) {
+        if (pseudoClass->mType == CSSPseudoClassType::has) {
+          // Record :has() inner dependencies in dedicated tables instead of
+          // polluting mPossiblyNegated*/mAttributeSelectors/mStateSelectors.
+          for (nsCSSSelectorList* l = pseudoClass->u.mSelectorList; l;
+               l = l->mNext) {
+            RecordHasSelectorDependencies(l->mSelectors);
+          }
+          continue;
+        }
+        const bool childNegated =
+          isNegated ||
+          pseudoClass->mType == CSSPseudoClassType::negation ||
+          pseudoClass->mType == CSSPseudoClassType::hostContext;
         for (nsCSSSelectorList* l = pseudoClass->u.mSelectorList; l;
              l = l->mNext) {
           nsCSSSelector* s = l->mSelectors;
-          if (!AddSelector(aSelectorInTopLevel, s, aRightmostSelector)) {
+          if (!AddSelector(aSelectorInTopLevel, s, aRightmostSelector,
+                           childNegated)) {
             return false;
           }
         }

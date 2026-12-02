@@ -27,6 +27,7 @@ struct CascadeLayer;
 struct ElementDependentRuleProcessorData;
 struct nsFontFaceRuleContainer;
 struct RuleProcessorGroup;
+class nsAttrValue;
 class nsCSSKeyframesRule;
 class nsCSSPageRule;
 class nsCSSFontFeatureValuesRule;
@@ -94,6 +95,16 @@ public:
     HasAttributeDependentStyle(AttributeRuleProcessorData* aData,
                                mozilla::RestyleHintData& aRestyleHintDataResult)
                                  override;
+
+  bool HasHasDependentState(nsPresContext* aPresContext,
+                            mozilla::EventStates aStateMask);
+
+  bool HasHasDependentAttribute(nsPresContext* aPresContext,
+                                mozilla::dom::Element* aElement,
+                                int32_t aNameSpaceID,
+                                nsIAtom* aAttribute,
+                                int32_t aModType,
+                                const nsAttrValue* aOldValue);
 
   virtual bool MediumFeaturesChanged(nsPresContext* aPresContext) override;
 

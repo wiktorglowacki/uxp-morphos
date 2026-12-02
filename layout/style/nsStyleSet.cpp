@@ -33,6 +33,8 @@
 #include "nsAnimationManager.h"
 #include "nsStyleSheetService.h"
 #include "mozilla/dom/Element.h"
+#include "mozilla/dom/ShadowRoot.h"
+#include "nsXBLPrototypeBinding.h"
 #include "GeckoProfiler.h"
 #include "nsHTMLCSSStyleSheet.h"
 #include "nsHTMLStyleSheet.h"
@@ -2565,6 +2567,134 @@ nsStyleSet::HasAttributeDependentStyle(Element*       aElement,
     aRestyleHintDataResult = Move(data.mHintData);
   }
   return data.mHint;
+}
+
+static nsCSSRuleProcessor*
+GetShadowRuleProcessor(ShadowRoot* aShadow)
+{
+  nsXBLBinding* binding = aShadow ? aShadow->GetAssociatedBinding() : nullptr;
+  return binding
+    ? static_cast<nsCSSRuleProcessor*>(binding->PrototypeBinding()->GetRuleProcessor())
+    : nullptr;
+}
+
+bool
+nsStyleSet::HasHasDependentState(Element* aElement, EventStates aStateMask)
+{
+  NS_ASSERTION(mBatching == 0, "rule processors out of date");
+  nsPresContext* presContext = PresContext();
+  if (aElement) {
+    for (ShadowRoot* shadow = aElement->GetContainingShadow();
+         shadow;
+         shadow = shadow->GetHost() ? shadow->GetHost()->GetContainingShadow()
+                                    : nullptr) {
+      if (nsCSSRuleProcessor* ruleProc = GetShadowRuleProcessor(shadow)) {
+        if (ruleProc->HasHasDependentState(presContext, aStateMask)) {
+          return true;
+        }
+      }
+    }
+    if (nsCSSRuleProcessor* hostProc =
+          GetShadowRuleProcessor(aElement->GetShadowRoot())) {
+      if (hostProc->HasHasDependentState(presContext, aStateMask)) {
+        return true;
+      }
+    }
+    if (aElement->GetAssignedSlot()) {
+      for (nsIContent* parent = aElement->GetFlattenedTreeParent();
+           parent;
+           parent = parent->GetFlattenedTreeParent()) {
+        if (nsCSSRuleProcessor* slotProc =
+              GetShadowRuleProcessor(parent->GetShadowRoot())) {
+          if (slotProc->HasHasDependentState(presContext, aStateMask)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  for (uint32_t i = 0; i < ArrayLength(gCSSSheetTypes); ++i) {
+    if (gCSSSheetTypes[i] == SheetType::ScopedDoc) {
+      continue;
+    }
+    nsCSSRuleProcessor* ruleProc =
+      static_cast<nsCSSRuleProcessor*>(mRuleProcessors[gCSSSheetTypes[i]].get());
+    if (ruleProc && ruleProc->HasHasDependentState(presContext, aStateMask)) {
+      return true;
+    }
+  }
+  for (nsIStyleRuleProcessor* processor : mScopedDocSheetRuleProcessors) {
+    nsCSSRuleProcessor* ruleProc = static_cast<nsCSSRuleProcessor*>(processor);
+    if (ruleProc && ruleProc->HasHasDependentState(presContext, aStateMask)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool
+nsStyleSet::HasHasDependentAttribute(Element* aElement,
+                                     int32_t aNameSpaceID,
+                                     nsIAtom* aAttribute,
+                                     int32_t aModType,
+                                     const nsAttrValue* aOldValue)
+{
+  NS_ASSERTION(mBatching == 0, "rule processors out of date");
+  nsPresContext* presContext = PresContext();
+  if (aElement) {
+    for (ShadowRoot* shadow = aElement->GetContainingShadow();
+         shadow;
+         shadow = shadow->GetHost() ? shadow->GetHost()->GetContainingShadow()
+                                    : nullptr) {
+      if (nsCSSRuleProcessor* ruleProc = GetShadowRuleProcessor(shadow)) {
+        if (ruleProc->HasHasDependentAttribute(
+              presContext, aElement, aNameSpaceID, aAttribute, aModType, aOldValue)) {
+          return true;
+        }
+      }
+    }
+    if (nsCSSRuleProcessor* hostProc =
+          GetShadowRuleProcessor(aElement->GetShadowRoot())) {
+      if (hostProc->HasHasDependentAttribute(
+            presContext, aElement, aNameSpaceID, aAttribute, aModType, aOldValue)) {
+        return true;
+      }
+    }
+    if (aElement->GetAssignedSlot()) {
+      for (nsIContent* parent = aElement->GetFlattenedTreeParent();
+           parent;
+           parent = parent->GetFlattenedTreeParent()) {
+        if (nsCSSRuleProcessor* slotProc =
+              GetShadowRuleProcessor(parent->GetShadowRoot())) {
+          if (slotProc->HasHasDependentAttribute(
+                presContext, aElement, aNameSpaceID, aAttribute, aModType, aOldValue)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  for (uint32_t i = 0; i < ArrayLength(gCSSSheetTypes); ++i) {
+    if (gCSSSheetTypes[i] == SheetType::ScopedDoc) {
+      continue;
+    }
+    nsCSSRuleProcessor* ruleProc =
+      static_cast<nsCSSRuleProcessor*>(mRuleProcessors[gCSSSheetTypes[i]].get());
+    if (ruleProc &&
+        ruleProc->HasHasDependentAttribute(
+          presContext, aElement, aNameSpaceID, aAttribute, aModType, aOldValue)) {
+      return true;
+    }
+  }
+  for (nsIStyleRuleProcessor* processor : mScopedDocSheetRuleProcessors) {
+    nsCSSRuleProcessor* ruleProc = static_cast<nsCSSRuleProcessor*>(processor);
+    if (ruleProc &&
+        ruleProc->HasHasDependentAttribute(
+          presContext, aElement, aNameSpaceID, aAttribute, aModType, aOldValue)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool

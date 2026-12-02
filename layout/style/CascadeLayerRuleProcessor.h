@@ -31,6 +31,7 @@ struct ResolvedRuleCascades;
 class nsCSSKeyframesRule;
 class nsCSSPageRule;
 class nsCSSFontFeatureValuesRule;
+class nsAttrValue;
 class nsCSSCounterStyleRule;
 
 namespace mozilla {
@@ -120,6 +121,14 @@ public:
     mozilla::CSSPseudoElementType aPseudoType,
     mozilla::EventStates aStateMask,
     nsRestyleHint& aHint);
+
+  bool HasHasDependentState(mozilla::EventStates aStateMask) const;
+
+  bool HasHasDependentAttribute(mozilla::dom::Element* aElement,
+                                int32_t aNameSpaceID,
+                                nsIAtom* aAttribute,
+                                int32_t aModType,
+                                const nsAttrValue* aOldValue) const;
 
 protected:
   virtual ~CascadeLayerRuleProcessor();

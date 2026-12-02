@@ -204,6 +204,24 @@ CascadeLayerRuleProcessor::HasAttributeDependentStyle(
   return HasAttributeDependentStyle(aData, &data, aRestyleHintDataResult);
 }
 
+bool
+CascadeLayerRuleProcessor::HasHasDependentState(EventStates aStateMask) const
+{
+  return mCascade && mCascade->HasHasDependentState(aStateMask);
+}
+
+bool
+CascadeLayerRuleProcessor::HasHasDependentAttribute(
+  Element* aElement,
+  int32_t aNameSpaceID,
+  nsIAtom* aAttribute,
+  int32_t aModType,
+  const nsAttrValue* aOldValue) const
+{
+  return mCascade && mCascade->HasHasDependentAttribute(
+                       aElement, aNameSpaceID, aAttribute, aModType, aOldValue);
+}
+
 /* virtual */ bool
 CascadeLayerRuleProcessor::MediumFeaturesChanged(nsPresContext* aPresContext)
 {
