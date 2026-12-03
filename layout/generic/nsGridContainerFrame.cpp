@@ -3988,15 +3988,20 @@ MinSize(const GridItemInfo&    aGridItem,
   const nsStylePosition* stylePos = child->StylePosition();
   const nsStyleCoord& sizeStyle =
     axis == eAxisHorizontal ? stylePos->mWidth : stylePos->mHeight;
-  if (sizeStyle.GetUnit() != eStyleUnit_Auto) {
+  if (aCache->mPercentageBasis.isNothing()) {
+    aCache->mPercentageBasis.emplace(aState.PercentageBasisFor(aAxis, aGridItem));
+  }
+  const LogicalSize basisInCBWM =
+    aCache->mPercentageBasis->ConvertTo(aCBWM, child->GetWritingMode());
+  const nscoord pctBasis = aAxis == eLogicalAxisInline ? basisInCBWM.ISize(aCBWM)
+                                                       : basisInCBWM.BSize(aCBWM);
+  // Indefinite percentages behave as 'auto' (CSS Grid L1 §6.6).
+  if (sizeStyle.GetUnit() != eStyleUnit_Auto &&
+      !::IsPercentOfIndefiniteSize(sizeStyle, pctBasis)) {
     nscoord s =
       MinContentContribution(aGridItem, aState, aRC, aCBWM, aAxis, aCache);
     aCache->mMinSize.emplace(s);
     return s;
-  }
-
-  if (aCache->mPercentageBasis.isNothing()) {
-    aCache->mPercentageBasis.emplace(aState.PercentageBasisFor(aAxis, aGridItem));
   }
 
   // https://drafts.csswg.org/css-grid/#min-size-auto
