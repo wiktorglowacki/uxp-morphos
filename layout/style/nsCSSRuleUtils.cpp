@@ -2010,7 +2010,9 @@ nsCSSRuleUtils::RelativeSelectorListMatches(
         for (Element* sibling = aAnchor->GetNextElementSibling();
              sibling;
              sibling = sibling->GetNextElementSibling()) {
-          if (matchesSubtree(sibling, relative, aTreeMatchContext)) {
+          if (singleCompound
+                ? matchesCandidate(sibling, relative, aTreeMatchContext)
+                : matchesSubtree(sibling, relative, aTreeMatchContext)) {
             return true;
           }
         }
