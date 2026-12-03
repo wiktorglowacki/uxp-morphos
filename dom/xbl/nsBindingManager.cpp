@@ -61,6 +61,9 @@ NS_IMPL_CYCLE_COLLECTION_CLASS(nsBindingManager)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(nsBindingManager)
   tmp->mDestroyed = true;
 
+  if (tmp->mShadowHostSet)
+    tmp->mShadowHostSet->Clear();
+
   if (tmp->mBoundContentSet)
     tmp->mBoundContentSet->Clear();
 
@@ -138,11 +141,20 @@ nsBindingManager::AddBoundContent(nsIContent* aContent)
     mBoundContentSet = new nsTHashtable<nsRefPtrHashKey<nsIContent> >;
   }
   mBoundContentSet->PutEntry(aContent);
+  if (aContent->GetShadowRoot()) {
+    if (!mShadowHostSet) {
+      mShadowHostSet = new nsTHashtable<nsPtrHashKey<nsIContent> >;
+    }
+    mShadowHostSet->PutEntry(aContent);
+  }
 }
 
 void
 nsBindingManager::RemoveBoundContent(nsIContent* aContent)
 {
+  if (mShadowHostSet) {
+    mShadowHostSet->RemoveEntry(aContent);
+  }
   if (mBoundContentSet) {
     mBoundContentSet->RemoveEntry(aContent);
   }
@@ -775,7 +787,7 @@ GetContentSetRuleProcessors(nsTHashtable<nsRefPtrHashKey<nsIContent>>* aContentS
   // of bound content.
   ShadowRoot *shadowRoot = boundContent->GetShadowRoot();
   if (aOnlyWalkShadowRootRules && !shadowRoot) {
-    return set;
+    continue;
   }
 
   // Bound content may have multiple rule processors, potentially one
@@ -827,7 +839,7 @@ void
 nsBindingManager::WalkAllShadowRootHostRules(nsIStyleRuleProcessor::EnumFunc aFunc,
                                          ElementDependentRuleProcessorData* aData)
 {
-  if (!mBoundContentSet) {
+  if (!mShadowHostSet || mShadowHostSet->Count() == 0) {
     return;
   }
 
@@ -835,8 +847,12 @@ nsBindingManager::WalkAllShadowRootHostRules(nsIStyleRuleProcessor::EnumFunc aFu
   nsIContent* oldScopedRoot = aData->mTreeMatchContext.mScopedRoot;
   aData->mTreeMatchContext.mOnlyMatchHostPseudo = true;
 
-  for (auto iter = mBoundContentSet->Iter(); !iter.Done(); iter.Next()) {
+  for (auto iter = mShadowHostSet->Iter(); !iter.Done(); iter.Next()) {
     nsIContent* boundContent = iter.Get()->GetKey();
+    if (boundContent == aData->mElement) {
+      continue;
+    }
+
     ShadowRoot* shadowRoot = boundContent->GetShadowRoot();
     if (!shadowRoot) {
       continue;
@@ -1089,6 +1105,9 @@ nsBindingManager::DropDocumentReference()
     mProcessAttachedQueueEvent->Revoke();
   }
 
+  if (mShadowHostSet) {
+    mShadowHostSet->Clear();
+  }
   if (mBoundContentSet) {
     mBoundContentSet->Clear();
   }

@@ -201,6 +201,10 @@ protected:
   // A set of nsIContent that currently have a binding installed.
   nsAutoPtr<nsTHashtable<nsRefPtrHashKey<nsIContent> > > mBoundContentSet;
 
+  // Subset of mBoundContentSet entries that host a ShadowRoot (non-owning;
+  // lifetime and CC traversal are owned by mBoundContentSet).
+  nsAutoPtr<nsTHashtable<nsPtrHashKey<nsIContent> > > mShadowHostSet;
+
   // A mapping from nsIContent* to nsIXPWrappedJS* (an XPConnect
   // wrapper for JS objects).  For XBL bindings that implement XPIDL
   // interfaces, and that get referred to from C++, this table caches
