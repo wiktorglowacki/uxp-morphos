@@ -107,9 +107,7 @@
 #include "mozilla/dom/HTMLImageElement.h"
 #include "mozilla/dom/HTMLVideoElement.h"
 #include "mozilla/dom/SVGImageElement.h"
-#include "mozilla/dom/SVGMatrix.h"
 #include "mozilla/dom/TextMetrics.h"
-#include "mozilla/dom/SVGMatrix.h"
 #include "mozilla/FloatingPoint.h"
 #include "nsGlobalWindow.h"
 #include "GLContext.h"
@@ -729,9 +727,20 @@ private:
 };
 
 void
-CanvasPattern::SetTransform(SVGMatrix& aMatrix)
+CanvasPattern::SetTransform(const DOMMatrix2DInit& aInit, ErrorResult& aError)
 {
-  mTransform = ToMatrix(aMatrix.GetMatrix());
+  RefPtr<DOMMatrixReadOnly> matrix =
+      DOMMatrixReadOnly::FromMatrix(GetParentObject(), aInit, aError);
+  if (aError.Failed()) {
+    return;
+  }
+
+  Matrix transform(*(matrix->GetInternal2D()));
+  if (!transform.IsFinite()) {
+    return;
+  }
+
+  mTransform = transform;
 }
 
 void
